@@ -49,6 +49,15 @@ struct NoteRenderFinalHit {
     // note/PDF jump contract without consulting a stale legacy line cache.
     bool is_legacy_link_id = false;
     std::wstring link_target;
+    // A boundary at a visual wrap is both the end of one row and the start of
+    // the next. BeforeVisualWrap records that the hit was on the earlier row
+    // (for example the blank right of a wrapped row), so the caret is drawn
+    // where the user pointed.
+    NoteRenderFinalCaretAffinity caret_affinity = NoteRenderFinalCaretAffinity::AfterVisualWrap;
+    // The hit row paints no source text (a code fence or other syntax-only
+    // structured row). Its X coordinate says nothing about a source column;
+    // a caller may resolve the same point again once the row is raw.
+    bool syntax_only_row = false;
 };
 
 enum class NoteRenderFinalInteractionResult {

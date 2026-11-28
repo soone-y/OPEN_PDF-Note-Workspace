@@ -542,10 +542,13 @@ $ErrorActionPreference='Stop'
 $tokens=$null; $parseErrors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'publish.ps1'),[ref]$tokens,[ref]$parseErrors)
 if($parseErrors.Count){throw 'publish parse failed'}
-$functions=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-UnifiedReleasePair'},$true))
-if($functions.Count -ne 1){throw 'publish pair boundary missing'}
+# The pair boundary relays the statistics gate through Invoke-RelayedPythonGate,
+# so extract that helper with it to run the boundary as publish.ps1 does.
+$functionNames=@('Invoke-RelayedPythonGate','Assert-UnifiedReleasePair')
+$functions=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $functionNames -contains $n.Name},$true))
+if($functions.Count -ne $functionNames.Count){throw 'publish pair boundary missing'}
 $functionPath=Join-Path $PSScriptRoot 'publish_pair_function.ps1'
-Set-Content -LiteralPath $functionPath -Value $functions[0].Extent.Text -Encoding UTF8
+Set-Content -LiteralPath $functionPath -Value (($functions | ForEach-Object { $_.Extent.Text }) -join "`n`n") -Encoding UTF8
 . $functionPath
 $items=@(foreach($locale in @('ja','en')){
     $root=Join-Path $PairRoot $locale

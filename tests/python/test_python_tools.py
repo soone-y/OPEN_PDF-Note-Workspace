@@ -5,6 +5,7 @@ import io
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -3933,6 +3934,62 @@ class RenderHumanDocsTests(unittest.TestCase):
         self.assertIn('<td><code>PDF Note Workspace</code></td>', rendered)
         self.assertTrue(rendered.endswith("</table></div>"))
 
+    def test_page_shows_last_update_time_and_version_under_title(self) -> None:
+        with repo_tempdir() as site:
+            (site / "docs" / "en").mkdir(parents=True)
+            (site / "README.md").write_text("# Title\n\nBody\n", encoding="utf-8")
+            (site / "docs" / "en" / "Guide.md").write_text("# Guide\n\nBody\n", encoding="utf-8")
+            (site / "docs" / "en" / "Other.md").write_text("# Other\n\nBody\n", encoding="utf-8")
+            updates = {
+                "README.md": {"datetime": "2026-11-27T17:31:05+09:00", "version": "0.9.620", "version_kind": "release"},
+                "docs/en/Guide.md": {"datetime": "2026-11-20T09:15:00+09:00", "version": "0.9.560", "version_kind": "after"},
+                "docs/en/Other.md": {"datetime": "2026-11-21T08:00:00+09:00", "version": "0.9.561", "version_kind": "at"},
+            }
+            self.assertEqual(render_human_docs.main([str(site)], page_updates=updates), 0)
+            readme = (site / "README.html").read_text(encoding="utf-8")
+            self.assertIn(
+                '</h1>\n<p class="doc-updated">最終更新 <time datetime="2026-11-27T17:31:05+09:00">'
+                '2026-11-27 17:31</time> <span class="doc-updated-version">(v0.9.620)</span></p>',
+                readme,
+            )
+            self.assertIn("Last updated <time", (site / "docs" / "en" / "Guide.html").read_text(encoding="utf-8"))
+            self.assertIn("(after v0.9.560)", (site / "docs" / "en" / "Guide.html").read_text(encoding="utf-8"))
+            self.assertIn("(as of v0.9.561)", (site / "docs" / "en" / "Other.html").read_text(encoding="utf-8"))
+            self.assertEqual(
+                render_human_docs.page_update_html({"datetime": "2026-11-27T19:27:00+09:00", "version": "0.9.620", "version_kind": "after"}, "ja"),
+                '<p class="doc-updated">最終更新 <time datetime="2026-11-27T19:27:00+09:00">2026-11-27 19:27</time>'
+                ' <span class="doc-updated-version">(v0.9.620 公開後)</span></p>',
+            )
+            self.assertIn("(v0.9.561 時点)", render_human_docs.page_update_html(
+                {"datetime": "2026-11-21T08:00:00+09:00", "version": "0.9.561"}, "ja"))
+
+    def test_prose_angle_brackets_are_shown_as_text_not_elements(self) -> None:
+        rendered = render_human_docs.simple_markdown_to_html(
+            '<layer id="gui">GUI</layer> & [link](https://example.invalid/?x=1&y=2) **bold** `<code>`\n', ".")
+        self.assertIn('&lt;layer id="gui"&gt;GUI&lt;/layer&gt; &amp;', rendered)
+        self.assertIn('<a href="https://example.invalid/?x=1&amp;y=2">link</a>', rendered)
+        self.assertIn("<strong>bold</strong>", rendered)
+        self.assertIn("<code>&lt;code&gt;</code>", rendered)
+        self.assertNotIn("<layer", rendered)
+
+    def test_table_code_paths_break_only_after_slashes(self) -> None:
+        rendered = render_human_docs.simple_markdown_to_html(
+            "| Path | Role |\n| --- | --- |\n| `third_party/xits/OFL.txt` | `FR_PRIVATE` |\n",
+            ".",
+        )
+        self.assertIn("<td><code>third_party/<wbr>xits/<wbr>OFL.txt</code></td>", rendered)
+        self.assertIn("<td><code>FR_PRIVATE</code></td>", rendered)
+
+    def test_long_table_code_lists_wrap_at_spaces_but_short_names_stay_together(self) -> None:
+        rendered = render_human_docs.simple_markdown_to_html(
+            "| Group | Names |\n| --- | --- |\n"
+            "| Greek | `alpha beta gamma delta epsilon zeta eta theta` |\n"
+            "| App | `PDF Note Workspace` |\n",
+            ".",
+        )
+        self.assertIn('<td><code class="code-wrap">alpha beta gamma delta epsilon zeta eta theta</code></td>', rendered)
+        self.assertIn("<td><code>PDF Note Workspace</code></td>", rendered)
+
     def test_collapses_only_the_long_lookup_references_and_keeps_heading_ids(self) -> None:
         body = '<h1 id="help">Help</h1>\n<h2 id="start">Start</h2>\n<p>First.</p>\n<h2 id="output">Output</h2>\n<p>Second.</p>'
         rendered = render_human_docs.collapse_reference_sections(
@@ -5250,6 +5307,80 @@ class BuildPublicSiteTests(unittest.TestCase):
             self.assertIn("How_to_Build.md](", (site / "README.md").read_text(encoding="utf-8"))
             self.assertIn("How_to_Build.md](", (site / "docs" / "public" / "Index.md").read_text(encoding="utf-8"))
 
+    def _git_history_repo(self, root: Path, *, tag_first: bool) -> None:
+        def git(*args: str, date: str | None = None) -> None:
+            env = dict(os.environ)
+            if date:
+                env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+            subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                            "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                           check=True, capture_output=True, env=env)
+        git("init", "-q")
+        (root / "REPO_VERSION.txt").write_text("1.0.0\n", encoding="utf-8")
+        (root / "a.md").write_text("# A\n", encoding="utf-8")
+        (root / "b.md").write_text("# B\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-q", "-m", "first", date="2026-11-20T09:15:00+09:00")
+        if tag_first:
+            # Per-language release tags name one version.
+            git("tag", "-a", "v1.0.0-en", "-m", "Release v1.0.0-en")
+            git("tag", "-a", "v1.0.0-ja", "-m", "Release v1.0.0-ja")
+        (root / "REPO_VERSION.txt").write_text("1.0.1\n", encoding="utf-8")
+        (root / "b.md").write_text("# B changed\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-q", "-m", "second", date="2026-11-27T19:27:00+09:00")
+
+    @staticmethod
+    def _remove_git_dir(root: Path) -> None:
+        # Git object files are read-only on Windows; make them writable first.
+        for path in (root / ".git").rglob("*"):
+            os.chmod(path, 0o700)
+        shutil.rmtree(root / ".git")
+
+    def _collect(self, root: Path) -> dict:
+        with mock.patch.object(build_public_site, "REPO_ROOT", root):
+            return build_public_site.collect_page_updates(
+                {"a.md": root / "a.md", "b.md": root / "b.md"}, "REPO_VERSION.txt", "1.0.1")
+
+    def test_page_updates_name_the_release_that_first_contains_each_change(self) -> None:
+        with repo_tempdir() as root:
+            try:
+                self._git_history_repo(root, tag_first=True)
+                updates = self._collect(root)
+            finally:
+                self._remove_git_dir(root)
+        # Only the changed page moves; the unchanged one keeps the release it shipped in.
+        self.assertEqual(updates["a.md"], {"datetime": "2026-11-20T09:15:00+09:00", "version": "1.0.0", "version_kind": "release"})
+        self.assertEqual(updates["b.md"], {"datetime": "2026-11-27T19:27:00+09:00", "version": "1.0.0", "version_kind": "after"})
+
+    def test_page_updates_fall_back_to_version_file_without_release_tags(self) -> None:
+        with repo_tempdir() as root:
+            try:
+                self._git_history_repo(root, tag_first=False)
+                updates = self._collect(root)
+            finally:
+                self._remove_git_dir(root)
+        self.assertEqual(updates["a.md"]["version"], "1.0.0")
+        self.assertEqual(updates["a.md"]["version_kind"], "at")
+        self.assertEqual(updates["b.md"]["version"], "1.0.1")
+        self.assertEqual(updates["b.md"]["version_kind"], "at")
+
+    def test_site_drops_release_version_marker_line(self) -> None:
+        with repo_tempdir() as site:
+            page = site / "docs" / "ja" / "Guide.md"
+            page.parent.mkdir(parents=True)
+            page.write_text("# 案内\n\n同梱リポジトリ版: (ZIP配布物ではここにバージョンが記載されます)\n\n本文 __APP_VERSION__\n",
+                            encoding="utf-8")
+            build_public_site.replace_version_tokens(site, "0.9.620")
+            self.assertEqual(page.read_text(encoding="utf-8"), "# 案内\n\n本文 0.9.620\n")
+
+    def test_page_updates_are_omitted_without_git_history(self) -> None:
+        source = build_public_site.REPO_ROOT / "README.md"
+        with mock.patch.object(build_public_site, "run_git", return_value=None):
+            self.assertEqual(build_public_site.collect_page_updates({"README.md": source}, "REPO_VERSION.txt", "1.0"), {})
+        with mock.patch.object(build_public_site, "run_git", return_value="true\n"):
+            self.assertEqual(build_public_site.collect_page_updates({"README.md": source}, "REPO_VERSION.txt", "1.0"), {})
+
 
 class SyncPublicationInputsTests(unittest.TestCase):
     def test_syncs_explicit_documentation_files_without_document_tree_rule(self) -> None:
@@ -5284,6 +5415,40 @@ class SyncPublicationInputsTests(unittest.TestCase):
             self.assertEqual((destination / "PORTAL_NOTE.md").read_text(encoding="utf-8"), "Portal entry")
             self.assertEqual((destination / "docs/public/How_to_Use.md").read_text(encoding="utf-8"), "use")
             self.assertTrue((destination / "introduction" / "project_context.xml").is_file())
+
+    def test_pages_sync_keeps_release_generated_statistics(self) -> None:
+        with repo_tempdir() as root:
+            source = root / "source"
+            destination = root / "destination"
+            files = {
+                "README.md": "readme",
+                "STATISTICS.md": "dev seed",
+                "docs/statistics/metrics.json": '{"current": null}',
+                "docs/statistics/HISTORY.md": "dev history",
+            }
+            for path, text in files.items():
+                target = source / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            config = source / "site/github/documentation_portal_allowlist.json"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(json.dumps({
+                "schema_version": 1,
+                "documentation_portal": {"files": [{"source": p, "destination": p} for p in files]},
+                "pages_submission": {"files": [], "trees": [], "retired_paths": []},
+            }), encoding="utf-8")
+            (destination / "docs/statistics").mkdir(parents=True)
+            (destination / "STATISTICS.md").write_text("release 0.9.620", encoding="utf-8")
+            (destination / "docs/statistics/metrics.json").write_text('{"current": "0.9.620"}', encoding="utf-8")
+
+            sync_publication_inputs.sync_publication_inputs(source, destination)
+
+            self.assertEqual((destination / "README.md").read_text(encoding="utf-8"), "readme")
+            self.assertEqual((destination / "STATISTICS.md").read_text(encoding="utf-8"), "release 0.9.620")
+            self.assertEqual((destination / "docs/statistics/metrics.json").read_text(encoding="utf-8"),
+                             '{"current": "0.9.620"}')
+            # A missing statistics file is still provided from the development seed.
+            self.assertEqual((destination / "docs/statistics/HISTORY.md").read_text(encoding="utf-8"), "dev history")
 
     def test_syncs_allowlisted_github_inputs_and_removes_retired_content(self) -> None:
         with repo_tempdir() as root:

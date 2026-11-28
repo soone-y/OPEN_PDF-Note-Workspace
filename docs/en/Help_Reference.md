@@ -102,6 +102,8 @@ Do not edit `.clrop` in a text editor. Keep it beside its same-named PDF when co
 
 The `__pdf_note_workspace__` folder directly under the workspace holds the application's management data, split into folders by role. The same information is written to `__pdf_note_workspace__/DELETE_OR_KEEP.txt` (rewritten in the display language). When you move a workspace, move this folder with it. While you investigate a problem, do not delete any of these folders.
 
+While the application has the workspace open, it protects `__pdf_note_workspace__` and `__unsaved__` (which holds edits not yet integrated), including the folders directly inside `__unsaved__`, as in use. Deleting, moving or renaming these folders, or the workspace that contains them, fails with an "in use" message. Deleting an individual checkpoint file in `__unsaved__` also fails with "in use", whether it belongs to the open document or to a document you switched away from. When these operations are stopped, brief guidance near the lower-right corner explains that PDF Note Workspace is using them. If a checkpoint of the open document has still disappeared, the application recreates it from the content on screen before saving, switching or exiting.
+
 | Folder | Delete | When deleted | Recreated |
 |---|---|---|---|
 | `__settings__` | No | Settings return to their defaults and note identity records are rebuilt (note text is kept) | At the next start; settings when you next change them |

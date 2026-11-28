@@ -162,7 +162,11 @@ static bool RunUiAutomationPdfReopenHistoryFailureScenario(HWND owner,
     }
     // Model a completed checkpoint while retaining this session's undo stack.
     // The malformed file below represents a later external change to .clrop.
+    // The checkpoint is also integrated: leaving the integrate flag set with
+    // no stage would model an externally deleted checkpoint, which REC-05
+    // correctly re-protects from memory instead of reading the .clrop.
     g_annotsDirty = false;
+    g_annotsNeedsIntegrate = false;
     std::wstring error;
     if (!atomic_write::AtomicWriteUtf8(clropPath, "{", path.parent_path(), &error)) {
         return fail(L"Same-PDF reopen probe could not create its malformed .clrop fixture.");
@@ -172,7 +176,15 @@ static bool RunUiAutomationPdfReopenHistoryFailureScenario(HWND owner,
     const bool dialogClosed = EndOwnedDialogPresenceAutomation(owner, L"same-PDF annotation load failure", outError);
     if (reopened || !dialogClosed || CurrentLogicalPdfPath() != path.wstring() ||
         g_annots.size() != 2 || g_annots[1].id != firstDuplicateId) {
-        return fail(L"Failed same-PDF reopen did not retain the displayed annotations.");
+        // Name each failed condition so a single full-suite failure is diagnosable.
+        const std::wstring detail = L"Failed same-PDF reopen did not retain the displayed annotations"
+            L" (reopened=" + std::to_wstring(reopened ? 1 : 0) +
+            L" dialogClosed=" + std::to_wstring(dialogClosed ? 1 : 0) +
+            L" samePath=" + std::to_wstring(CurrentLogicalPdfPath() == path.wstring() ? 1 : 0) +
+            L" annots=" + std::to_wstring(g_annots.size()) +
+            L" secondId=" + std::to_wstring(g_annots.size() >= 2 && g_annots[1].id == firstDuplicateId ? 1 : 0) +
+            (outError && !outError->empty() ? L" dialog=" + *outError : std::wstring()) + L").";
+        return fail(detail.c_str());
     }
     SetFocus(g_hPdfView);
     if (!ExecutePdfUndoRedoFromFocus(owner, true) || g_annots.size() != 1 ||

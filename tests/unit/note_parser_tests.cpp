@@ -26,6 +26,7 @@
 #include "note/note_file_policy.h"
 #include "note_clro_fullwidth_regression.h"
 #include "note_m_heading_regression.h"
+#include "note_caret_navigation_regression.h"
 #include "note_list_marker_regression.h"
 #include "note_empty_container_regression.h"
 #include "note_clro_line_boundary_regression.h"
@@ -4545,6 +4546,7 @@ int main() {
         Expect(note_fence_export_test::Run(gdiMeasurementDc), "empty fenced code and Markdown title exports preserve complete source ownership");
         Expect(note_clro_line_boundary_test::RunLongVowelRule(gdiMeasurementDc), "CLRO exact long-vowel rule preserves prose, code/math, exports and editing transitions");
         Expect(note_clro_line_boundary_test::Run(gdiMeasurementDc), "CLRO physical lines bound row markup while explicitly paired markup and tags retain multiline scope");
+        Expect(note_caret_navigation_test::Run(gdiMeasurementDc), "caret placement follows the drawn rows: whole-word wrap, before-wrap clicks, raw-row vertical entry, syntax-only rows and visual-row Home/End");
         const auto mHeadings = note_m_heading_test::Run(gdiMeasurementDc);
         Expect(mHeadings.cases == 38 && mHeadings.parsing && mHeadings.literals && mHeadings.lineHeight,
                "m/m1..m5 heading aliases preserve literal syntax, six tiers, fullwidth settings and line-height values");
@@ -4754,6 +4756,62 @@ int main() {
         }();
         Expect(gdiVerticalNavigation,
             "vertical/page navigation shares measured hybrid geometry, skips reserved raw padding, retains preferred X, and bounds huge pages");
+        const bool gdiBlockMathUpwardEntry = [&]() {
+            // Entering a structured display-math block upward from the
+            // following row follows source order: the caret lands after the
+            // block's raw text, never at the block start. Down still enters
+            // at the block start. Single-line, multi-line and CRLF blocks.
+            struct Fixture { const wchar_t* text; size_t blockStart; size_t blockEnd; };
+            const Fixture fixtures[] = {
+                {L"prefix\n$$\nx^2+y\n$$\ntail tail tail", 7, 18},
+                {L"prefix\n$$x^2+y$$\ntail tail tail", 7, 16},
+                {L"prefix\r\n$$\r\nx^2+y\r\n$$\r\ntail tail tail", 8, 21},
+            };
+            for (const auto& fixture : fixtures) {
+                note::NoteTextCore core;
+                core.Reset(note::NoteId{1033}, note::NoteMetadata{L"block-math-up.md", L"block math up"},
+                    fixture.text, 463, 3);
+                auto input = gdiInput;
+                input.layout_key = {640, 96, 96, 7, 4, 8, false};
+                input.owner_input.visible_lines = {{0}, {core.logical_line_count()}};
+                std::shared_ptr<const note::NoteRenderFinalPublication> publication;
+                if (note::NoteRenderFinalTransaction::BuildComplete(core, input, gdiProvider, &publication) !=
+                    note::NoteRenderFinalCompleteBuildResult::Built) return false;
+                const auto buildFrame = [&](size_t row,
+                                            std::shared_ptr<const note::NoteRenderFinalPresentationSnapshot>* out) {
+                    auto owner = input.owner_input;
+                    owner.requested_editor_lines = {{{row}, {row + 1}}};
+                    owner.caret_line = row;
+                    return note::NoteRenderFinalPresentationSnapshot::Build(core, publication, owner,
+                        gdiProvider, out) == note::NoteRenderFinalPresentationSnapshotBuildResult::Built;
+                };
+                const size_t tailLine = core.logical_line_count() - 1;
+                const auto tail = note::NoteSourceLineMap::LineAt(core.source_line_map(), {tailLine});
+                if (!tail) return false;
+                std::shared_ptr<const note::NoteRenderFinalPresentationSnapshot> frame;
+                if (!buildFrame(tailLine, &frame)) return false;
+                for (const size_t column : {size_t{0}, size_t{3}, size_t{9}}) {
+                    const note::Utf16CodeUnitOffset from{tail->start.value + column};
+                    note::NoteRenderFinalCaretGeometry caret;
+                    note::Utf16CodeUnitOffset up{12345};
+                    if (note::ResolveNoteRenderFinalPresentationCaret(*frame, from, &caret) !=
+                            note::NoteRenderFinalPresentationInteractionResult::Resolved ||
+                        note::MoveNoteRenderFinalPresentationVertical(*frame, from, caret.x_px,
+                            note::NoteRenderFinalVerticalMove::Up, 1, &up) !=
+                            note::NoteRenderFinalPresentationInteractionResult::Resolved ||
+                        up.value != fixture.blockEnd) return false;
+                }
+                if (!buildFrame(0, &frame)) return false;
+                note::Utf16CodeUnitOffset down{12345};
+                if (note::MoveNoteRenderFinalPresentationVertical(*frame, {0}, 0,
+                        note::NoteRenderFinalVerticalMove::Down, 1, &down) !=
+                        note::NoteRenderFinalPresentationInteractionResult::Resolved ||
+                    down.value != fixture.blockStart) return false;
+            }
+            return true;
+        }();
+        Expect(gdiBlockMathUpwardEntry,
+            "Up into a structured display-math block from the next row lands after its raw text; Down enters at its start");
         const bool gdiAlignedMathNavigation = [&]() {
             for (const uint32_t dpi : {96u, 144u, 192u}) {
                 for (const auto alignment : {note::NoteRenderInlineMathVerticalAlignment::Top,
@@ -5642,7 +5700,7 @@ int main() {
         note::NoteTextCore gdiStyleCore;
         gdiStyleCore.Reset(
             note::NoteId{1003}, note::NoteMetadata{L"gdi-style.md", L"gdi-style"},
-            L"<char=ff0000>red</> <back=00ff00>back</> <u>under</> <x>strike</> [link](jump) <font=Consolas><s=32>large</></> <m=60>tall</>",
+            L"<char=ff0000>red</> <back=00ff00>back</> <u>under</> <x>strike</> <l=jump, la, lu>link</> [md](plain) <font=Consolas><s=32>large</></> <m=60>tall</>",
             427, 3);
         note::NoteRenderFinalCompleteBuildInput gdiStyleInput = gdiInput;
         gdiStyleInput.layout_key = {640, 96, 96, 7, 4, 8, true};
@@ -5665,7 +5723,18 @@ int main() {
             bool fontFamily = false;
             bool fontSize = false;
             bool lineHeight = false;
+            bool markdownLinkRun = false;
+            bool markdownLinkDecorated = false;
             for (const note::NoteRenderSourceRun& run : line.runs) {
+                if (run.kind == note::NoteRenderSourceRunKind::LinkText) {
+                    // [md](plain) is not navigable, so it must look like text.
+                    markdownLinkRun = true;
+                    for (const note::NoteRenderSourceStyleAttribute& style : run.styles) {
+                        markdownLinkDecorated = markdownLinkDecorated ||
+                            style.kind == note::StyleKind::LinkAccent ||
+                            style.kind == note::StyleKind::LinkUnderline;
+                    }
+                }
                 for (const note::NoteRenderSourceStyleAttribute& style : run.styles) {
                     textColour = textColour || style.kind == note::StyleKind::TextColor;
                     backgroundColour = backgroundColour || style.kind == note::StyleKind::BackgroundColor;
@@ -5679,7 +5748,8 @@ int main() {
                 }
             }
             return textColour && backgroundColour && underline && strike && link &&
-                fontFamily && fontSize && lineHeight;
+                fontFamily && fontSize && lineHeight &&
+                markdownLinkRun && !markdownLinkDecorated;
         }();
         const bool gdiStyleFontGeometry = [&]() {
             if (!gdiStylePublication || !gdiStylePublication->layout()) return false;
@@ -7043,7 +7113,7 @@ int main() {
                    gdiStyleSourceRuns && gdiStyleFontGeometry,
                "final source styles retain legacy visible-run semantics and their measured font geometry");
         Expect(gdiStyleSourceRuns,
-               "legacy visible source runs retain every parsed color, decoration, link, font, and line-height style");
+               "legacy visible source runs retain every parsed color, decoration, link, font, and line-height style, while a non-navigable Markdown link keeps plain text style");
         Expect(gdiStyleFontGeometry,
                "a legacy line-height style contributes its measured final row height");
         Expect(gdiStylePaintResult && gdiStyleBackgroundPainted,

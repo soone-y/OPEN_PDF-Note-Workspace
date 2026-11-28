@@ -683,8 +683,35 @@ static void ClearFinalNoteRenderState(HWND hWnd) {
     context.finalRenderLastCaretSource = {};
     context.finalRenderLastCaret.reset();
     context.finalVerticalNavigation.reset();
+    context.finalCaretBeforeWrap.reset();
     // Input ownership ends only at result/end/focus/note lifecycle events,
     // independently of whether a structured presentation is available.
+}
+
+static void SetFinalCaretAffinityHint(HWND hWnd, size_t offset,
+                                      note::NoteRenderFinalCaretAffinity affinity) {
+    if (!hWnd) return;
+    auto& hint = GetViewContext(hWnd).finalCaretBeforeWrap;
+    if (affinity != note::NoteRenderFinalCaretAffinity::BeforeVisualWrap) {
+        hint.reset();
+        return;
+    }
+    hint = LocalNoteViewContext::FinalCaretAffinityHint{
+        {CurrentNoteTextCoreOwner(), CurrentNoteTextCoreRevision()}, offset};
+}
+
+// The hint applies only to the exact caret and text revision it was made
+// for; any other caret position (arrow keys, typing, another click) drops it.
+static note::NoteRenderFinalCaretAffinity ConsumeFinalCaretAffinityHint(
+    HWND hWnd, note::Utf16CodeUnitOffset editorCaret, bool livePreedit) {
+    auto& hint = GetViewContext(hWnd).finalCaretBeforeWrap;
+    if (hint && !livePreedit && hint->offset == editorCaret.value &&
+        hint->source == note::NoteDerivedSnapshotIdentity{
+            CurrentNoteTextCoreOwner(), CurrentNoteTextCoreRevision()}) {
+        return note::NoteRenderFinalCaretAffinity::BeforeVisualWrap;
+    }
+    hint.reset();
+    return note::NoteRenderFinalCaretAffinity::AfterVisualWrap;
 }
 
 // Must run after a canonical editor event, never from WM_PAINT. `acceptedEdit`
@@ -786,6 +813,7 @@ static bool RefreshFinalNoteRenderFrameOnce(
         input.ime_preedit = std::move(imePreedit);
         input.editor_selection = editorSelection;
         input.editor_caret = editorCaret;
+        input.caret_affinity = ConsumeFinalCaretAffinityHint(hWnd, editorCaret, livePreedit);
         input.measurement_dc = measurementDc;
         input.measurement_options.math_cache = &GetViewContext(hWnd).mathCache;
         input.measurement_options.inline_math_vertical_alignment =

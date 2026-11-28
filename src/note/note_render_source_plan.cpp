@@ -927,10 +927,9 @@ void BindTableCell(const TableCellBinding& cell, NoteRenderSourceRun* run) {
         case InlineKind::Strike:
             AppendStyle(styles, StyleKind::Strike);
             break;
-        case InlineKind::Link:
-            AppendStyle(styles, StyleKind::LinkAccent);
-            AppendStyle(styles, StyleKind::LinkUnderline);
-            break;
+        // A Markdown [text](target) is not followed inside the app, so it
+        // keeps the surrounding text style. Only <link=...> is navigable and
+        // only its explicit la/lu attributes draw link decoration.
         default:
             break;
         }

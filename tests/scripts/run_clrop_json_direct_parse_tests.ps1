@@ -6,7 +6,6 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $outDir = Join-Path $repoRoot "out\tests"
-$src = Join-Path $repoRoot "tests\unit\clrop_json_direct_parse_tests.cpp"
 $exe = Join-Path $outDir "clrop_json_direct_parse_tests.exe"
 
 $compiler = Get-Command g++ -ErrorAction SilentlyContinue
@@ -16,25 +15,13 @@ if (-not $compiler) {
 $compilerDir = Split-Path -Parent $compiler.Source
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-
-$args = @(
-    "-std=gnu++17",
-    "-O2",
-    "-Wall",
-    "-Isrc",
-    "-Ithird_party/pdfium/include",
-    $src,
-    "src/clrop/json.cpp",
-    "-o",
-    $exe
-)
+. (Join-Path $PSScriptRoot "test_build_cache.ps1")
 
 Push-Location -LiteralPath $repoRoot
 try {
-    & $compiler.Source @args
-    if ($LASTEXITCODE -ne 0) {
-        throw "compile failed"
-    }
+    Invoke-TestBuild -Name "clrop_json_direct_parse_tests" -RepoRoot $repoRoot -Compiler $compiler.Source `
+        -CxxFlags @("-std=gnu++17", "-O2", "-Wall", "-Isrc", "-Ithird_party/pdfium/include") `
+        -Sources @("tests/unit/clrop_json_direct_parse_tests.cpp", "src/clrop/json.cpp") -Output $exe
 
     $oldPath = $env:PATH
     try {

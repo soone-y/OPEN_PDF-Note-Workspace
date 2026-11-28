@@ -9,10 +9,11 @@ $compiler = (Get-Command g++ -ErrorAction Stop).Source
 $exe = Join-Path $output 'pdf_pair_discovery_tests.exe'
 Push-Location -LiteralPath $repo
 try {
-    & $compiler -std=gnu++17 -O2 -Wall -Wextra -DCLROP_READ_ONLY_BUILD -municode -Isrc -Ithird_party/pdfium/include `
-        tests/unit/pdf_pair_discovery_tests.cpp src/clrop/pair_discovery.cpp src/clrop/json.cpp `
-        third_party/pdfium/lib/pdfium.dll.lib -o $exe
-    if ($LASTEXITCODE -ne 0) { throw "Discovery test compile failed: $output" }
+    . (Join-Path $PSScriptRoot "test_build_cache.ps1")
+    Invoke-TestBuild -Name 'pdf_pair_discovery_tests' -RepoRoot $repo -Compiler $compiler `
+        -CxxFlags @('-std=gnu++17', '-O2', '-Wall', '-Wextra', '-DCLROP_READ_ONLY_BUILD', '-municode', '-Isrc', '-Ithird_party/pdfium/include') `
+        -Sources @('tests/unit/pdf_pair_discovery_tests.cpp', 'src/clrop/pair_discovery.cpp', 'src/clrop/json.cpp') `
+        -LinkArguments @('third_party/pdfium/lib/pdfium.dll.lib', '-municode') -Output $exe
     $previousPath = $env:PATH
     try {
         $env:PATH = "$(Join-Path $repo 'third_party/pdfium/bin');$(Split-Path -Parent $compiler);$previousPath"

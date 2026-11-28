@@ -9,12 +9,10 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $outDir = Join-Path $repoRoot "out\tests"
-$src = Join-Path $repoRoot "tests\unit\note_parser_tests.cpp"
 if ($ArtifactName -notmatch '^[A-Za-z0-9._-]+$') {
     throw "ArtifactName must be a file-name-safe alias."
 }
 $exe = Join-Path $outDir "$ArtifactName.exe"
-$md4cObj = Join-Path $outDir "${ArtifactName}_md4c.obj"
 $md4cSource = if ($Md4cFatalFaults) {
     "tests/unit/note_md4c_fault_backend.c"
 } else {
@@ -28,22 +26,19 @@ if (-not $compiler) {
 $compilerDir = Split-Path -Parent $compiler.Source
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+. (Join-Path $PSScriptRoot "test_build_cache.ps1")
 
-$cArgs = @(
+$cFlags = @(
     "-x",
     "c",
     "-std=c99",
     "-O2",
     "-Wall",
     "-DMD4C_USE_UTF16",
-    "-Ithird_party/md4c/src",
-    "-c",
-    $md4cSource,
-    "-o",
-    $md4cObj
+    "-Ithird_party/md4c/src"
 )
 
-$cppArgs = @(
+$cxxFlags = @(
     "-O2",
     "-Wall",
     "-std=gnu++17",
@@ -51,36 +46,39 @@ $cppArgs = @(
     "-Ithird_party/md4c/src",
     "-Ithird_party/pdfium/include",
     "-Ithird_party/microtex/lib",
-    "-Ithird_party/microtex/platform/gdi_win",
-    $src,
+    "-Ithird_party/microtex/platform/gdi_win"
+)
+
+$testSources = @(
+    "tests/unit/note_parser_tests.cpp",
     "src/note/note_model.cpp",
-     "src/note/note_dirty_graph.cpp",
-     "src/note/note_influence.cpp",
-     "src/note/note_parser_checkpoint.cpp",
-     "src/note/note_source_coordinate_transform.cpp",
-     "src/note/note_syntax_snapshot.cpp",
-     "src/note/note_syntax_document.cpp",
-     "src/note/note_syntax_lexical.cpp",
-     "src/note/note_source_line_map.cpp",
-     "src/note/note_render_layout_snapshot.cpp",
-     "src/note/note_render_source_plan.cpp",
-     "src/note/note_render_placement_snapshot.cpp",
-     "src/note/note_presentation_owner_plan.cpp",
-     "src/note/note_render_final_publication.cpp",
-     "src/note/note_render_final_transaction.cpp",
-     "src/note/note_render_final_interaction.cpp",
-     "src/note/note_render_final_display_run.cpp",
-     "src/note/note_render_final_presentation_snapshot.cpp",
-     "src/note/note_render_final_presentation_interaction.cpp",
-     "src/note/note_render_final_ime_preedit_presentation.cpp",
-     "src/note/note_render_final_win32_adapter.cpp",
-     "src/note/note_render_final_style.cpp",
-     "src/note/note_render_final_gdi_measurement_provider.cpp",
-     "src/note/note_render_final_gdi_painter.cpp",
-     "src/note/note_line_sequence.cpp",
-     "src/note/note_text_piece_sequence.cpp",
-     "src/note/note_render_index_request.cpp",
-     "src/note/note_history.cpp",
+    "src/note/note_dirty_graph.cpp",
+    "src/note/note_influence.cpp",
+    "src/note/note_parser_checkpoint.cpp",
+    "src/note/note_source_coordinate_transform.cpp",
+    "src/note/note_syntax_snapshot.cpp",
+    "src/note/note_syntax_document.cpp",
+    "src/note/note_syntax_lexical.cpp",
+    "src/note/note_source_line_map.cpp",
+    "src/note/note_render_layout_snapshot.cpp",
+    "src/note/note_render_source_plan.cpp",
+    "src/note/note_render_placement_snapshot.cpp",
+    "src/note/note_presentation_owner_plan.cpp",
+    "src/note/note_render_final_publication.cpp",
+    "src/note/note_render_final_transaction.cpp",
+    "src/note/note_render_final_interaction.cpp",
+    "src/note/note_render_final_display_run.cpp",
+    "src/note/note_render_final_presentation_snapshot.cpp",
+    "src/note/note_render_final_presentation_interaction.cpp",
+    "src/note/note_render_final_ime_preedit_presentation.cpp",
+    "src/note/note_render_final_win32_adapter.cpp",
+    "src/note/note_render_final_style.cpp",
+    "src/note/note_render_final_gdi_measurement_provider.cpp",
+    "src/note/note_render_final_gdi_painter.cpp",
+    "src/note/note_line_sequence.cpp",
+    "src/note/note_text_piece_sequence.cpp",
+    "src/note/note_render_index_request.cpp",
+    "src/note/note_history.cpp",
     "src/note/note_layout.cpp",
     "src/note/note_kernel.cpp",
     "src/note/note_pending_edit_transaction.cpp",
@@ -104,33 +102,26 @@ $cppArgs = @(
     "src/note_view/note_math_preview.cpp",
     "src/math/math_box_render.cpp",
     "src/math/math_render_gdi.cpp",
-    "src/note/note_math_render_cache.cpp",
-    $md4cObj,
+    "src/note/note_math_render_cache.cpp"
+)
+
+$linkArguments = @(
     "-lgdi32",
-    "-lgdiplus",
-    "-o",
-    $exe
+    "-lgdiplus"
 )
 
 $microtexSources = (Get-Content -Raw -LiteralPath (Join-Path $repoRoot "scripts/build/build_sources.json") | ConvertFrom-Json).BuildSourceFiles |
     Where-Object { $_ -like 'third_party/microtex/*.cpp' }
-$cppArgs = @($microtexSources) + $cppArgs
+$testSources = @($microtexSources) + @($md4cSource) + $testSources
 
 if ($Md4cFatalFaults) {
-    $cppArgs = @("-DNOTE_MD4C_FATAL_FAULT_TEST") + $cppArgs
+    $cxxFlags = @("-DNOTE_MD4C_FATAL_FAULT_TEST") + $cxxFlags
 }
 
 Push-Location -LiteralPath $repoRoot
 try {
-    & $compiler.Source @cArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "compile failed"
-    }
-
-    & $compiler.Source @cppArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "compile failed"
-    }
+    Invoke-TestBuild -Name $ArtifactName -RepoRoot $repoRoot -Compiler $compiler.Source `
+        -Sources $testSources -CFlags $cFlags -CxxFlags $cxxFlags -LinkArguments $linkArguments -Output $exe
 
     . (Join-Path $repoRoot "scripts/build/sync_microtex_assets.ps1")
     Sync-MicrotexAssets -SourceRoot $repoRoot -DestinationRoot $outDir | Out-Null

@@ -1184,6 +1184,34 @@ static bool IsNoteWhitespaceChar(wchar_t ch) {
            ch == 0x3000;
 }
 
+// A vertical move into a structured row is resolved on that row's structured
+// glyphs, but the caret makes the row raw: revealed syntax (`# `, `- `,
+// fences) moves its text. With the caret already placed there (so the editor
+// selection, and hence the next frame, owns that row), rebuild the frame and
+// choose the column again on the raw row the user will actually see. The
+// display-math rule (Up lands after the block's raw text) is kept as is.
+static note::NoteRenderFinalCaretAffinity RefineFinalVerticalEntryInRawRow(
+    HWND hWnd, const note::NoteRenderFinalVerticalMoveResult& moved, bool upward,
+    int preferredX, note::Utf16CodeUnitOffset* destination) {
+    if (!moved.entered_structured_row || moved.block_math_end) return moved.affinity;
+    if (!RefreshFinalNoteRenderFrame(hWnd)) return moved.affinity;
+    const auto frame = GetViewContext(hWnd).finalRenderState.frame();
+    if (!frame || !frame->presentation() ||
+        frame->presentation()->SurfaceAt(moved.line_index) !=
+            note::NoteRenderFinalSurfaceKind::RawPaint) {
+        return moved.affinity;
+    }
+    note::Utf16CodeUnitOffset refined;
+    note::NoteRenderFinalCaretAffinity affinity = moved.affinity;
+    if (note::ResolveNoteRenderFinalPresentationRowEntry(*frame->presentation(), moved.line_index,
+            upward, preferredX, &refined, &affinity) !=
+        note::NoteRenderFinalPresentationInteractionResult::Resolved) {
+        return moved.affinity;
+    }
+    *destination = refined;
+    return affinity;
+}
+
 static bool MoveNoteCaretInFinalVerticalLayout(HWND hWnd, WPARAM key, LPARAM keyFlags,
                                               bool shiftDown) {
     if (!hWnd || g_noteImeComposing || g_noteNormalMode || !FinalFrameCanUseCustomPaint(hWnd)) return false;
@@ -1247,12 +1275,20 @@ static bool MoveNoteCaretInFinalVerticalLayout(HWND hWnd, WPARAM key, LPARAM key
     }
     RECT client{};
     if (!GetClientRect(hWnd, &client)) return false;
-    note::Utf16CodeUnitOffset destination;
-    if (note::MoveNoteRenderFinalPresentationVertical(*frame->presentation(), active, preferredX,
-            move, static_cast<uint64_t>(std::max<LONG>(1, client.bottom - client.top)), &destination) !=
+    note::NoteRenderFinalVerticalMoveResult moved;
+    if (note::MoveNoteRenderFinalPresentationVerticalWithResult(*frame->presentation(), active, preferredX,
+            move, static_cast<uint64_t>(std::max<LONG>(1, client.bottom - client.top)), &moved) !=
         note::NoteRenderFinalPresentationInteractionResult::Resolved) return false;
+    note::Utf16CodeUnitOffset destination = moved.offset;
     if (!shiftDown) anchor = destination.value;
     if (!SetNoteEditorSelectionFromCanonical(hWnd, anchor, destination.value)) return false;
+    const bool upward = key == VK_UP || key == VK_PRIOR;
+    const note::NoteRenderFinalCaretAffinity affinity =
+        RefineFinalVerticalEntryInRawRow(hWnd, moved, upward, preferredX, &destination);
+    if (!shiftDown) anchor = destination.value;
+    if (destination != moved.offset &&
+        !SetNoteEditorSelectionFromCanonical(hWnd, anchor, destination.value)) return false;
+    SetFinalCaretAffinityHint(hWnd, destination.value, affinity);
     context.finalVerticalNavigation = LocalNoteViewContext::FinalVerticalNavigation{
         source, {{std::min(anchor, destination.value)}, {std::max(anchor, destination.value)}},
         anchor, destination.value, preferredX, layoutKey};
@@ -1284,7 +1320,28 @@ static bool MoveNoteCaretToSmartHomeEnd(HWND hWnd, WPARAM vkey) {
             core->source_line_map(), { *caret });
         if (!line.has_value()) return false;
         size_t target = line->content_end.value;
-        if (vkey == VK_HOME) {
+        auto affinity = note::NoteRenderFinalCaretAffinity::AfterVisualWrap;
+        // On a wrapped line Home/End first go to the visual row's edge, as
+        // drawn; pressed again at that edge they reach the logical line's.
+        std::optional<note::NoteRenderFinalVisualRow> row;
+        if (FinalFrameCanUseCustomPaint(hWnd)) {
+            const auto frame = GetViewContext(hWnd).finalRenderState.frame();
+            note::NoteRenderFinalVisualRow resolved;
+            if (frame && frame->presentation() && !frame->presentation()->ime_preedit() &&
+                note::ResolveNoteRenderFinalPresentationVisualRow(*frame->presentation(), {*caret},
+                    frame->editor_caret().value == *caret ? frame->caret_affinity()
+                        : note::NoteRenderFinalCaretAffinity::AfterVisualWrap,
+                    &resolved) == note::NoteRenderFinalPresentationInteractionResult::Resolved &&
+                resolved.line_index.value == line->line_index.value) {
+                row = resolved;
+            }
+        }
+        if (vkey == VK_END && row && !row->last_row && *caret != row->end.value) {
+            target = row->end.value;
+            affinity = note::NoteRenderFinalCaretAffinity::BeforeVisualWrap;
+        } else if (vkey == VK_HOME && row && !row->first_row && *caret != row->start.value) {
+            target = row->start.value;
+        } else if (vkey == VK_HOME) {
             const std::wstring content = core->CopyRawRange(line->start, line->line.content_length);
             size_t leading = 0;
             while (leading < content.size() && (content[leading] == L' ' || content[leading] == L'\t')) {
@@ -1293,6 +1350,7 @@ static bool MoveNoteCaretToSmartHomeEnd(HWND hWnd, WPARAM vkey) {
             const size_t firstText = line->start.value + leading;
             target = *caret == firstText ? line->start.value : firstText;
         }
+        SetFinalCaretAffinityHint(hWnd, target, affinity);
         if (!SetNoteEditorSelectionFromCanonical(hWnd, target, target)) return false;
         SendMessageW(hWnd, EM_SCROLLCARET, 0, 0);
         InvalidateRect(hWnd, nullptr, FALSE);

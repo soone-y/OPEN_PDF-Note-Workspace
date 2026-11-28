@@ -10,9 +10,10 @@ $exe = Join-Path $outDir "md4c_allocation_failure_tests.exe"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Push-Location -LiteralPath $repoRoot
 try {
-    & $compiler.Source -std=c99 -O2 -Wall -Wextra -DMD4C_USE_UTF16 `
-        tests/unit/md4c_allocation_failure_tests.c -o $exe
-    if ($LASTEXITCODE -ne 0) { throw "MD4C allocation test compile failed" }
+    . (Join-Path $PSScriptRoot "test_build_cache.ps1")
+    Invoke-TestBuild -Name "md4c_allocation_failure_tests" -RepoRoot $repoRoot -Compiler $compiler.Source `
+        -CFlags @("-std=c99", "-O2", "-Wall", "-Wextra", "-DMD4C_USE_UTF16") `
+        -Sources @("tests/unit/md4c_allocation_failure_tests.c") -Output $exe
     & $exe
     if ($LASTEXITCODE -ne 0) { throw "MD4C allocation cleanup regression failed" }
 }

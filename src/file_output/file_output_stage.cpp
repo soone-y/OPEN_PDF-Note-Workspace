@@ -672,7 +672,31 @@ bool EnsureDir(const std::filesystem::path &dir) {
     return false;
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
-  return !ec;
+  if (ec)
+    return false;
+  // A stage folder recreated after a deletion is protected again at once.
+  PinWorkspaceManagementFolder(dir);
+  return true;
+}
+
+// Stage files hold edits that exist nowhere else once their document is
+// switched away, so each one is held open (no delete sharing) from the moment
+// it is written. Failing to hold never fails the write; REC-05 remains the
+// fallback for the open document.
+void ProtectStageFile(const std::filesystem::path &path) {
+  const auto root = StageRoot();
+  if (root.empty() || path.empty())
+    return;
+  const auto relative = path.lexically_normal().lexically_relative(root);
+  if (relative.empty() || *relative.begin() == L"..")
+    return;
+  DWORD error = ERROR_SUCCESS;
+  (void)document_source_protection::AcquireStageFile(path, &error);
+}
+
+// The app's own deletion of a stage file releases the hold first.
+bool RemoveStageFile(const std::filesystem::path &path, std::error_code &ec) {
+  return document_source_protection::RemoveStageFile(path, ec);
 }
 
 std::optional<std::string> ReadFileBytes(const std::filesystem::path &path) {
@@ -1026,11 +1050,11 @@ void DiscardNoteJournalSegmentsForStage(
     const std::filesystem::path &stagePath) {
   for (const auto &seg : ListNoteJournalSegmentsForStage(stagePath)) {
     std::error_code ec;
-    std::filesystem::remove(seg.path, ec);
+    RemoveStageFile(seg.path, ec);
   }
   for (const auto &seg : ListNoteEditJournalSegmentsForStage(stagePath)) {
     std::error_code ec;
-    std::filesystem::remove(seg.path, ec);
+    RemoveStageFile(seg.path, ec);
   }
 }
 
@@ -1039,7 +1063,7 @@ void DiscardNoteStageArtifactsForStage(const std::filesystem::path &stagePath) {
     return;
   DiscardNoteJournalSegmentsForStage(stagePath);
   std::error_code ec;
-  std::filesystem::remove(NoteStatePath(stagePath), ec);
+  RemoveStageFile(NoteStatePath(stagePath), ec);
 }
 
 uint64_t
@@ -1155,7 +1179,7 @@ bool SaveNoteStageState(const std::filesystem::path &stagePath,
                           state.textTailBytes.empty();
   if (stateEmpty) {
     std::error_code ec;
-    std::filesystem::remove(statePath, ec);
+    RemoveStageFile(statePath, ec);
     return true;
   }
   if (!EnsureDir(statePath.parent_path())) {
@@ -1179,6 +1203,7 @@ bool SaveNoteStageState(const std::filesystem::path &stagePath,
       *outErr = err;
     return false;
   }
+  ProtectStageFile(statePath);
   return true;
 }
 
@@ -1210,6 +1235,7 @@ bool WriteNoteJournalSegment(const std::filesystem::path &stagePath,
       *outErr = err;
     return false;
   }
+  ProtectStageFile(path);
   return true;
 }
 
@@ -1574,6 +1600,8 @@ bool WriteStageMetaFile(const StageMeta &meta, std::wstring *outErr = nullptr) {
       *outErr = err;
     return false;
   }
+  ProtectStageFile(meta.stagePath);
+  ProtectStageFile(meta.metaPath);
   RetainStagedSource(meta);
   return true;
 }
@@ -1809,10 +1837,10 @@ bool RemoveStageAndMeta(const std::filesystem::path &stagePath) {
   if (stagePath.empty())
     return true;
   std::error_code ec;
-  std::filesystem::remove(stagePath, ec);
+  RemoveStageFile(stagePath, ec);
   if (ec)
     return false;
-  std::filesystem::remove(StageMetaPath(stagePath), ec);
+  RemoveStageFile(StageMetaPath(stagePath), ec);
   if (ec)
     return false;
   document_source_protection::ReleaseStage(stagePath);
@@ -2261,7 +2289,7 @@ void DiscardAnnotJournalSegmentsForTarget(
     if (keepBaseRevision.has_value() && seg.baseRevision == *keepBaseRevision)
       continue;
     std::error_code ec;
-    std::filesystem::remove(seg.path, ec);
+    RemoveStageFile(seg.path, ec);
   }
 }
 
@@ -2271,7 +2299,7 @@ void DiscardAnnotJournalSegmentsForBase(const std::wstring &targetPath,
     if (seg.baseRevision != baseRevision)
       continue;
     std::error_code ec;
-    std::filesystem::remove(seg.path, ec);
+    RemoveStageFile(seg.path, ec);
   }
 }
 
@@ -2786,6 +2814,7 @@ bool WriteNoteEditJournalSegment(const std::filesystem::path &stagePath,
       *outErr = err;
     return false;
   }
+  ProtectStageFile(path);
   return true;
 }
 
@@ -3235,6 +3264,7 @@ bool WriteAnnotJournalSegment(const std::wstring &pdfPath,
       *outErr = err;
     return false;
   }
+  ProtectStageFile(path);
   return true;
 }
 
@@ -3910,6 +3940,7 @@ bool SaveNoteIfDirty(HWND owner) {
     return false;
   }
   if (!g_noteDirty) {
+    bool reprotect = false;
     if (g_noteNeedsIntegrate) {
       const std::string editorBytes = CaptureCurrentNoteBytes();
       if (DiscardDeferredEmptyNotePersistenceIfNeeded(owner, g_currentNotePath,
@@ -3918,7 +3949,17 @@ bool SaveNoteIfDirty(HWND owner) {
       }
       auto currentBytes =
           ReadFileBytes(std::filesystem::path(g_currentNotePath));
-      if (currentBytes.has_value() && *currentBytes == editorBytes) {
+      if ((!currentBytes.has_value() || *currentBytes != editorBytes) &&
+          !FindLatestStageMeta(file_output::StagedDiffKind::Note,
+                               g_currentNotePath)
+               .has_value()) {
+        // REC-05: the checkpoint disappeared after it was written (external
+        // deletion). The editor still holds the change, so write a new
+        // checkpoint from memory instead of reporting nothing to save.
+        preview_trace::Append(L"StageSave", L"note_stage_missing_reprotect");
+        g_noteDirty = true;
+        reprotect = true;
+      } else if (currentBytes.has_value() && *currentBytes == editorBytes) {
         auto latestStage = FindLatestStageMeta(
             file_output::StagedDiffKind::Note, g_currentNotePath);
         if (latestStage.has_value()) {
@@ -3932,8 +3973,10 @@ bool SaveNoteIfDirty(HWND owner) {
         ClearCurrentNoteEditorModifiedFlag(g_currentNotePath);
       }
     }
-    ConfigureAutoStageSaveScheduling(owner);
-    return true;
+    if (!reprotect) {
+      ConfigureAutoStageSaveScheduling(owner);
+      return true;
+    }
   }
   auto prepared = PrepareNoteStageSnapshotFromCurrentState();
   if (!prepared.has_value()) {
@@ -4104,10 +4147,20 @@ bool SaveAnnotationsIfDirty(HWND owner) {
     return false;
   }
   if (!g_annotsDirty && !g_pdf.editingText) {
-    TraceAnnotStageTiming(L"skip=clean", saveStartTick, saveStartTick, pdfPath,
-                          g_annots.size());
-    ConfigureAutoStageSaveScheduling(owner);
-    return true;
+    if (g_annotsNeedsIntegrate &&
+        !FindLatestStageMeta(StagedDiffKind::Clrop, pdfPath).has_value()) {
+      // REC-05: the checkpoint disappeared after it was written (external
+      // deletion). Re-protect the in-memory annotations; the snapshot path
+      // below drops the pending flag if they match the original.
+      TraceAnnotStageTiming(L"reprotect=stage_missing", saveStartTick,
+                            saveStartTick, pdfPath, g_annots.size());
+      g_annotsDirty = true;
+    } else {
+      TraceAnnotStageTiming(L"skip=clean", saveStartTick, saveStartTick,
+                            pdfPath, g_annots.size());
+      ConfigureAutoStageSaveScheduling(owner);
+      return true;
+    }
   }
 
   std::wstring err;
@@ -4980,7 +5033,7 @@ bool DiscardAllStagedDiffs(HWND owner) {
         break;
       if (!entry.is_regular_file(ec) || ec)
         continue;
-      std::filesystem::remove(entry.path(), ec);
+      RemoveStageFile(entry.path(), ec);
       ec.clear();
     }
   }
@@ -4994,7 +5047,7 @@ bool DiscardAllStagedDiffs(HWND owner) {
         break;
       if (!entry.is_regular_file(ec) || ec)
         continue;
-      std::filesystem::remove(entry.path(), ec);
+      RemoveStageFile(entry.path(), ec);
       ec.clear();
     }
   }
@@ -5007,7 +5060,7 @@ bool DiscardAllStagedDiffs(HWND owner) {
         break;
       if (!entry.is_regular_file(ec) || ec)
         continue;
-      std::filesystem::remove(entry.path(), ec);
+      RemoveStageFile(entry.path(), ec);
       ec.clear();
     }
   }

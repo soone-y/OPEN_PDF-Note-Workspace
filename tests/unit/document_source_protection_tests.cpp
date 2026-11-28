@@ -102,7 +102,26 @@ int SingleExternalOperation(const std::wstring& mode, const fs::path& path) {
         if (reader == INVALID_HANDLE_VALUE) return 2;
         CloseHandle(reader); return 0;
     }
+    if (mode == L"--write-only") {
+        // Notes and images permit external writers; this must stay silent.
+        HANDLE writer = CreateFileW(path.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (writer == INVALID_HANDLE_VALUE) return 4;
+        DWORD written = 0;
+        const bool wrote = SetFilePointer(writer, 0, nullptr, FILE_END) != INVALID_SET_FILE_POINTER &&
+            WriteFile(writer, "+", 1, &written, nullptr) && written == 1;
+        CloseHandle(writer);
+        return wrote ? 0 : 5;
+    }
+    if (mode == L"--rename-denied") {
+        // Moving a folder that contains a held item fails with access denied.
+        const bool moved = MoveFileExW(path.c_str(), (path.wstring() + L".external-move").c_str(), 0) != FALSE;
+        const DWORD error = GetLastError();
+        return !moved && (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION) ? 0 : 6;
+    }
     const bool changed = mode == L"--delete-only" ? DeleteFileW(path.c_str()) != FALSE :
+        mode == L"--rmdir-only" ? RemoveDirectoryW(path.c_str()) != FALSE :
         MoveFileExW(path.c_str(), (path.wstring() + L".external-move").c_str(), 0) != FALSE;
     return !changed && GetLastError() == ERROR_SHARING_VIOLATION ? 0 : 3;
 }
@@ -129,11 +148,17 @@ void WaitForObservation(const fs::path& path) {
         {
             const std::lock_guard<std::recursive_mutex> lock(document_source_protection::mutex);
             for (const auto& entry : document_source_protection::sources)
-                if (entry.second->path == key) watching = entry.second->observation.watching();
+                if (entry.second->path == key)
+                    watching = source_access::Observer::Instance().Watching(entry.second->observation);
         }
         if (!watching) Sleep(10);
     } while (!watching && GetTickCount64() < deadline);
-    Check(watching, "protected PDF is observing conflicting access");
+    Check(watching, "protected file is observing conflicting access");
+}
+void WaitForWatching(source_access::Observer::Id id) {
+    const auto deadline = GetTickCount64() + 5000;
+    while (!source_access::Observer::Instance().Watching(id) && GetTickCount64() < deadline) Sleep(10);
+    Check(source_access::Observer::Instance().Watching(id), "protected folder is observing conflicting access");
 }
 std::optional<document_source_protection::ProtectionNotice> WaitForProtectionNotice() {
     const auto deadline = GetTickCount64() + 5000;
@@ -179,13 +204,104 @@ void AccessNoticeTests(const fs::path& root) {
     // fail independently while the original sharing restriction remains valid.
     Source fallback;
     Check(fallback.Open(Key(moved), false, &error), "open a source with advisory observation unavailable");
-    SourceAccessObservation unavailable;
-    unavailable.Bind(fallback.handle);
-    Check(!unavailable.Poll(GetTickCount64()) && !unavailable.watching(), "rejected advisory observation remains unarmed");
+    const auto unavailable = source_access::Observer::Instance().Add(
+        fallback.handle, Key(moved), source_access::Kind::Document);
+    Sleep(300);
+    Check(!source_access::Observer::Instance().Watching(unavailable), "rejected advisory observation remains unarmed");
     SingleExternalProbe(moved, L"--delete-only");
-    unavailable.Stop(); fallback.Close();
+    source_access::Observer::Instance().Remove(unavailable); fallback.Close();
     Check(Read(moved) == "notice original bytes", "observer failure preserves the protected original");
     ReleaseAllDocumentOpenLocks();
+}
+// Notes, images, stage files and management folders share the PDF notice
+// path. Only operations the protection refuses are explained.
+void ExpandedNoticeTests(const fs::path& root) {
+    using namespace document_source_protection;
+    using source_access::Kind;
+    auto& observer = source_access::Observer::Instance();
+    ReleaseAllDocumentOpenLocks();
+    observer.DiscardNotice();
+    const auto base = root / L"expanded";
+    DWORD error = 0;
+
+    noticeCooldown = {};
+    const auto note = base / L"notes" / L"note.md";
+    Write(note, "note bytes"); Open(note); WaitForObservation(note);
+    SingleExternalProbe(note, L"--write-only");
+    Sleep(400);
+    Check(!TakeProtectionNotice(), "permitted external note writes stay silent");
+    WaitForObservation(note); SingleExternalProbe(note, L"--delete-only");
+    auto notice = WaitForProtectionNotice();
+    Check(notice && notice->kind == Kind::Document && notice->fileName == L"note.md",
+        "blocked deletion of an open note is explained");
+    noticeCooldown = {};
+    WaitForObservation(note); SingleExternalProbe(note.parent_path(), L"--rename-denied");
+    notice = WaitForProtectionNotice();
+    Check(notice && notice->kind == Kind::Document && notice->fileName == L"note.md",
+        "blocked move of a folder containing an open note is explained");
+    Check(Read(note) == "note bytes+", "note keeps the permitted external write and nothing else");
+    ReleaseDocumentOpenLock(note);
+
+    noticeCooldown = {};
+    const auto image = base / L"figure.png";
+    Write(image, "image bytes"); Open(image); WaitForObservation(image);
+    SingleExternalProbe(image, L"--rename-only");
+    notice = WaitForProtectionNotice();
+    Check(notice && notice->kind == Kind::Document && notice->fileName == L"figure.png",
+        "blocked move of an open image is explained");
+    ReleaseDocumentOpenLock(image);
+
+    noticeCooldown = {};
+    const auto stageFile = base / L"held.clrop.stage";
+    Write(stageFile, "stage bytes");
+    Check(AcquireStageFile(stageFile, &error), "hold a stage file");
+    WaitForObservation(stageFile); SingleExternalProbe(stageFile, L"--delete-only");
+    notice = WaitForProtectionNotice();
+    Check(notice && notice->kind == Kind::StageFile, "blocked deletion of a stage file is explained as unintegrated edits");
+    Check(Read(stageFile) == "stage bytes", "stage file survives the blocked deletion");
+
+    noticeCooldown = {};
+    const auto folder = base / L"managed";
+    fs::create_directories(folder);
+    HANDLE pin = CreateFileW(ToExtendedWin32PathIfAbsoluteLocal(folder).c_str(),
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    Check(pin != INVALID_HANDLE_VALUE, "pin an observed folder fixture");
+    const auto folderId = observer.Add(pin, folder.wstring(), Kind::Folder);
+    WaitForWatching(folderId);
+    {
+        // The app's own stage deletion holds the registry lock while the
+        // folder's break needs an acknowledgment; it must not wait for it.
+        const auto child = folder / L"child.stage";
+        Write(child, "child");
+        Check(AcquireStageFile(child, &error), "hold a stage file inside the observed folder");
+        WaitForWatching(folderId);
+        const auto started = GetTickCount64();
+        std::error_code ec;
+        bool removed = false;
+        {
+            const std::lock_guard<std::recursive_mutex> lock(mutex);
+            removed = RemoveStageFile(child, ec);
+        }
+        Check(removed && !ec, "own stage deletion inside an observed folder succeeds");
+        Check(GetTickCount64() - started < 2000, "own deletion is not stalled by folder observation");
+    }
+    Sleep(400);
+    Check(!TakeProtectionNotice(), "changes inside an observed folder stay silent");
+    WaitForWatching(folderId); SingleExternalProbe(folder, L"--rmdir-only");
+    notice = WaitForProtectionNotice();
+    Check(notice && notice->kind == Kind::Folder && notice->fileName == L"managed",
+        "blocked deletion of a management folder is explained");
+    noticeCooldown = {};
+    WaitForWatching(folderId); SingleExternalProbe(folder, L"--rename-only");
+    notice = WaitForProtectionNotice();
+    Check(notice && notice->kind == Kind::Folder, "blocked move of a management folder is explained");
+    observer.Remove(folderId);
+    CloseHandle(pin);
+    ReleaseAllStageFiles();
+    ReleaseAllDocumentOpenLocks();
+    noticeCooldown = {};
+    observer.DiscardNotice();
 }
 std::wstring conflictPath;
 std::atomic<bool> injectConflict{false};
@@ -623,10 +739,13 @@ void Tests(const fs::path& root) {
     BlockedExternally(longPath);
     ReleaseDocumentOpenLock(longPath); FreeToMove(longPath);
     AccessNoticeTests(root);
+    ExpandedNoticeTests(root);
 }
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && (std::wstring(argv[1]) == L"--read-only" ||
-        std::wstring(argv[1]) == L"--delete-only" || std::wstring(argv[1]) == L"--rename-only"))
+        std::wstring(argv[1]) == L"--delete-only" || std::wstring(argv[1]) == L"--rename-only" ||
+        std::wstring(argv[1]) == L"--write-only" || std::wstring(argv[1]) == L"--rename-denied" ||
+        std::wstring(argv[1]) == L"--rmdir-only"))
         return SingleExternalOperation(argv[1], argv[2]);
     if (argc == 3 && std::wstring(argv[1]) == L"--probe") return ExternalProbe(argv[2]);
     if (argc == 3 && std::wstring(argv[1]) == L"--probe-write") return ExternalProbe(argv[2], true);

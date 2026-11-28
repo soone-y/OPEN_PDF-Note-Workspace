@@ -24,8 +24,7 @@ namespace note {
 [[nodiscard]] inline bool IsStandardNotePath(const std::filesystem::path& path) {
     const auto extension = NoteFileExtension(path);
     return extension == L".txt" || extension == L".csv" || extension == L".md" ||
-           extension == L".markdown" || extension == L".note" || extension == L".tex" ||
-           extension == L".icr" || extension == L".clro";
+           extension == L".markdown" || extension == L".tex" || extension == L".clro";
 }
 
 // A rename must not disguise text as a supported binary document, executable,

@@ -75,6 +75,9 @@ $replacement = @'
     if ($env:PDF_NOTE_CHECK_FIXTURE_MODE -eq 'interrupt' -and $script:CurrentStepName -eq 'Build') {
         Invoke-LoggedCommand -FilePath $powershellExe -Arguments @('-NoProfile', '-Command', 'exit 130')
     }
+    if ($env:PDF_NOTE_CHECK_FIXTURE_MODE -eq 'parallel_fail' -and $script:CurrentStepName -eq 'Text Encoding Tests') {
+        throw 'fixture concurrent failure'
+    }
     if ($env:PDF_NOTE_CHECK_FIXTURE_MODE -eq 'multiple') {
         switch ($script:CurrentStepName) {
             'Build' { throw 'fixture build failure' }
@@ -105,12 +108,15 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Ou
                                        text=True, encoding="utf-8", errors="replace", env=environment, timeout=30)
             self.assertEqual(generated.returncode, 0, generated.stderr)
             fixture = root / "tests/scripts/run_repo_checks.ps1"
+            # "serial" repeats the aggregate case with concurrency disabled.
             for case, aggregate, mode in (("multiple", True, "multiple"), ("success", True, "success"),
-                                           ("fail_fast", False, "multiple"), ("interrupt", True, "interrupt")):
+                                           ("fail_fast", False, "multiple"), ("interrupt", True, "interrupt"),
+                                           ("serial", True, "multiple")):
                 with self.subTest(case=case):
                     environment["PDF_NOTE_CHECK_FIXTURE_MODE"] = mode
                     log_dir = root / case
-                    args = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(fixture), "-LogDir", str(log_dir), "-FailureTailLines", "1"]
+                    args = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(fixture), "-LogDir", str(log_dir), "-FailureTailLines", "1",
+                            "-MaxParallel", "1" if case == "serial" else "4"]
                     if aggregate:
                         args += ["-ContinueOnFailure"]
                     result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=60)
@@ -130,6 +136,24 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Ou
                             detail = Path(row["log"]).read_text(encoding="utf-8-sig")
                             self.assertIn("status: " + row["status"], detail)
                     self.assertIn("Repository check summary:", result.stdout)
+                    reached_pool = aggregate and mode != "interrupt" and case != "serial"
+                    self.assertEqual("checks concurrently" in result.stdout, reached_pool, result.stdout)
+            # Without -ContinueOnFailure a concurrent failure stops new launches
+            # and every serial check after the pool; Build still passed first.
+            environment["PDF_NOTE_CHECK_FIXTURE_MODE"] = "parallel_fail"
+            fast_logs = root / "parallel_fail"
+            fast = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(fixture),
+                                   "-LogDir", str(fast_logs), "-FailureTailLines", "1", "-MaxParallel", "2"],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=60)
+            self.assertEqual(fast.returncode, 1, fast.stdout + fast.stderr)
+            stopped = {row["name"]: row for row in json.loads((fast_logs / "summary.json").read_text(encoding="utf-8-sig"))["steps"]}
+            self.assertEqual(stopped["Build"]["status"], "PASS")
+            self.assertEqual(stopped["Text Encoding Tests"]["status"], "FAIL")
+            self.assertIn("fixture concurrent failure", stopped["Text Encoding Tests"]["error"])
+            self.assertEqual(stopped["Workspace Memo Tests"]["status"], "NOT_RUN")
+            self.assertEqual(stopped["Binary Artifact Network Import Scan"]["status"], "NOT_RUN")
+            self.assertEqual([row["name"] for row in stopped.values() if row["status"] == "FAIL"], ["Text Encoding Tests"])
+            environment["PDF_NOTE_CHECK_FIXTURE_MODE"] = "success"
             # A requested-but-disabled check must remain in the denominator.
             skipped_logs = root / "disabled"
             skipped = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(fixture),

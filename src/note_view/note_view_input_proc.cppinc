@@ -117,6 +117,9 @@ struct NotePointerPresentationHit {
     // legacy target is accepted by HandleLinkIdJump.
     std::optional<std::wstring> final_legacy_link_id;
     bool native_raw_surface = true;
+    // The hit structured row paints no source text (a code fence); its X is
+    // re-resolved once the row is raw. See NoteRenderFinalHit.
+    bool syntax_only_row = false;
 };
 
 // The final route accepts only coordinates proven against the current
@@ -158,6 +161,10 @@ static NotePointerPresentationHit ResolveNotePointerPresentationHit(HWND hWnd,
             if (finalHit.is_legacy_link_id && !finalHit.link_target.empty()) {
                 hit.final_legacy_link_id = finalHit.link_target;
             }
+            hit.syntax_only_row = finalHit.syntax_only_row;
+            // Every pointer caller places the caret at this hit. Keep the row
+            // the user pointed at when the offset is also a wrap boundary.
+            SetFinalCaretAffinityHint(hWnd, finalHit.source_offset.value, finalHit.caret_affinity);
             // A final RawPaint surface is still custom-painted; unlike the
             // old native raw rows it must keep final coordinates for a second
             // click, selection drag, and link hit testing.
@@ -1740,6 +1747,22 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     SendMessageW(hWnd, EM_SETSEL,
                                  static_cast<WPARAM>(*editorIdx),
                                  static_cast<LPARAM>(*editorIdx));
+                    if (pointerHit.syntax_only_row && !linkId) {
+                        // A code fence row shows no source text while
+                        // structured. Once the click makes it raw, place the
+                        // caret under the pointer in the revealed syntax.
+                        RefreshFinalNoteRenderFrame(hWnd);
+                        const NotePointerPresentationHit rawHit =
+                            ResolveNotePointerPresentationHit(
+                                hWnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                        if (rawHit.raw_index && rawHit.editor_index && !rawHit.syntax_only_row &&
+                            FindLineForRaw(*rawHit.raw_index) == FindLineForRaw(idx)) {
+                            g_noteRenderSelectAnchor = *rawHit.raw_index;
+                            SendMessageW(hWnd, EM_SETSEL,
+                                         static_cast<WPARAM>(*rawHit.editor_index),
+                                         static_cast<LPARAM>(*rawHit.editor_index));
+                        }
+                    }
                 }
                 SetFocus(hWnd);
                 EndNoteOpeningFocusVisualHold(hWnd);

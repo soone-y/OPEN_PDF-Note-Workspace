@@ -264,17 +264,34 @@ private:
         text[1] >= 0xDC00 && text[1] <= 0xDFFF ? 2 : 1;
 }
 
+// Ideographic and other scripts written without spaces may wrap between any
+// two characters; Latin words wrap only after a space, tab, '-' or '/'.
+[[nodiscard]] bool WrapsBetweenAnyCharacters(wchar_t ch) noexcept {
+    return (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7AF) ||
+           (ch >= 0xD800 && ch <= 0xDFFF) || (ch >= 0xF900 && ch <= 0xFAFF) ||
+           (ch >= 0xFE30 && ch <= 0xFE4F) || (ch >= 0xFF00 && ch <= 0xFFEF);
+}
+
+[[nodiscard]] bool IsWrapOpportunity(std::wstring_view text, size_t count) noexcept {
+    if (count == 0 || count >= text.size()) return true;
+    const wchar_t previous = text[count - 1];
+    return previous == L' ' || previous == L'\t' || previous == L'-' || previous == L'/' ||
+           WrapsBetweenAnyCharacters(previous) || WrapsBetweenAnyCharacters(text[count]);
+}
+
+// Longest prefix of at most `maximum` code units ending at a wrap
+// opportunity, or 0 when the first word does not fit. The caller then moves
+// the word to the next visual row; only a word wider than a whole row is
+// split between characters.
 [[nodiscard]] size_t PreferredWrapCount(std::wstring_view text, size_t maximum) noexcept {
     maximum = std::min(maximum, text.size());
     while (maximum > 0 && !IsUtf16SplitSafe(text, maximum)) --maximum;
-    if (maximum == 0) return 0;
     for (size_t candidate = maximum; candidate > 0; --candidate) {
-        const wchar_t previous = text[candidate - 1];
-        if (previous == L' ' || previous == L'\t' || previous == L'-' || previous == L'/') {
+        if (IsUtf16SplitSafe(text, candidate) && IsWrapOpportunity(text, candidate)) {
             return candidate;
         }
     }
-    return maximum;
+    return 0;
 }
 
 [[nodiscard]] bool LastSourceOffsetAtDisplayBoundary(
@@ -418,6 +435,7 @@ struct FlowCursor {
                 return false;
             }
             size_t take = remaining.size();
+            bool rowEndsAfterTake = false;
             if (wordWrap) {
                 const int available = cursor->content_right_px - cursor->x_px;
                 size_t fitting = 0;
@@ -425,12 +443,24 @@ struct FlowCursor {
                     if (remainingPrefix[index] > available) break;
                     fitting = index;
                 }
-                if (fitting == 0 && cursor->x_px != cursor->content_left_px) {
+                const bool atRowStart = cursor->x_px == cursor->content_left_px;
+                if (fitting == 0 && !atRowStart) {
                     if (!AdvanceToNextVisualRow(cursor)) return false;
                     continue;
                 }
                 if (fitting == 0) fitting = FirstScalarLength(remaining);
-                if (fitting < remaining.size()) take = PreferredWrapCount(remaining, fitting);
+                if (fitting < remaining.size()) {
+                    take = PreferredWrapCount(remaining, fitting);
+                    if (take == 0 && !atRowStart) {
+                        // The first word of this run does not fit the rest of
+                        // the row: move it whole instead of splitting it.
+                        if (!AdvanceToNextVisualRow(cursor)) return false;
+                        continue;
+                    }
+                    // A word wider than a whole row is split at the row edge.
+                    if (take == 0) take = fitting;
+                    rowEndsAfterTake = true;
+                }
                 if (take == 0) take = FirstScalarLength(remaining);
             }
             while (take > 0 && !IsUtf16SplitSafe(remaining, take)) --take;
@@ -462,6 +492,12 @@ struct FlowCursor {
             cursor->x_px += widthPx;
             displayStart += take;
             sourceStart = sourceEnd;
+            // The rest of this run starts the next visual row. Filling the
+            // remaining width would split the next word.
+            if (rowEndsAfterTake && displayStart < display.display_text.size() &&
+                !AdvanceToNextVisualRow(cursor)) {
+                return false;
+            }
         }
         if (candidate.fragments.empty() || candidate.boundaries.size() < 2) return false;
         int left = std::numeric_limits<int>::max();

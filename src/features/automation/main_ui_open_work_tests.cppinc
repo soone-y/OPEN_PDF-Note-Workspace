@@ -346,7 +346,7 @@ static bool RunUiAutomationSourceProtectionNoticeScenario(HWND owner, const std:
     {
         const std::lock_guard<std::recursive_mutex> lock(document_source_protection::mutex);
         document_source_protection::noticeCooldown = {};
-        document_source_protection::pendingNoticeSource.reset();
+        source_access::Observer::Instance().DiscardNotice();
     }
     const auto waitForObservation = [&]() {
         const auto key = document_source_protection::Key(pdf);
@@ -355,7 +355,7 @@ static bool RunUiAutomationSourceProtectionNoticeScenario(HWND owner, const std:
             {
                 const std::lock_guard<std::recursive_mutex> lock(document_source_protection::mutex);
                 for (const auto& entry : document_source_protection::sources)
-                    if (entry.second->path == key && entry.second->observation.watching()) return true;
+                    if (entry.second->path == key && source_access::Observer::Instance().Watching(entry.second->observation)) return true;
             }
             if (!PumpOpenWorkMessages()) return false;
             Sleep(10);

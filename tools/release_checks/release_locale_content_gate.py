@@ -112,7 +112,7 @@ STARTER_SESSION = {
     "ja": ("01_講義サンプル/第01回_基本操作", "使い方_基本操作.pdf", "ノート_基本操作.clro"),
     "en": ("01_Lecture_Samples/Session_01_Basics", "basic_workflow_guide.pdf", "basic_operations.clro"),
 }
-NOTE_SUFFIXES = {".txt", ".csv", ".md", ".markdown", ".note", ".tex", ".icr", ".clro"}
+NOTE_SUFFIXES = {".txt", ".csv", ".md", ".markdown", ".tex", ".clro"}
 
 
 def markdown_prose(text: str) -> str:

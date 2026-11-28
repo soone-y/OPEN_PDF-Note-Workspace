@@ -10,9 +10,10 @@ $compiler = Get-Command g++ -ErrorAction Stop
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Push-Location -LiteralPath $repoRoot
 try {
-    & $compiler.Source -std=gnu++17 -O2 -Wall -Wextra -Isrc -Ithird_party/pdfium/include `
-        tests/unit/annot_stage_replay_tests.cpp src/clrop/json.cpp -o $exe
-    if ($LASTEXITCODE -ne 0) { throw "annotation stage replay compile failed" }
+    . (Join-Path $PSScriptRoot "test_build_cache.ps1")
+    Invoke-TestBuild -Name "annot_stage_replay_tests" -RepoRoot $repoRoot -Compiler $compiler.Source `
+        -CxxFlags @("-std=gnu++17", "-O2", "-Wall", "-Wextra", "-Isrc", "-Ithird_party/pdfium/include") `
+        -Sources @("tests/unit/annot_stage_replay_tests.cpp", "src/clrop/json.cpp") -Output $exe
     $priorPath = $env:PATH
     try {
         $env:PATH = (Split-Path -Parent $compiler.Source) + ";" + $priorPath

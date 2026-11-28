@@ -102,8 +102,7 @@ struct FinalPaintRunStyle {
     } else if (text.mode == FinalStyleColorMode::HighContrast) {
         resolved.text = HighContrastText(resolved.background);
     }
-    if (run.kind == NoteRenderSourceRunKind::LinkText ||
-        HasStyle(run, StyleKind::LinkAccent)) {
+    if (HasStyle(run, StyleKind::LinkAccent)) {
         resolved.text = options.theme.link;
     }
     resolved.underline = HasStyle(run, StyleKind::Underline) ||

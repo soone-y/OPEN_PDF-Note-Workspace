@@ -176,7 +176,7 @@ In `.clro`, a table ends before a line containing no ASCII `|`. You can begin or
 ![Image description](figure.png)
 ```
 
-Inline and reference-style links can be written. Image syntax provides description text and a reference target; it does not embed a rendered image in the note. Writing a URL does not initiate communication or downloads. Link display and supported in-app navigation are separate capabilities.
+Inline and reference-style links can be written. Image syntax provides description text and a reference target; it does not embed a rendered image in the note. Writing a URL does not initiate communication or downloads. These links are not followed inside the app, so they are shown as ordinary text without link color or underline. HTML export still writes them as links. For in-app navigation, use the Note/PDF links described below.
 
 ### Custom formatting attributes `c`
 

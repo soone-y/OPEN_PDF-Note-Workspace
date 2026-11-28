@@ -1443,6 +1443,7 @@ static void ReloadWorkspaceFromRoot(HWND hWnd, const std::wstring& root, bool pr
     g_config = LoadWorkspaceConfig(g_workspaceRoot);
     ApplyRuntimeLogConfigFromWorkspace(g_workspaceRoot, g_config);
     EnsureWorkspaceResourceDirs(nullptr);
+    PinWorkspaceManagementFolders();
     {
         std::wstring identityErr;
         if (!note::ConfigureRuntimeNoteIdentityStore(

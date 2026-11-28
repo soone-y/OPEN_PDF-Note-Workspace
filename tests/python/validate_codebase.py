@@ -1312,9 +1312,16 @@ def find_png_export_quality_regressions() -> list[str]:
             "0, FPDF_ANNOT | FPDF_LCD_TEXT)": "PNG export must render native PDF annotations as well as the separate app layer",
         },
         "src/ui/dialogs/export_dialog.cpp": {
-            "288 DPI": "PNG export UI must present a high-detail preset",
+            'localization::Text(L"export.png_dpi_288")': "PNG export UI must present a high-detail preset",
             "可逆PNG / 約 ": "PNG export UI must show format, DPI, and pixel-count guidance",
             "file_output::kPdfPngMaxPixels": "PNG export UI must use the same safe pixel limit as the export API",
+        },
+        # The preset label lives in each locale catalog; both must keep it.
+        "locales/ja.json": {
+            '"export.png_dpi_288": "288 DPI': "Japanese PNG export UI must label the 288 DPI high-detail preset",
+        },
+        "locales/en.json": {
+            '"export.png_dpi_288": "288 DPI': "English PNG export UI must label the 288 DPI high-detail preset",
         },
         "src/features/automation/main_ui_automation.cppinc": {
             "ReadPngDimensions": "PNG automation must inspect the encoded image dimensions",

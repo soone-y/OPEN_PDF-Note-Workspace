@@ -1257,7 +1257,7 @@ def main():
 
             current = rename(3313, current, ["bad.exe", "no_extension", "bad.pdf", "bad?.txt",
                                             "bad.docx", "bad.xlsx", "bad.pptx", "bad.dll", "bad.png"], "renamed.md")
-            for extension in (".markdown", ".csv", ".tex", ".note", ".icr", ".clro", ".txt"):
+            for extension in (".markdown", ".csv", ".tex", ".clro", ".txt"):
                 current = rename(3313, current, [], "renamed" + extension)
             rename(3313, current, ["still-invalid.pdf"])
             # Rejection keeps the same name editor and does not register a suffix.

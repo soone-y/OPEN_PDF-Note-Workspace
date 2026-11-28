@@ -53,7 +53,14 @@ param(
     [string]$LogDir = "",
     # CI only: heavy Python tool tests proven unaffected, and where per-test results go.
     [string]$PythonToolTestSkipFile = "",
-    [string]$PythonToolTestResultsDir = ""
+    [string]$PythonToolTestResultsDir = "",
+    # Concurrent worker processes for the checks listed in $parallelSafeSteps.
+    # 0 selects a value from the processor count; 1 runs every check in order.
+    [ValidateRange(0, 64)]
+    [int]$MaxParallel = 0,
+    # Internal: run one planned step in a worker process and write its result.
+    [string]$WorkerStep = "",
+    [string]$WorkerResultPath = ""
 )
 
 # The literal Invoke-Step names are the runner's catalog; Office has three
@@ -80,6 +87,8 @@ $script:PlanningSteps = $true
 $script:PlannedSteps = [System.Collections.Generic.List[object]]::new()
 $script:StepResults = [ordered]@{}
 $script:RunError = ""
+$script:RepoCheckBoundParameters = @{}
+foreach ($entry in $PSBoundParameters.GetEnumerator()) { $script:RepoCheckBoundParameters[$entry.Key] = $entry.Value }
 $script:RequestedSkipOptions = @($PSBoundParameters.Keys | Where-Object {
     $_ -like 'Skip*' -and [bool]$PSBoundParameters[$_]
 })
@@ -157,6 +166,10 @@ $repoCheckLogRoot = $LogDir
 if ([string]::IsNullOrWhiteSpace($repoCheckLogRoot)) {
     $stamp = (Get-Date -Format "yyyyMMdd_HHmmss") + "_" + [guid]::NewGuid().ToString("N")
     $repoCheckLogRoot = Join-Path $repoRoot "out/logs/repo_checks/$stamp"
+}
+elseif (-not [System.IO.Path]::IsPathRooted($repoCheckLogRoot)) {
+    # Steps run inside the repository root; check workers need the same path.
+    $repoCheckLogRoot = Join-Path $repoRoot $repoCheckLogRoot
 }
 $script:CurrentStepLogPath = ""
 $script:CurrentStepName = ""
@@ -844,6 +857,179 @@ function Invoke-LibreOfficeRuntimeGate {
     )
 }
 
+# Checks that may run concurrently. Each one neither starts the application,
+# a test desktop, LibreOffice, nor the clipboard, writes only its own
+# out/tests artifacts, and reads tracked sources or the finished build. Every
+# other check (application and desktop tests, the tracked site output writer,
+# Build and Version Consistency) keeps its in-process order after them.
+$parallelSafeSteps = @(
+    "Text Integrity Gate", "Dependency Security Gate", "Codebase Validation",
+    "Repository Script and Text Gate", "Safety Scans", "Publish Version History Tests",
+    "Atomic Write Tests", "Path Safety Tests", "Fault Injection Tests", "Note Parser Tests",
+    "Mermaid Subset Parser Tests", "Clrop JSON Direct Parse Tests", "Input Fuzz Regression Tests",
+    "PDF Annotation Export And Interoperability Tests", "Clrop File Safety Tests",
+    "DOCX Space Protection Tests", "Text Encoding Tests", "Runtime Dependency Tests",
+    "Script Resistance Tests", "LibreOffice Runtime Gate", "Binary Artifact Network Import Scan"
+) + @($pythonToolGroups | Where-Object { $_ -ne "isolated_app" } | ForEach-Object { "Python Tool Tests ($_)" })
+if ($IncludeOfficeConversionTests -and -not [string]::IsNullOrWhiteSpace($OfficeSoffice)) {
+    # With -Soffice the DOCX check also starts LibreOffice.
+    $parallelSafeSteps = @($parallelSafeSteps | Where-Object { $_ -ne "DOCX Space Protection Tests" })
+}
+$serialPrefixSteps = @("Build", "Version Consistency")
+
+function Get-RepoCheckParallelism {
+    if ($MaxParallel -gt 0) { return $MaxParallel }
+    return [Math]::Max(1, [Math]::Min(6, [int][Math]::Floor([Environment]::ProcessorCount / 2)))
+}
+
+function Get-RepoCheckWorkerArguments {
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$ResultPath)
+    # Forward every option that shapes a step's action; the worker never builds
+    # and executes only the named step with the parent's log directory.
+    $excluded = @("OnlyStep", "ListSteps", "ContinueOnFailure", "SkipBuild", "LogDir", "Rebuild", "Release",
+                  "MaxParallel", "WorkerStep", "WorkerResultPath")
+    $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    foreach ($key in @($script:RepoCheckBoundParameters.Keys | Sort-Object)) {
+        if ($key -in $excluded) { continue }
+        $value = $script:RepoCheckBoundParameters[$key]
+        if ($value -is [System.Management.Automation.SwitchParameter]) {
+            if ($value.IsPresent) { $arguments += "-$key" }
+        } elseif ($null -ne $value -and -not ($value -is [string] -and [string]::IsNullOrEmpty($value))) {
+            if ($value -is [array]) { throw "Array option cannot be forwarded to a check worker: $key" }
+            $arguments += @("-$key", [string]$value)
+        }
+    }
+    return $arguments + @("-SkipBuild", "-LogDir", $repoCheckLogRoot, "-WorkerStep", $Name, "-WorkerResultPath", $ResultPath)
+}
+
+function ConvertTo-RepoCheckCommandLine {
+    param([Parameter(Mandatory)][string[]]$Arguments)
+    return (($Arguments | ForEach-Object {
+        if ($_ -ne '' -and $_ -notmatch '[\s"]') { $_ }
+        else {
+            $escaped = [regex]::Replace($_, '(\\*)"', { param($m) ($m.Groups[1].Value * 2) + '\"' })
+            '"' + [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 }) + '"'
+        }
+    }) -join ' ')
+}
+
+function Complete-RepoCheckWorker {
+    param([Parameter(Mandatory)]$Worker)
+    $Worker.Process.WaitForExit()
+    $record = $script:StepResults[$Worker.Name]
+    $result = $null
+    if (Test-Path -LiteralPath $Worker.ResultPath -PathType Leaf) {
+        try { $result = Get-Content -LiteralPath $Worker.ResultPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $result = $null }
+    }
+    if ($null -ne $result -and $result.status -in @("PASS", "FAIL")) {
+        $record.status = [string]$result.status
+        $record.error = [string]$result.error
+        $record.elapsed_seconds = [double]$result.elapsed_seconds
+        $record.log = [string]$result.log
+        if ([bool]$result.interrupted) { $script:Interrupted = $true }
+    } else {
+        $record.status = "FAIL"
+        $record.error = "Check worker exited ({0}) without a result. Worker output: {1}" -f $Worker.Process.ExitCode, $Worker.ConsolePath
+        $record.elapsed_seconds = $Worker.Stopwatch.Elapsed.TotalSeconds
+    }
+    if ($Worker.Process.ExitCode -eq 130) { $script:Interrupted = $true }
+    if ($record.status -eq "PASS") {
+        Write-Host ("[PASS] {0} ({1}s)" -f $Worker.Name, [Math]::Round($record.elapsed_seconds, 1)) -ForegroundColor Green
+        return
+    }
+    Write-Host ("[FAIL] {0} ({1}s): {2}" -f $Worker.Name, [Math]::Round($record.elapsed_seconds, 1), $record.error) -ForegroundColor Red
+    $detail = if ($record.log -and (Test-Path -LiteralPath $record.log -PathType Leaf)) { $record.log } else { $Worker.ConsolePath }
+    Write-Host ("detail log: {0}" -f $detail) -ForegroundColor Yellow
+    Write-FailureTail -Path $detail
+}
+
+# Runs the planned steps concurrently in worker processes. Results land in the
+# parent's records in plan order; without -ContinueOnFailure the first failure
+# stops new launches, lets running checks finish, and then stops the run.
+function Invoke-RepoCheckParallelSteps {
+    param([Parameter(Mandatory)][object[]]$Steps)
+    $limit = [Math]::Min((Get-RepoCheckParallelism), $Steps.Count)
+    $workerRoot = Join-Path $repoRoot ("out/tests/repo_check_workers/" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $workerRoot | Out-Null
+    Write-Host ""
+    Write-Host ("Running {0} checks concurrently (up to {1} at once); worker output: {2}" -f $Steps.Count, $limit, $workerRoot) -ForegroundColor Cyan
+    $previousCompileJobs = $env:PDF_NOTE_TEST_COMPILE_JOBS
+    if ([string]::IsNullOrWhiteSpace($previousCompileJobs)) {
+        # Split compiler parallelism between concurrent checks.
+        $env:PDF_NOTE_TEST_COMPILE_JOBS = [string][Math]::Max(2, [int][Math]::Floor([Environment]::ProcessorCount / 2))
+    }
+    $running = [System.Collections.Generic.List[object]]::new()
+    $next = 0
+    $stopLaunching = $false
+    try {
+        while (($next -lt $Steps.Count -and -not $stopLaunching) -or $running.Count -gt 0) {
+            while (-not $stopLaunching -and $next -lt $Steps.Count -and $running.Count -lt $limit) {
+                $step = $Steps[$next]
+                $next++
+                $safe = [IO.Path]::GetFileNameWithoutExtension((Get-SafeLogFileName $step.Name))
+                $resultPath = Join-Path $workerRoot "$safe.result.json"
+                $consolePath = Join-Path $workerRoot "$safe.console.txt"
+                $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+                try {
+                    $commandLine = ConvertTo-RepoCheckCommandLine -Arguments (Get-RepoCheckWorkerArguments -Name $step.Name -ResultPath $resultPath)
+                    $process = Start-Process -FilePath $powershellExe -ArgumentList $commandLine -NoNewWindow -PassThru -WorkingDirectory $repoRoot `
+                        -RedirectStandardOutput $consolePath -RedirectStandardError "$consolePath.stderr.txt"
+                    # Touch the handle now so ExitCode stays readable after exit.
+                    $null = $process.Handle
+                    $running.Add([pscustomobject]@{
+                        Name = $step.Name; Process = $process; ResultPath = $resultPath
+                        ConsolePath = $consolePath; Stopwatch = $stopwatch
+                    })
+                } catch {
+                    $record = $script:StepResults[$step.Name]
+                    $record.status = "FAIL"
+                    $record.error = "Cannot start check worker: " + $_.Exception.Message
+                    Write-Host ("[FAIL] {0}: {1}" -f $step.Name, $record.error) -ForegroundColor Red
+                    if (-not $ContinueOnFailure) { $stopLaunching = $true }
+                }
+            }
+            $finished = @($running | Where-Object { $_.Process.HasExited })
+            if ($finished.Count -eq 0) {
+                if ($running.Count -gt 0) { Start-Sleep -Milliseconds 200 }
+                continue
+            }
+            foreach ($worker in $finished) {
+                [void]$running.Remove($worker)
+                Complete-RepoCheckWorker -Worker $worker
+                if ($script:Interrupted -or
+                    (-not $ContinueOnFailure -and $script:StepResults[$worker.Name].status -ne "PASS")) {
+                    $stopLaunching = $true
+                }
+            }
+        }
+    }
+    finally {
+        foreach ($worker in $running) {
+            try { if (-not $worker.Process.HasExited) { $worker.Process.Kill() } } catch { }
+        }
+        $env:PDF_NOTE_TEST_COMPILE_JOBS = $previousCompileJobs
+    }
+    if ($script:Interrupted) { throw [OperationCanceledException]::new("Checks interrupted from the notice.") }
+    if (-not $ContinueOnFailure) {
+        $failed = @($Steps | Where-Object { $script:StepResults[$_.Name].status -eq "FAIL" } | Select-Object -First 1)
+        if ($failed.Count -gt 0) { throw ("Check failed: {0}: {1}" -f $failed[0].Name, $script:StepResults[$failed[0].Name].error) }
+    }
+}
+
+function Invoke-PlannedRepoCheckStep {
+    param([Parameter(Mandatory)]$Planned)
+    try {
+        Invoke-Step -Name $Planned.Name -Action $Planned.Action
+    } catch {
+        # Log creation or diagnostic output can fail before the action's
+        # catch block; those failures must also appear in the summary.
+        $record = $script:StepResults[$Planned.Name]
+        $record.status = 'FAIL'
+        if (-not $record.error) { $record.error = $_.Exception.Message }
+        if ($script:Interrupted -or $_.Exception -is [OperationCanceledException] -or -not $ContinueOnFailure) { throw }
+    }
+}
+
 $repoCheckExitCode = 0
 Push-Location -LiteralPath $repoRoot
 try {
@@ -1172,26 +1358,41 @@ try {
     # Register every selected step before executing any action. This preserves
     # the denominator and lets a failed child return control to the next step.
     $script:PlanningSteps = $false
-    foreach ($planned in $script:PlannedSteps) {
-        try {
-            Invoke-Step -Name $planned.Name -Action $planned.Action
-        } catch {
-            # Log creation or diagnostic output can fail before the action's
-            # catch block; those failures must also appear in the summary.
-            $record = $script:StepResults[$planned.Name]
+    if ($WorkerStep) {
+        # Worker mode: run exactly one planned step and report it to the parent.
+        $planned = @($script:PlannedSteps | Where-Object { $_.Name -eq $WorkerStep })
+        if ($planned.Count -ne 1 -or [string]::IsNullOrWhiteSpace($WorkerResultPath)) {
+            throw "Check worker requires one planned step and a result path: $WorkerStep"
+        }
+        try { Invoke-Step -Name $planned[0].Name -Action $planned[0].Action } catch {
+            $record = $script:StepResults[$WorkerStep]
             $record.status = 'FAIL'
             if (-not $record.error) { $record.error = $_.Exception.Message }
-            if ($script:Interrupted -or $_.Exception -is [OperationCanceledException] -or -not $ContinueOnFailure) { throw }
+            if ($_.Exception -is [OperationCanceledException]) { $script:Interrupted = $true }
         }
-    }
+        $record = $script:StepResults[$WorkerStep]
+        [ordered]@{
+            status = $record.status; error = $record.error; elapsed_seconds = $record.elapsed_seconds
+            log = $record.log; interrupted = [bool]$script:Interrupted
+        } | ConvertTo-Json | Set-Content -LiteralPath $WorkerResultPath -Encoding UTF8
+        $repoCheckExitCode = if ($script:Interrupted) { 130 } elseif ($record.status -eq 'PASS') { 0 } else { 1 }
+    } else {
+        $prefix = @($script:PlannedSteps | Where-Object { $_.Name -in $serialPrefixSteps })
+        $concurrent = @($script:PlannedSteps | Where-Object { $_.Name -in $parallelSafeSteps })
+        if ((Get-RepoCheckParallelism) -le 1 -or $concurrent.Count -le 1) { $concurrent = @() }
+        $serial = @($script:PlannedSteps | Where-Object { $_.Name -notin $serialPrefixSteps -and $_ -notin $concurrent })
+        foreach ($planned in $prefix) { Invoke-PlannedRepoCheckStep -Planned $planned }
+        if ($concurrent.Count -gt 0) { Invoke-RepoCheckParallelSteps -Steps $concurrent }
+        foreach ($planned in $serial) { Invoke-PlannedRepoCheckStep -Planned $planned }
 
-    Write-Host ""
-    if ($OnlyStep.Count -gt 0) {
-        $missing = @($OnlyStep | Where-Object { -not $script:StepResults.Contains($_) })
-        if ($missing.Count -gt 0) { throw ("Requested steps were not executed (check Skip/Include and Office options): " + ($missing -join ", ")) }
-    }
-    if (@($script:StepResults.Values | Where-Object status -ne 'PASS').Count -gt 0) {
-        throw 'One or more selected checks failed; see the summary.'
+        Write-Host ""
+        if ($OnlyStep.Count -gt 0) {
+            $missing = @($OnlyStep | Where-Object { -not $script:StepResults.Contains($_) })
+            if ($missing.Count -gt 0) { throw ("Requested steps were not executed (check Skip/Include and Office options): " + ($missing -join ", ")) }
+        }
+        if (@($script:StepResults.Values | Where-Object status -ne 'PASS').Count -gt 0) {
+            throw 'One or more selected checks failed; see the summary.'
+        }
     }
 }
 catch {
@@ -1203,7 +1404,8 @@ catch {
     Write-Host ("Repository check logs: {0}" -f $repoCheckLogRoot)
 }
 finally {
-    try { Write-RepoCheckSummary }
+    # A worker reports through its result file; only the parent summarizes.
+    try { if (-not $WorkerStep) { Write-RepoCheckSummary } }
     catch {
         $repoCheckExitCode = 1
         Write-Host ("Unable to write repository check summary: " + $_.Exception.Message) -ForegroundColor Red

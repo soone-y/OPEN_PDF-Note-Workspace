@@ -19,6 +19,14 @@ FORBIDDEN_PUBLIC_REFERENCES = (
     "github.com/soone-y/DEV_PDF-Note-Workspace",
 )
 TEXT_EXTENSIONS = {".html", ".json", ".md", ".py", ".txt", ".xml", ".yaml", ".yml"}
+# Release sets generate these statistics inside the public snapshot
+# (make_release_set.ps1). The development copy is only the history seed and
+# is never written back, so a Pages update must not replace published ones.
+RELEASE_OWNED_PATHS = frozenset({
+    "STATISTICS.md",
+    "docs/statistics/metrics.json",
+    "docs/statistics/HISTORY.md",
+})
 def child_path(root: Path, relative: str, *, label: str) -> Path:
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError(f"{label} must be a non-empty relative path")
@@ -145,6 +153,9 @@ def sync_publication_inputs(source_root: Path, destination_root: Path) -> None:
     submission = allowlist["pages_submission"]
     managed_paths: list[Path] = []
     for entry in portal.get("files", []):
+        destination = child_path(destination_root, entry.get("destination", ""), label="allowlist destination")
+        if entry.get("destination") in RELEASE_OWNED_PATHS and destination.is_file():
+            continue  # keep the statistics of the latest published release
         managed_paths.append(copy_file(source_root, destination_root, entry))
     for entry in portal.get("trees", []):
         managed_paths.append(copy_tree(source_root, destination_root, entry))

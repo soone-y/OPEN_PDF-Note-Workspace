@@ -218,25 +218,40 @@ if($blocks.Count -ne 1) { throw 'Missing private font packaging block' }
 
     def test_publish_rejects_failed_or_missing_locale_gate_before_startup(self):
         source = (REPO_ROOT / "publish.ps1").read_text(encoding="utf-8-sig")
-        start = source.index("function Get-ValidationResult(")
-        end = source.index("\nfunction ", start + 1)
-        self.write_script("check_locale_gate.ps1", "param([string]$Expected)\n" + source[start:end] + r'''
+
+        def function_text(name):
+            start = source.index(f"function {name}(")
+            return source[start:source.index("\nfunction ", start + 1)]
+
+        functions = "\n".join(function_text(name) for name in ("Invoke-RelayedPythonGate", "Get-ValidationResult"))
+        self.write_script("check_locale_gate.ps1", "param([string]$Expected)\n" + functions + r'''
 $ErrorActionPreference='Stop'
+$transcript = Join-Path $PSScriptRoot 'gate_transcript.log'
+Start-Transcript -LiteralPath $transcript -Force | Out-Null
 try { Get-ValidationResult $PSScriptRoot; throw 'Unexpected validation success' }
 catch { if($_.Exception.Message -cne $Expected) { throw } }
+finally { Stop-Transcript | Out-Null }
 ''')
         tools = self.root / "tools/release_checks"
         tools.mkdir(parents=True, exist_ok=True)
         (tools / "release_set_integrity_gate.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
         gate = tools / "release_locale_content_gate.py"
-        gate.write_text("raise SystemExit(17)\n", encoding="utf-8")
+        # The gate's stderr detail is the only record of why publishing
+        # stopped, so the primary transcript must retain it.
+        gate.write_text("import sys\nprint('- en: locale detail marker', file=sys.stderr)\nraise SystemExit(17)\n",
+                        encoding="utf-8")
+        transcript = self.root / "gate_transcript.log"
         for expected in ("Release locale-content gate failed. Publishing is blocked.",
                          f"Missing release locale-content gate: {gate}"):
             with self.subTest(expected=expected):
+                had_gate = gate.exists()
                 result = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                                          str(self.root / "check_locale_gate.ps1"), "-Expected", expected],
                                         cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", errors="replace"))
+                if had_gate:
+                    self.assertIn("locale detail marker",
+                                  transcript.read_text(encoding="utf-8-sig", errors="replace"))
                 if gate.exists():
                     gate.unlink()
 

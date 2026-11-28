@@ -80,6 +80,57 @@ MoveNoteRenderFinalPresentationVertical(
     uint64_t page_height_px,
     Utf16CodeUnitOffset* out_offset) noexcept;
 
+struct NoteRenderFinalVerticalMoveResult {
+    Utf16CodeUnitOffset offset{};
+    // Which of the two rows a wrap boundary belongs to (see NoteRenderFinalHit).
+    NoteRenderFinalCaretAffinity affinity = NoteRenderFinalCaretAffinity::AfterVisualWrap;
+    LineIndex line_index{};
+    // The destination is a structured row of this pre-event frame. It will be
+    // raw once the caret is there, so its glyphs (and revealed syntax) move;
+    // a caller may re-resolve the column with
+    // ResolveNoteRenderFinalPresentationRowEntry on the next frame.
+    bool entered_structured_row = false;
+    // The display-math rule placed the caret after the block's raw text.
+    bool block_math_end = false;
+};
+
+[[nodiscard]] NoteRenderFinalPresentationInteractionResult
+MoveNoteRenderFinalPresentationVerticalWithResult(
+    const NoteRenderFinalPresentationSnapshot& presentation,
+    Utf16CodeUnitOffset caret_offset,
+    int preferred_x_px,
+    NoteRenderFinalVerticalMove move,
+    uint64_t page_height_px,
+    NoteRenderFinalVerticalMoveResult* out) noexcept;
+
+// The source boundary nearest `preferred_x_px` on the first (or last) visual
+// row of one logical line, as that line is laid out in `presentation`.
+[[nodiscard]] NoteRenderFinalPresentationInteractionResult
+ResolveNoteRenderFinalPresentationRowEntry(
+    const NoteRenderFinalPresentationSnapshot& presentation,
+    LineIndex line_index,
+    bool last_row,
+    int preferred_x_px,
+    Utf16CodeUnitOffset* out_offset,
+    NoteRenderFinalCaretAffinity* out_affinity) noexcept;
+
+// The visual row holding a caret: its first and last source boundaries, and
+// whether it is the first/last visual row of its logical line.
+struct NoteRenderFinalVisualRow {
+    LineIndex line_index{};
+    Utf16CodeUnitOffset start{};
+    Utf16CodeUnitOffset end{};
+    bool first_row = true;
+    bool last_row = true;
+};
+
+[[nodiscard]] NoteRenderFinalPresentationInteractionResult
+ResolveNoteRenderFinalPresentationVisualRow(
+    const NoteRenderFinalPresentationSnapshot& presentation,
+    Utf16CodeUnitOffset caret_offset,
+    NoteRenderFinalCaretAffinity affinity,
+    NoteRenderFinalVisualRow* out) noexcept;
+
 // IME-facing counterparts. Their offsets are the current RichEdit temporary
 // document coordinates during a live preedit (and equal canonical offsets in
 // every other frame). Composition-internal offsets are resolved only through

@@ -6,29 +6,25 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $outDir = Join-Path $repoRoot "out\tests"
-$source = Join-Path $repoRoot "tests\unit\input_fuzz_regression_tests.cpp"
 $exe = Join-Path $outDir "input_fuzz_regression_tests.exe"
-$md4cObject = Join-Path $outDir "input_fuzz_regression_md4c.obj"
 $compiler = Get-Command g++ -ErrorAction SilentlyContinue
 if (-not $compiler) { throw "g++ not found in PATH." }
 $compilerDir = Split-Path -Parent $compiler.Source
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+. (Join-Path $PSScriptRoot "test_build_cache.ps1")
 Push-Location -LiteralPath $repoRoot
 try {
     & (Join-Path $PSScriptRoot "run_page_rotation_tests.ps1")
     & (Join-Path $PSScriptRoot "run_scroll_input_policy_tests.ps1")
     & (Join-Path $PSScriptRoot "run_md4c_allocation_failure_tests.ps1")
-    & $compiler.Source -x c -std=c99 -O2 -Wall -DMD4C_USE_UTF16 -Ithird_party/md4c/src `
-        -c third_party/md4c/src/md4c.c -o $md4cObject
-    if ($LASTEXITCODE -ne 0) { throw "MD4C compile failed" }
-
-    & $compiler.Source -std=gnu++17 -O2 -Wall -Isrc -Ithird_party/md4c/src `
-        -Ithird_party/pdfium/include $source src/clrop/json.cpp src/note/note_model.cpp `
-        src/note/note_syntax_lexical.cpp `
-        src/note/note_md4c_adapter.cpp src/note/note_parser.cpp $md4cObject `
-        third_party/pdfium/lib/pdfium.dll.lib -lole32 -lwindowscodecs -o $exe
-    if ($LASTEXITCODE -ne 0) { throw "input fuzz regression compile failed" }
+    Invoke-TestBuild -Name "input_fuzz_regression_tests" -RepoRoot $repoRoot -Compiler $compiler.Source `
+        -CFlags @("-x", "c", "-std=c99", "-O2", "-Wall", "-DMD4C_USE_UTF16", "-Ithird_party/md4c/src") `
+        -CxxFlags @("-std=gnu++17", "-O2", "-Wall", "-Isrc", "-Ithird_party/md4c/src", "-Ithird_party/pdfium/include") `
+        -Sources @("third_party/md4c/src/md4c.c", "tests/unit/input_fuzz_regression_tests.cpp", "src/clrop/json.cpp",
+            "src/note/note_model.cpp", "src/note/note_syntax_lexical.cpp", "src/note/note_md4c_adapter.cpp",
+            "src/note/note_parser.cpp") `
+        -LinkArguments @("third_party/pdfium/lib/pdfium.dll.lib", "-lole32", "-lwindowscodecs") -Output $exe
 
     $oldPath = $env:PATH
     try {

@@ -771,6 +771,11 @@ static bool ApplyFinalNoteNativeFallbackFormatRect(HWND hWnd) noexcept;
 }
 static bool RefreshFinalNoteRenderFrame(
     HWND hWnd, const std::optional<note::TextEdit>& acceptedEdit);
+static void SetFinalCaretAffinityHint(HWND hWnd, size_t offset,
+                                      note::NoteRenderFinalCaretAffinity affinity);
+static note::NoteRenderFinalCaretAffinity RefineFinalVerticalEntryInRawRow(
+    HWND hWnd, const note::NoteRenderFinalVerticalMoveResult& moved, bool upward,
+    int preferredX, note::Utf16CodeUnitOffset* destination);
 static const wchar_t* CurrentNoteDisplayLabelId();
 static std::optional<size_t> HitTestFinalNoteRenderRawPosition(
     HWND hWnd, int clientX, int clientY);
@@ -3784,6 +3789,14 @@ struct LocalNoteViewContext {
         note::NoteRenderLayoutKey layoutKey{};
     };
     std::optional<FinalVerticalNavigation> finalVerticalNavigation;
+    // A caret at a visual wrap is drawn on the following row unless the event
+    // that placed it (a click right of a wrapped row, End, a vertical move)
+    // chose the earlier row. The hint lives only while the caret stays there.
+    struct FinalCaretAffinityHint {
+        note::NoteDerivedSnapshotIdentity source{};
+        size_t offset = 0;
+    };
+    std::optional<FinalCaretAffinityHint> finalCaretBeforeWrap;
     // SetScrollInfo may synchronously cause RichEdit to recalculate its
     // format rectangle and send WM_SIZE back through the note subclass.  The
     // final renderer is allowed to refresh from that notification, but it
@@ -7060,12 +7073,22 @@ static bool MoveRenderedNormalCaretVertical(int delta) {
         if (note::ResolveNoteRenderFinalPresentationCaret(*frame->presentation(), current, &caret) !=
             note::NoteRenderFinalPresentationInteractionResult::Resolved) return false;
         if (g_noteNormalPreferredX < 0) g_noteNormalPreferredX = caret.x_px;
-        note::Utf16CodeUnitOffset destination;
-        if (note::MoveNoteRenderFinalPresentationVertical(*frame->presentation(), current,
+        note::NoteRenderFinalVerticalMoveResult moved;
+        if (note::MoveNoteRenderFinalPresentationVerticalWithResult(*frame->presentation(), current,
                 g_noteNormalPreferredX, delta < 0 ? note::NoteRenderFinalVerticalMove::Up
                                                 : note::NoteRenderFinalVerticalMove::Down,
-                1, &destination) != note::NoteRenderFinalPresentationInteractionResult::Resolved ||
-            destination == current || destination.value > std::numeric_limits<DWORD>::max()) return false;
+                1, &moved) != note::NoteRenderFinalPresentationInteractionResult::Resolved ||
+            moved.offset == current || moved.offset.value > std::numeric_limits<DWORD>::max()) return false;
+        note::Utf16CodeUnitOffset destination = moved.offset;
+        if (moved.entered_structured_row &&
+            SetNoteEditorSelectionFromCanonical(g_hNoteEdit, destination.value, destination.value)) {
+            const auto affinity = RefineFinalVerticalEntryInRawRow(
+                g_hNoteEdit, moved, delta < 0, g_noteNormalPreferredX, &destination);
+            SetFinalCaretAffinityHint(g_hNoteEdit, destination.value, affinity);
+        } else {
+            SetFinalCaretAffinityHint(g_hNoteEdit, destination.value, moved.affinity);
+        }
+        if (destination == current || destination.value > std::numeric_limits<DWORD>::max()) return false;
         g_noteNormalCaret = static_cast<DWORD>(destination.value);
         return true;
     }

@@ -96,11 +96,15 @@ struct Source {
     Source& operator=(const Source&) = delete;
     std::wstring path;
     HANDLE handle = INVALID_HANDLE_VALUE;
+    // Registered files are observed so a blocked delete or move can be
+    // explained. Observation follows the handle: Close stops it first.
     bool observeAccess = false;
-    SourceAccessObservation observation;
+    source_access::Kind kind = source_access::Kind::Document;
+    source_access::Observer::Id observation = 0;
     ~Source() { Close(); }
     void Close() noexcept {
-        observation.Stop();
+        source_access::Observer::Instance().Remove(observation);
+        observation = 0;
         if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
         handle = INVALID_HANDLE_VALUE;
     }
@@ -108,8 +112,7 @@ struct Source {
 #if defined(PDF_NOTE_SOURCE_PROTECTION_TESTING)
         if (const auto hook = beforeOpenForTesting.load()) hook(path);
 #endif
-        const bool observe = observeAccess && SourceSharing(path) == FILE_SHARE_READ;
-        handle = OpenWithoutOplockWait(path, error, observe);
+        handle = OpenWithoutOplockWait(path, error, observeAccess);
         if (handle == INVALID_HANDLE_VALUE) {
             if (allowMissing && (*error == ERROR_FILE_NOT_FOUND || *error == ERROR_PATH_NOT_FOUND)) {
                 *error = ERROR_SUCCESS;
@@ -124,10 +127,7 @@ struct Source {
             Close();
             return false;
         }
-        if (observe) {
-            observation.Bind(handle);
-            (void)observation.Poll(GetTickCount64());
-        }
+        if (observeAccess) observation = source_access::Observer::Instance().Add(handle, path, kind);
         return true;
     }
 };
@@ -137,13 +137,21 @@ inline std::set<std::wstring> documentOwners;
 // A checkpoint owns its original independently of the displayed document.
 // Keys identify checkpoint files; values identify logical original paths.
 inline std::map<std::wstring, std::wstring> stageOwners;
+// Files that hold unintegrated edits (checkpoints, their meta, journals and
+// note state). They are held like originals so a single file cannot be
+// deleted while the app runs, but they are not documents: no owner relation.
+// A blocked deletion gets its own notice (source_access::Kind::StageFile).
+inline std::set<std::wstring> stageFiles;
 inline std::condition_variable_any recoveryWake;
 inline std::atomic<bool> pendingProtection{false};
 inline std::atomic<bool> recoveryFailed{false};
 inline std::atomic<HWND> notificationWindow{nullptr};
 inline std::atomic<UINT> notificationMessage{0};
-struct ProtectionNotice { std::wstring fileName; bool hasStagedEdits = false; };
-inline std::optional<std::wstring> pendingNoticeSource;
+struct ProtectionNotice {
+    std::wstring fileName;
+    bool hasStagedEdits = false;
+    source_access::Kind kind = source_access::Kind::Document;
+};
 class ProtectionNoticeCooldown {
 public:
     [[nodiscard]] bool Allow(const std::wstring& source, bool staged, ULONGLONG now) {
@@ -172,25 +180,31 @@ inline void NotifyProtectionState() noexcept {
     }
     return false;
 }
-inline void QueueProtectionNoticeLocked(const std::shared_ptr<Source>& source, ULONGLONG now) {
-    const bool staged = HasStagedSourceLocked(source);
+// The UI owner takes the latest blocked attempt reported by the observer and
+// decides its guidance from the current registry. Files are explained only
+// while they are still held; folders are held by workspace_write_lock.
+[[nodiscard]] inline std::optional<ProtectionNotice> TakeProtectionNotice() {
+    auto attempt = source_access::Observer::Instance().TakeNotice();
+    if (!attempt) return std::nullopt;
+    const std::lock_guard<std::recursive_mutex> lock(mutex);
+    ProtectionNotice notice;
+    notice.kind = attempt->kind;
+    notice.fileName = std::filesystem::path(attempt->path).filename().wstring();
+    if (attempt->kind != source_access::Kind::Folder) {
+        bool held = false;
+        for (const auto& entry : sources) {
+            if (entry.second->path != attempt->path || entry.second->handle == INVALID_HANDLE_VALUE) continue;
+            held = true;
+            notice.hasStagedEdits = HasStagedSourceLocked(entry.second);
+            if (stageFiles.count(entry.first)) notice.kind = source_access::Kind::StageFile;
+            break;
+        }
+        if (!held) return std::nullopt;
+    }
     // One notice per 30 seconds across the app. A changed save/close instruction
     // for the same file may be shown immediately after Save Work.
-    if (!noticeCooldown.Allow(source->path, staged, now)) return;
-    pendingNoticeSource = source->path;
-    NotifyProtectionState();
-}
-[[nodiscard]] inline std::optional<ProtectionNotice> TakeProtectionNotice() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex);
-    auto path = std::move(pendingNoticeSource);
-    pendingNoticeSource.reset();
-    if (!path) return std::nullopt;
-    for (const auto& entry : sources) {
-        if (entry.second->path == *path && entry.second->handle != INVALID_HANDLE_VALUE)
-            return ProtectionNotice{std::filesystem::path(*path).filename().wstring(),
-                                    HasStagedSourceLocked(entry.second)};
-    }
-    return std::nullopt;
+    if (!noticeCooldown.Allow(attempt->path, notice.hasStagedEdits, GetTickCount64())) return std::nullopt;
+    return notice;
 }
 // Called under the registry lock. Notifications carry no file data or pointers;
 // only the UI owner interprets them, and it reads the current state again.
@@ -227,10 +241,8 @@ inline void SetNotificationWindow(HWND window, UINT message) noexcept {
     if (!window) notificationWindow.store(nullptr);
     notificationMessage.store(message);
     notificationWindow.store(window);
-    if (window) {
-        const std::lock_guard<std::recursive_mutex> lock(mutex);
-        if (pendingNoticeSource) NotifyProtectionState();
-    }
+    source_access::Observer::Instance().SetCallback(window ? NotifyProtectionState : nullptr);
+    if (window && source_access::Observer::Instance().HasNotice()) NotifyProtectionState();
 }
 
 // Process-owned worker: it never writes, moves or creates a file. Retry only
@@ -251,11 +263,7 @@ private:
         try {
             std::unique_lock<std::recursive_mutex> lock(mutex);
             while (!stopping_) {
-                recoveryWake.wait(lock, [this] {
-                    if (stopping_ || HasPendingProtection()) return true;
-                    for (const auto& entry : sources) if (entry.second->observation.active()) return true;
-                    return false;
-                });
+                recoveryWake.wait(lock, [this] { return stopping_ || HasPendingProtection(); });
                 if (stopping_) break;
                 recoveryWake.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopping_; });
                 if (stopping_) break;
@@ -263,13 +271,6 @@ private:
                     if (entry.second->handle == INVALID_HANDLE_VALUE) {
                         DWORD error = 0;
                         (void)entry.second->Open(entry.second->path, false, &error);
-                    }
-                    const auto now = GetTickCount64();
-                    if (entry.second->observation.Poll(now)) {
-                        // Advisory UI allocation failure must not stop the
-                        // worker that acknowledges requests and restores guards.
-                        try { QueueProtectionNoticeLocked(entry.second, now); }
-                        catch (...) { }
                     }
                 }
                 UpdateProtectionStateLocked();
@@ -323,7 +324,7 @@ private:
     return true;
 }
 inline void RemoveSourceIfUnownedLocked(const std::wstring& key) {
-    if (documentOwners.count(key)) return;
+    if (documentOwners.count(key) || stageFiles.count(key)) return;
     for (const auto& stage : stageOwners) if (stage.second == key) return;
     sources.erase(key);
 }
@@ -382,7 +383,8 @@ inline void ReleaseAll() {
     sources.clear();
     documentOwners.clear();
     stageOwners.clear();
-    pendingNoticeSource.reset();
+    stageFiles.clear();
+    source_access::Observer::Instance().DiscardNotice();
     noticeCooldown = {};
     UpdateProtectionStateLocked();
 }
@@ -448,6 +450,7 @@ public:
             for (auto it = sources.begin(); it != sources.end();) {
                 if (it->second == entry.source) {
                     documentOwners.erase(it->first);
+                    stageFiles.erase(it->first);
                     for (auto stage = stageOwners.begin(); stage != stageOwners.end();) {
                         if (stage->second == it->first) stage = stageOwners.erase(stage);
                         else ++stage;
@@ -468,6 +471,53 @@ private:
     DWORD error_ = ERROR_SUCCESS;
     bool finished_ = false;
 };
+
+// Hold an existing stage file. A file that is already registered (also as a
+// document) keeps its single handle. Missing files are not registered, so the
+// recovery worker never waits for a stage file that was legitimately removed.
+[[nodiscard]] inline bool AcquireStageFile(const std::filesystem::path& path, DWORD* error) {
+    const std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto key = Key(path);
+    if (key.empty()) { *error = ERROR_BAD_PATHNAME; return false; }
+    if (!EnsureRecoveryWorker(error)) return false;
+    *error = ERROR_SUCCESS;
+    if (sources.count(key)) { stageFiles.insert(key); return true; }
+    for (const auto& entry : sources) {
+        if (entry.second->path == key) { stageFiles.insert(key); return true; }
+    }
+    auto source = std::make_shared<Source>();
+    source->observeAccess = true;
+    source->kind = source_access::Kind::StageFile;
+    if (!source->Open(key, false, error)) return false;
+    source->path = key;
+    sources[key] = std::move(source);
+    stageFiles.insert(key);
+    UpdateProtectionStateLocked();
+    return true;
+}
+// Drop every stage-file hold (workspace switch). Documents and checkpoint
+// originals keep their own registrations.
+inline void ReleaseAllStageFiles() {
+    const std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto keys = stageFiles;
+    stageFiles.clear();
+    for (const auto& key : keys) RemoveSourceIfUnownedLocked(key);
+    UpdateProtectionStateLocked();
+}
+// The app's own removal of a stage file: suspend the hold, delete, then
+// retire the registration, or restore the hold if the deletion failed.
+inline bool RemoveStageFile(const std::filesystem::path& path, std::error_code& ec) {
+    ec.clear();
+    Mutation mutation(path, path);
+    if (!mutation.ready()) {
+        ec.assign(static_cast<int>(mutation.error()), std::system_category());
+        return false;
+    }
+    const bool removed = std::filesystem::remove(path, ec);
+    DWORD ignored = 0;
+    (void)mutation.FinishRemoval(!ec, &ignored);
+    return removed;
+}
 
 struct RenameResult {
     std::error_code operationError;

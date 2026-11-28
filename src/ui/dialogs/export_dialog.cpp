@@ -1011,13 +1011,14 @@ static void UpdateExportDialogSizeUi(ExportDialogState* ctx, int changedId) {
     const bool isPdfOut = (kind == ExportDialogKind::PdfAll || kind == ExportDialogKind::PdfPages);
     const bool isPngOut = (kind == ExportDialogKind::PdfPng);
 
-    if (ctx->labelOutSize) SetWindowTextW(ctx->labelOutSize, isPngOut ? L"画像品質・サイズ:" : L"出力サイズ:");
-    if (ctx->radioOutSizeHalf) SetWindowTextW(ctx->radioOutSizeHalf, isPngOut ? L"72 DPI" : L"半分");
-    if (ctx->radioOutSizeOne) SetWindowTextW(ctx->radioOutSizeOne, isPngOut ? L"144 DPI (標準)" : L"そのまま（推奨）");
-    if (ctx->radioOutSizeTwo) SetWindowTextW(ctx->radioOutSizeTwo, isPngOut ? L"288 DPI" : L"倍");
-    if (ctx->radioOutSizeCustom) SetWindowTextW(ctx->radioOutSizeCustom, L"指定");
-    if (ctx->labelOutSizeW) SetWindowTextW(ctx->labelOutSizeW, isPdfOut ? L"横(pt):" : L"横(px):");
-    if (ctx->labelOutSizeH) SetWindowTextW(ctx->labelOutSizeH, isPdfOut ? L"縦(pt):" : L"縦(px):");
+    // PDF output sizes are scale choices; PNG output sizes are resolutions.
+    if (ctx->labelOutSize) SetWindowTextW(ctx->labelOutSize, (isPngOut ? localization::Text(L"export.png_size_label") : localization::Text(L"export.output_size_label")).c_str());
+    if (ctx->radioOutSizeHalf) SetWindowTextW(ctx->radioOutSizeHalf, (isPngOut ? localization::Text(L"export.png_dpi_72") : localization::Text(L"export.half")).c_str());
+    if (ctx->radioOutSizeOne) SetWindowTextW(ctx->radioOutSizeOne, (isPngOut ? localization::Text(L"export.png_dpi_144") : localization::Text(L"export.original_recommended")).c_str());
+    if (ctx->radioOutSizeTwo) SetWindowTextW(ctx->radioOutSizeTwo, (isPngOut ? localization::Text(L"export.png_dpi_288") : localization::Text(L"export.double")).c_str());
+    if (ctx->radioOutSizeCustom) SetWindowTextW(ctx->radioOutSizeCustom, localization::Text(L"export.custom").c_str());
+    if (ctx->labelOutSizeW) SetWindowTextW(ctx->labelOutSizeW, (isPdfOut ? localization::Text(L"export.width_pt_label") : localization::Text(L"export.width_px_label")).c_str());
+    if (ctx->labelOutSizeH) SetWindowTextW(ctx->labelOutSizeH, (isPdfOut ? localization::Text(L"export.height_pt_label") : localization::Text(L"export.height_px_label")).c_str());
 
     if (isPdfOut) {
         double baseWPt = wPt;

@@ -13,6 +13,20 @@
 
 void ReleaseWorkspaceWriteLock();
 
+// While a workspace is active, its management root and the stage folders
+// (__unsaved__ and the folders directly below it) stay open without delete
+// sharing. Deleting, renaming or moving those folders, or the workspace that
+// holds them, then fails with "in use" instead of losing unsaved work. The
+// files already in those stage folders are held too (document_source_protection
+// AcquireStageFile); files written later are held by the stage writers.
+// Pins are dropped when the workspace lock is released or moves to another
+// root. Missing folders are skipped; a folder created later is pinned by
+// PinWorkspaceManagementFolder. Failure to pin never blocks saving.
+void PinWorkspaceManagementFolders();
+// Pins `dir` and its ancestors up to the management root when `dir` is the
+// management root or lies in the stage tree of the active workspace.
+void PinWorkspaceManagementFolder(const std::filesystem::path& dir);
+
 class WorkspaceOperationLock {
 public:
     WorkspaceOperationLock(const std::filesystem::path& workspaceRoot, std::wstring* outError);

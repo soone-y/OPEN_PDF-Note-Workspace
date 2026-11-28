@@ -181,12 +181,14 @@ struct NavigationBand {
 // row, not several key stops. Touching wrap rows remain distinct. Hidden syntax
 // cannot bridge visible rows; it only supplies a syntax-only row's fallback.
 // Work is confined to the current/destination logical line, never the document.
+[[nodiscard]] bool LineHasVisibleRun(const ResolvedPresentationLine& line) noexcept {
+    for (size_t i = 0; i < line.placement.runs.size(); ++i)
+        if (!IsHiddenRun(line, i) && !line.placement.runs[i].fragments.empty()) return true;
+    return false;
+}
+
 [[nodiscard]] std::vector<NavigationBand> BuildNavigationBands(const ResolvedPresentationLine& line) {
-    const bool hasVisible = [&]() {
-        for (size_t i = 0; i < line.placement.runs.size(); ++i)
-            if (!IsHiddenRun(line, i) && !line.placement.runs[i].fragments.empty()) return true;
-        return false;
-    }();
+    const bool hasVisible = LineHasVisibleRun(line);
     std::vector<NavigationBand> bands;
     for (size_t i = 0; i < line.placement.runs.size(); ++i) {
         if (hasVisible && IsHiddenRun(line, i)) continue;
@@ -223,8 +225,10 @@ struct NavigationBand {
 
 [[nodiscard]] bool ResolveNavigationBandBoundary(const ResolvedPresentationLine& line,
                                                   NavigationBand band, int x,
-                                                  Utf16CodeUnitOffset* out) noexcept {
+                                                  Utf16CodeUnitOffset* out,
+                                                  uint64_t* outFragmentTop = nullptr) noexcept {
     const NoteRenderPlacementBoundary* best = nullptr;
+    uint64_t bestTop = 0;
     int64_t distance = std::numeric_limits<int64_t>::max();
     bool bestHidden = true;
     for (size_t i = 0; i < line.placement.runs.size(); ++i) {
@@ -239,12 +243,43 @@ struct NavigationBand {
             if (!best || (bestHidden && !hidden) ||
                 (bestHidden == hidden && next < distance)) {
                 best = &boundary; bestHidden = hidden; distance = next;
+                bestTop = fragment->top_offset_px;
             }
         }
     }
     if (!best) return false;
     *out = best->source_offset;
+    if (outFragmentTop) *outFragmentTop = bestTop;
     return true;
+}
+
+// A structured display-math block is painted as one unit on its owner row and
+// its member rows collapse. Entering it upward from a following row continues
+// the source order: the caret lands after the block's raw text (the last
+// member row's content end), not at the block start chosen by the owner row's
+// geometry. The next frame expands the block to raw around that caret.
+[[nodiscard]] std::optional<Utf16CodeUnitOffset> StructuredBlockMathSourceEnd(
+    const NoteRenderFinalPresentationSnapshot& presentation,
+    const ResolvedPresentationLine& line) {
+    if (line.raw_surface) return std::nullopt;
+    const auto& structural = presentation.structural_publication();
+    std::vector<NoteRenderAtomicGroup> groups;
+    if (structural->source_plan()->CopyAtomicGroupsIntersecting(
+            line.line_index, {line.line_index.value + 1}, &groups)) {
+        for (const NoteRenderAtomicGroup& group : groups) {
+            if (group.kind != NoteRenderAtomicGroupKind::BlockMath ||
+                group.first_line > line.line_index || line.line_index > group.last_line) continue;
+            const auto last = NoteSourceLineMap::LineAt(
+                structural->syntax()->source_line_map(), group.last_line);
+            if (last.has_value()) return last->content_end;
+        }
+    }
+    for (const NoteRenderSourceRun& run : line.structured_source.runs) {
+        if (run.kind == NoteRenderSourceRunKind::BlockMath) {
+            return line.structured_source.content_span.end;
+        }
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] NoteRenderFinalPresentationInteractionResult ResolveCaretInLine(
@@ -287,6 +322,21 @@ struct NavigationBand {
     *out = {line.line_index, selected->source_offset, selected->x_px,
             top, top + selectedFragment->height_px};
     return NoteRenderFinalPresentationInteractionResult::Resolved;
+}
+
+// A wrap boundary resolves (AfterVisualWrap) to the start of the next row.
+// When the boundary was chosen on the earlier row, keep it there.
+[[nodiscard]] NoteRenderFinalCaretAffinity AffinityForRowBoundary(
+    const ResolvedPresentationLine& line,
+    Utf16CodeUnitOffset offset,
+    uint64_t rowTopOffset) noexcept {
+    NoteRenderFinalCaretGeometry after;
+    if (ResolveCaretInLine(line, offset, NoteRenderFinalCaretAffinity::AfterVisualWrap, &after) ==
+            NoteRenderFinalPresentationInteractionResult::Resolved &&
+        after.top_px >= line.layout.top_px && after.top_px - line.layout.top_px > rowTopOffset) {
+        return NoteRenderFinalCaretAffinity::BeforeVisualWrap;
+    }
+    return NoteRenderFinalCaretAffinity::AfterVisualWrap;
 }
 
 [[nodiscard]] NoteRenderFinalPresentationInteractionResult ResolveEditorCaretLine(
@@ -450,6 +500,12 @@ NoteRenderFinalPresentationInteractionResult HitTestNoteRenderFinalPresentation(
         candidate.source_offset = bestBoundary->source_offset;
         candidate.run_index = bestRun;
         candidate.source_span = line.placement.runs[bestRun].source_span;
+        if (const NoteRenderRunPlacementFragment* fragment =
+                FragmentForBoundary(line.placement.runs[bestRun], *bestBoundary)) {
+            candidate.caret_affinity =
+                AffinityForRowBoundary(line, candidate.source_offset, fragment->top_offset_px);
+        }
+        candidate.syntax_only_row = !line.raw_surface && !LineHasVisibleRun(line);
         if (!line.raw_surface) {
             const NoteRenderSourceRun* sourceRun = nullptr;
             if (!SourceRunForIndex(line, bestRun, &sourceRun) ||
@@ -573,6 +629,22 @@ MoveNoteRenderFinalPresentationVertical(
     uint64_t pageHeight,
     Utf16CodeUnitOffset* out) noexcept {
     if (!out) return NoteRenderFinalPresentationInteractionResult::InvalidOutput;
+    NoteRenderFinalVerticalMoveResult detailed;
+    const auto result = MoveNoteRenderFinalPresentationVerticalWithResult(
+        presentation, caretOffset, preferredX, move, pageHeight, &detailed);
+    if (result == NoteRenderFinalPresentationInteractionResult::Resolved) *out = detailed.offset;
+    return result;
+}
+
+NoteRenderFinalPresentationInteractionResult
+MoveNoteRenderFinalPresentationVerticalWithResult(
+    const NoteRenderFinalPresentationSnapshot& presentation,
+    Utf16CodeUnitOffset caretOffset,
+    int preferredX,
+    NoteRenderFinalVerticalMove move,
+    uint64_t pageHeight,
+    NoteRenderFinalVerticalMoveResult* out) noexcept {
+    if (!out) return NoteRenderFinalPresentationInteractionResult::InvalidOutput;
     if (!IsValidPresentation(presentation) || presentation.ime_preedit()) {
         return NoteRenderFinalPresentationInteractionResult::InvalidPresentation;
     }
@@ -603,10 +675,14 @@ MoveNoteRenderFinalPresentationVertical(
         } else if (!bands.empty() && !upward && currentBand + 1 < bands.size()) {
             targetBand = currentBand + 1;
         } else if (upward && line.layout.top_px == 0) {
-            *out = {0};
+            *out = {};
+            out->offset = {0};
+            out->line_index = line.line_index;
             return NoteRenderFinalPresentationInteractionResult::Resolved;
         } else if (!upward && line.layout.bottom_px >= extent) {
-            *out = {presentation.structural_publication()->syntax()->source_root().text_length()};
+            *out = {};
+            out->offset = {presentation.structural_publication()->syntax()->source_root().text_length()};
+            out->line_index = line.line_index;
             return NoteRenderFinalPresentationInteractionResult::Resolved;
         } else {
             crossLine = true;
@@ -624,15 +700,127 @@ MoveNoteRenderFinalPresentationVertical(
         if (bands.empty()) {
             if (!line.raw_surface && line.placement.runs.empty() &&
                 line.structured_source.content_span.start == line.structured_source.content_span.end) {
-                *out = line.structured_source.content_span.start;
+                *out = {};
+                out->offset = line.structured_source.content_span.start;
+                out->line_index = line.line_index;
+                out->entered_structured_row = !page && line.line_index != caret.line_index;
                 return NoteRenderFinalPresentationInteractionResult::Resolved;
             }
             return NoteRenderFinalPresentationInteractionResult::OutsideContent;
         }
-        Utf16CodeUnitOffset destination;
-        if (!ResolveNavigationBandBoundary(line, bands[targetBand], preferredX, &destination))
+        NoteRenderFinalVerticalMoveResult candidate;
+        uint64_t rowTop = 0;
+        if (!ResolveNavigationBandBoundary(line, bands[targetBand], preferredX,
+                                           &candidate.offset, &rowTop))
             return NoteRenderFinalPresentationInteractionResult::InconsistentPresentation;
-        *out = destination;
+        candidate.affinity = AffinityForRowBoundary(line, candidate.offset, rowTop);
+        candidate.line_index = line.line_index;
+        candidate.entered_structured_row =
+            !page && !line.raw_surface && line.line_index != caret.line_index;
+        if (crossLine && upward && !page && !line.raw_surface) {
+            if (const auto end = StructuredBlockMathSourceEnd(presentation, line)) {
+                candidate.offset = *end;
+                candidate.affinity = NoteRenderFinalCaretAffinity::AfterVisualWrap;
+                candidate.block_math_end = true;
+            }
+        }
+        *out = candidate;
+        return NoteRenderFinalPresentationInteractionResult::Resolved;
+    } catch (const std::bad_alloc&) {
+        return NoteRenderFinalPresentationInteractionResult::AllocationFailure;
+    } catch (const std::exception&) {
+        return NoteRenderFinalPresentationInteractionResult::InconsistentPresentation;
+    }
+}
+
+NoteRenderFinalPresentationInteractionResult
+ResolveNoteRenderFinalPresentationRowEntry(
+    const NoteRenderFinalPresentationSnapshot& presentation,
+    LineIndex lineIndex,
+    bool lastRow,
+    int preferredX,
+    Utf16CodeUnitOffset* outOffset,
+    NoteRenderFinalCaretAffinity* outAffinity) noexcept {
+    if (!outOffset || !outAffinity) return NoteRenderFinalPresentationInteractionResult::InvalidOutput;
+    try {
+        ResolvedPresentationLine line;
+        const auto lineResult = ResolveLine(presentation, lineIndex, &line);
+        if (lineResult != NoteRenderFinalPresentationInteractionResult::Resolved) return lineResult;
+        const auto bands = BuildNavigationBands(line);
+        if (bands.empty()) {
+            if (!line.raw_surface && line.placement.runs.empty() &&
+                line.structured_source.content_span.start == line.structured_source.content_span.end) {
+                *outOffset = line.structured_source.content_span.start;
+                *outAffinity = NoteRenderFinalCaretAffinity::AfterVisualWrap;
+                return NoteRenderFinalPresentationInteractionResult::Resolved;
+            }
+            return NoteRenderFinalPresentationInteractionResult::OutsideContent;
+        }
+        Utf16CodeUnitOffset offset;
+        uint64_t rowTop = 0;
+        if (!ResolveNavigationBandBoundary(line, lastRow ? bands.back() : bands.front(),
+                                           preferredX, &offset, &rowTop)) {
+            return NoteRenderFinalPresentationInteractionResult::InconsistentPresentation;
+        }
+        *outAffinity = AffinityForRowBoundary(line, offset, rowTop);
+        *outOffset = offset;
+        return NoteRenderFinalPresentationInteractionResult::Resolved;
+    } catch (const std::bad_alloc&) {
+        return NoteRenderFinalPresentationInteractionResult::AllocationFailure;
+    } catch (const std::exception&) {
+        return NoteRenderFinalPresentationInteractionResult::InconsistentPresentation;
+    }
+}
+
+NoteRenderFinalPresentationInteractionResult
+ResolveNoteRenderFinalPresentationVisualRow(
+    const NoteRenderFinalPresentationSnapshot& presentation,
+    Utf16CodeUnitOffset caretOffset,
+    NoteRenderFinalCaretAffinity affinity,
+    NoteRenderFinalVisualRow* out) noexcept {
+    if (!out) return NoteRenderFinalPresentationInteractionResult::InvalidOutput;
+    if (!IsValidPresentation(presentation)) {
+        return NoteRenderFinalPresentationInteractionResult::InvalidPresentation;
+    }
+    try {
+        const auto sourceLocation = NoteSourceLineMap::FindByOffset(
+            presentation.structural_publication()->syntax()->source_line_map(), caretOffset);
+        if (!sourceLocation.has_value()) return NoteRenderFinalPresentationInteractionResult::OutsideContent;
+        ResolvedPresentationLine line;
+        const auto lineResult = ResolveLine(presentation, sourceLocation->line_index, &line);
+        if (lineResult != NoteRenderFinalPresentationInteractionResult::Resolved) return lineResult;
+        NoteRenderFinalCaretGeometry caret;
+        const auto caretResult = ResolveCaretInLine(line, caretOffset, affinity, &caret);
+        if (caretResult != NoteRenderFinalPresentationInteractionResult::Resolved) return caretResult;
+        const auto bands = BuildNavigationBands(line);
+        NoteRenderFinalVisualRow candidate;
+        candidate.line_index = line.line_index;
+        if (bands.empty()) {
+            candidate.start = candidate.end = caretOffset;
+            *out = candidate;
+            return NoteRenderFinalPresentationInteractionResult::Resolved;
+        }
+        const size_t index = NearestNavigationBand(bands, caret.top_px - line.layout.top_px);
+        const NavigationBand band = bands[index];
+        const bool hasVisible = LineHasVisibleRun(line);
+        bool found = false;
+        for (size_t i = 0; i < line.placement.runs.size(); ++i) {
+            if (hasVisible && IsHiddenRun(line, i)) continue;
+            const auto& run = line.placement.runs[i];
+            for (const auto& boundary : run.boundaries) {
+                const auto* fragment = FragmentForBoundary(run, boundary);
+                if (!fragment) return NoteRenderFinalPresentationInteractionResult::InconsistentPresentation;
+                const uint64_t bottom = static_cast<uint64_t>(fragment->top_offset_px) + fragment->height_px;
+                if (fragment->top_offset_px >= band.bottom || bottom <= band.top) continue;
+                if (!found || boundary.source_offset < candidate.start) candidate.start = boundary.source_offset;
+                if (!found || boundary.source_offset > candidate.end) candidate.end = boundary.source_offset;
+                found = true;
+            }
+        }
+        if (!found) return NoteRenderFinalPresentationInteractionResult::InconsistentPresentation;
+        candidate.first_row = index == 0;
+        candidate.last_row = index + 1 == bands.size();
+        *out = candidate;
         return NoteRenderFinalPresentationInteractionResult::Resolved;
     } catch (const std::bad_alloc&) {
         return NoteRenderFinalPresentationInteractionResult::AllocationFailure;
