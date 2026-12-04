@@ -156,6 +156,9 @@ BuildVersionRefreshTests = load_module(
 OfficeWorkerStaticContractTests = load_module(
     "office_worker_static_contract_tests", "tests/python/test_office_worker_static_contract.py"
 ).OfficeWorkerStaticContractTests
+UnityFragmentDeclarationTests = load_module(
+    "unity_fragment_declaration_tests", "tests/python/test_unity_fragment_declarations.py"
+).UnityFragmentDeclarationTests
 BackgroundAppTests = load_module(
     "background_app_tests", "tests/python/test_background_app.py"
 ).BackgroundAppTests
@@ -274,7 +277,8 @@ class BottomPanePersistenceContractTests(unittest.TestCase):
         persist = core[core.index("bool TryPersistConfig() {"):core.index("void PersistConfig() {")]
         self.assertNotIn("g_config.bottomPanePin =", persist)
         self.assertNotIn("g_config.bottomNoteMode =", persist)
-        self.assertIn('WideToUTF8(cfg.bottomPanePin.empty() ? L"note" : cfg.bottomPanePin)', core)
+        workspace_json = (REPO_ROOT / "src/workspace/workspace_config_json.cpp").read_text(encoding="utf-8")
+        self.assertIn('WideToUTF8(cfg.bottomPanePin.empty() ? L"note" : cfg.bottomPanePin)', workspace_json)
         apply = (REPO_ROOT / "src/settings/settings_general_controls.cppinc").read_text(encoding="utf-8")
         start = apply.index("if (ctx->cbBottomPane) {")
         self.assertLess(apply.index("g_config.bottomPanePin = BottomPanePinToString(wantPin)", start), apply.index("const bool saved = TryPersistConfig()"))
@@ -312,28 +316,47 @@ class PdfRotationPersistenceContractTests(unittest.TestCase):
         document = (REPO_ROOT / "src/pdf_view/document_io.cppinc").read_text(encoding="utf-8")
         start = document.index("bool LoadPdfDocument(")
         pdf = document[start:]
-        self.assertLess(pdf.index("RestorePendingPdfPageRotations()"), pdf.index("BuildPageCaches(pdfWnd)"))
+        self.assertLess(
+            pdf.index("RestorePendingPdfPageRotations()"),
+            pdf.index("BuildInitialPdfPageCaches(pdfWnd)"),
+        )
         self.assertNotIn("RestorePendingPdfPageRotations()", document[:start])
         state = (REPO_ROOT / "src/pdf_view/view_state.cppinc").read_text(encoding="utf-8")
-        queue = state[state.index("static void QueuePendingPdfRestoreForPath"):state.index("static void RestorePendingPdfPageRotations")]
-        self.assertIn("g_restorePdfOpeningAnchor =", queue)
-        self.assertIn("ReadPdfViewRecordForPath", queue)
+        queue_start = state.index("static void QueuePdfRestore(")
+        queue_end = state.index("void QueuePendingPdfRestoreForPath(", queue_start)
+        queue = state[queue_start:queue_end]
+        self.assertLess(
+            queue.index("g_restorePdfOpeningAnchor ="),
+            queue.index("g_pendingPdfRestore = std::move(record)"),
+        )
+        self.assertIn("FindPdfViewRecord(*savedRecords, key, record)", queue)
+        self.assertIn("FindPdfViewRecord(LoadPdfViewRecordMap(), key, record)", queue)
         self.assertNotIn('L"page")) return', queue)
         self.assertIn("if (turns.size() == pageCount) g_pdf.savedPageRotations = turns;", state)
         self.assertIn("g_pdf.pageViewRotations = g_pdf.savedPageRotations;", state)
         zoom = (REPO_ROOT / "src/pdf_view/zoom_flow.cppinc").read_text(encoding="utf-8")
-        fit = zoom[zoom.index("static void CompleteInitialPdfFit"):zoom.index("static std::optional<double> PreferredInitialPdfScale")]
+        fit = zoom[zoom.index("void CompleteInitialPdfFit("):zoom.index("std::optional<double> PreferredInitialPdfScale(")]
         self.assertLess(fit.index("ApplyPdfScaleDirect"), fit.index("ApplyPendingPdfRestore"))
 
     def test_rotation_is_captured_written_and_protects_unreadable_records(self) -> None:
         state = (REPO_ROOT / "src/pdf_view/view_state.cppinc").read_text(encoding="utf-8")
-        self.assertIn("record.pageRotations = savedTurns", state)
         self.assertIn("TrySaveLastPdfViewInfo(g_pdf.savedPageRotations)", state)
         self.assertIn("view_rotation_record::Decode(rotations, rec.pageRotations)", state)
         self.assertIn("view_rotation_record::Encode(rec.pageRotations)", state)
-        save = state[state.index("static bool TrySaveLastPdfViewInfo"):state.index("bool MovePdfViewInfoPath")]
-        self.assertLess(save.index("if (!complete)"), save.index("entries[record.path] = record"))
-        self.assertIn('L"pdf.view_state.save_failed"', save)
+        save_start = state.index("static bool TrySavePdfViewInfo(")
+        wrapper_start = state.index("bool TrySaveLastPdfViewInfo(", save_start)
+        save = state[save_start:wrapper_start]
+        self.assertIn("record.pageRotations = savedTurns", save)
+        guard_start = save.index("if (!complete) {")
+        guard_end = save.index("\n    }", guard_start)
+        guard = save[guard_start:guard_end]
+        self.assertIn('L"pdf.view_state.save_failed"', guard)
+        self.assertIn("return false;", guard)
+        update = save.index("entries[record.path] = record")
+        self.assertLess(guard_end, update)
+        self.assertLess(update, save.index("WritePdfViewRecordMap(entries)"))
+        wrapper = state[wrapper_start:state.index("void SaveLastPdfViewInfo()", wrapper_start)]
+        self.assertIn("return TrySavePdfViewInfo(savedTurns, nullptr);", wrapper)
         source = (REPO_ROOT / "src/pdf_view/pdf_view.cpp").read_text(encoding="utf-8")
         rotate = source[source.index("static bool RotatePdfPageViews"):source.index("bool RotateCurrentPdfPageView")]
         self.assertIn("if (!TrySaveLastPdfViewInfo(savedTurns)) return false;", rotate)
@@ -431,8 +454,10 @@ class DialogActionLabelTests(unittest.TestCase):
             if path.suffix in {".cpp", ".cppinc", ".h"}:
                 self.assertIsNone(opaque_button.search(path.read_text(encoding="utf-8")), str(path))
         core = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
+        runtime_palette = (REPO_ROOT / "src/ui/annotation_palette.cpp").read_text(encoding="utf-8")
         self.assertNotIn("ChooseColorW(", core)
-        self.assertIn("return SelectColorInPaletteSettings(owner, initial, outColor);", core)
+        self.assertNotIn("ChooseColorW(", runtime_palette)
+        self.assertIn("return SelectColorInPaletteSettings(owner, initial, outColor);", runtime_palette)
 
     def test_keep_open_is_not_returned_as_a_closed_dialog_result(self) -> None:
         source = (REPO_ROOT / "src/ui/dialogs/dialogs.cpp").read_text(encoding="utf-8")
@@ -455,7 +480,7 @@ class DialogActionLabelTests(unittest.TestCase):
         self.assertEqual(en["dialog.action.delete"], "Delete")
         actions = (REPO_ROOT / "src/workspace/workspace_actions.cpp").read_text(encoding="utf-8")
         dispatch = (REPO_ROOT / "src/app/command_dispatch.cppinc").read_text(encoding="utf-8")
-        browser = (REPO_ROOT / "src/ui/lists/main_local_path_browser.cppinc").read_text(encoding="utf-8")
+        browser = (REPO_ROOT / "src/ui/lists/local_path_browser.cpp").read_text(encoding="utf-8")
         self.assertIn('L"dialog.action.import"', actions)
         self.assertIn('L"dialog.action.convert"', actions)
         self.assertIn('L"dialog.action.delete"', dispatch)
@@ -624,7 +649,7 @@ class PaletteStockContractTests(unittest.TestCase):
 class PalettePresetContractTests(unittest.TestCase):
     def test_format_is_one_immutable_eight_color_set_and_five_user_slots(self) -> None:
         model = (REPO_ROOT / "src/settings/palette_presets.h").read_text(encoding="utf-8")
-        defaults = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
+        defaults = (REPO_ROOT / "src/core/user_palette_format.cpp").read_text(encoding="utf-8")
         self.assertIn("kSlotCount = 8", model)
         self.assertIn("kUserCount = 5", model)
         self.assertIn("std::array<std::optional<Colors>, kUserCount> users", model)
@@ -633,8 +658,8 @@ class PalettePresetContractTests(unittest.TestCase):
         self.assertIn("out = std::move(next)", model)
         self.assertIn("kMaxBytes = 64 * 1024", model)
         # The compiled initial set must agree with the existing application's first eight defaults.
-        default_block = defaults[defaults.index("constexpr COLORREF defaults[]"):
-                                 defaults.index("// Build the runtime palette")]
+        table_start = defaults.index("constexpr COLORREF defaults[]")
+        default_block = defaults[table_start:defaults.index("};", table_start)]
         default_colors = re.findall(r"RGB\(\s*(\d+),\s*(\d+),\s*(\d+)\)", default_block)[:8]
         initial_block = model[model.index("inline constexpr Colors kInitial"):model.index("struct Document")]
         self.assertEqual(default_colors, re.findall(r"RGB\(\s*(\d+),\s*(\d+),\s*(\d+)\)", initial_block))
@@ -810,17 +835,19 @@ class AnnotationToolPolicyTests(unittest.TestCase):
         self.assertIn("if (keepCachedSyntax) ClearLegacyRenderCache();", load)
         self.assertIn("else ClearLineCache();", load)
         self.assertIn("TextSnapshotReadPolicy::DiskAndStage", load)
-        self.assertIn("std::move(storageSnapshot.diskBytes)", load)
+        self.assertIn("note::PrepareNoteLoadCandidate(path, storageSnapshot, selectedStageSnapshot)", load)
+        candidate = (REPO_ROOT / "src/note/note_load_candidate.cpp").read_text(encoding="utf-8")
+        self.assertIn("const auto& bytes = useStage ? storageSnapshot.stageBytes : storageSnapshot.diskBytes;", candidate)
 
     def test_initial_pdf_cache_work_is_after_final_fit_and_restore(self) -> None:
         zoom = (REPO_ROOT / "src/pdf_view/zoom_flow.cppinc").read_text(encoding="utf-8")
         cache = (REPO_ROOT / "src/pdf_view/layout_cache.cppinc").read_text(encoding="utf-8")
         probe = (REPO_ROOT / "src/pdf_view/initial_viewport_work_tests.cppinc").read_text(encoding="utf-8")
-        complete = zoom[zoom.index("static void CompleteInitialPdfFit"):zoom.index("static bool TryApplyInitialFitWidth")]
+        complete = zoom[zoom.index("void CompleteInitialPdfFit("):zoom.index("bool TryApplyInitialFitWidth(")]
         self.assertIn("PdfInitialViewportUpdateGuard viewportGuard", complete)
         self.assertLess(complete.index("ApplyPendingPdfRestore"), complete.index("UpdatePdfVirtualScrollCaches"))
         self.assertEqual(complete.count("UpdatePdfVirtualScrollCaches"), 1)
-        update = cache[cache.index("static PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches"):]
+        update = cache[cache.index("PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches("):]
         self.assertLess(update.index("g_pdfInitialViewportUpdateDepth != 0"), update.index("ComputePdfVirtualViewport"))
         self.assertIn("updates != 1 || premature != 0", probe)
         self.assertIn("cases == 44", probe)
@@ -828,13 +855,13 @@ class AnnotationToolPolicyTests(unittest.TestCase):
 
     def test_pending_pdf_queue_refreshes_without_preempting_active_render(self) -> None:
         cache = (REPO_ROOT / "src/pdf_view/layout_cache.cppinc").read_text(encoding="utf-8")
-        update = cache[cache.index("static PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches"):]
+        update = cache[cache.index("PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches("):]
         self.assertLess(update.index("ComputePdfVirtualViewport"), update.index("RefreshPdfVirtualJobPriorities"))
         self.assertIn("std::lock_guard<std::mutex> lock(g_pdfVirtualWorkerMutex);", update)
         worker = cache[cache.index("static void PdfVirtualRenderWorkerMain"):cache.index("static bool EnsurePdfVirtualRenderWorker")]
         self.assertIn("pdf_render_queue::ChooseNext(g_pdfVirtualJobs, g_pdfVirtualVisibleBurst)", worker)
         self.assertIn("pdf_render_queue::AfterDispatch", worker)
-        refresh = cache[cache.index("static void RefreshPdfVirtualJobPriorities"):cache.index("static PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches")]
+        refresh = cache[cache.index("void RefreshPdfVirtualJobPriorities("):cache.index("PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches(")]
         self.assertNotIn("g_pdfVirtualWorkerActiveJob", refresh)
         self.assertIn("job.generation != generation", refresh)
         identity = cache[cache.index("static bool IsSamePdfVirtualJob"):cache.index("static void PdfVirtualRenderWorkerMain")]
@@ -955,8 +982,10 @@ class AnnotationToolPolicyTests(unittest.TestCase):
         self.assertIn("GetAncestor(owner, GA_ROOT)", unified)
         self.assertIn("if (!ctx || IsUnifiedColorSelection(ctx)) return false", shell)
         self.assertIn("if (ctx && !ctx->embedded) RestoreOwnerAfterModal(ctx->owner)", palette)
+        runtime_palette = (REPO_ROOT / "src/ui/annotation_palette.cpp").read_text(encoding="utf-8")
         self.assertNotIn("g_paletteDialogCustomColor", core)
-        self.assertIn("Legacy Windows picker slots remain in JSON only", core)
+        self.assertNotIn("g_paletteDialogCustomColor", runtime_palette)
+        self.assertIn("Legacy Windows picker slots remain in JSON only", runtime_palette)
 
     def test_color_selection_regressions_cover_shared_page_and_cancellation(self) -> None:
         automation = (REPO_ROOT / "src/features/automation/main_ui_automation.cppinc").read_text(encoding="utf-8")
@@ -1005,14 +1034,14 @@ class AnnotationToolPolicyTests(unittest.TestCase):
             ])
 
     def test_default_shortcuts_cover_categories_and_details(self) -> None:
-        source = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
+        source = (REPO_ROOT / "src/core/annot_tool_shortcuts.cpp").read_text(encoding="utf-8")
         self.assertIn('"Ctrl+Alt+1", AnnotToolShortcutTargetKind::Category', source)
         self.assertIn('"Ctrl+Alt+8", AnnotToolShortcutTargetKind::Category', source)
         self.assertIn('"Ctrl+Alt+9", AnnotToolShortcutTargetKind::Detail', source)
         self.assertIn('"Ctrl+Alt+0", AnnotToolShortcutTargetKind::Detail', source)
 
     def test_workspace_detail_keys_and_legacy_migration_are_present(self) -> None:
-        source = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
+        source = (REPO_ROOT / "src/workspace/workspace_config_json.cpp").read_text(encoding="utf-8")
         for key in (
             "annotLastMarkerDetail", "annotLastPenDetail", "shapeDetail", "annotLastShapePresentation",
             "annotLastShapeGeometry", "annotLastShapeDetail",
@@ -1027,18 +1056,22 @@ class AnnotationToolPolicyTests(unittest.TestCase):
         dispatch = (REPO_ROOT / "src/app/command_dispatch.cppinc").read_text(encoding="utf-8")
         main = (REPO_ROOT / "src/main.cpp").read_text(encoding="utf-8")
         header = (REPO_ROOT / "src/core/app_core.h").read_text(encoding="utf-8")
+        shortcut_header = (REPO_ROOT / "src/core/annot_tool_shortcuts.h").read_text(encoding="utf-8")
         definition_header = (REPO_ROOT / "src/core/annot_tool_definition.h").read_text(encoding="utf-8")
         definition = (REPO_ROOT / "src/core/annot_tool_definition.cpp").read_text(encoding="utf-8")
-        self.assertIn('#include "core/annot_tool_definition.h"', header)
+        self.assertIn('#include "core/annot_tool_shortcuts.h"', header)
+        self.assertIn('#include "core/annot_tool_definition.h"', shortcut_header)
         self.assertIn("enum class ShapeDetail", definition_header)
         self.assertIn("g_shapeDetail", header)
         self.assertIn("ToolMode ToolModeForShapeDetail(", definition)
         self.assertIn("ShapeDetail ShapeDetailForLegacyState(", definition)
         self.assertIn("ToolModeForShapeDetail", core)
-        self.assertIn("ShapeDetailForLegacyState", core)
+        workspace_json = (REPO_ROOT / "src/workspace/workspace_config_json.cpp").read_text(encoding="utf-8")
+        self.assertIn("ShapeDetailForLegacyState", workspace_json)
         self.assertIn("OrderedShapeDetails", dispatch)
         self.assertIn("OrderedShapeDetails", main)
-        self.assertIn("IsFixedAnnotToolNavigationShortcut", core)
+        shortcut_store = (REPO_ROOT / "src/workspace/annot_tool_shortcut_store.cpp").read_text(encoding="utf-8")
+        self.assertIn("IsFixedAnnotToolNavigationShortcut", shortcut_store)
 
     def test_toolbar_fallback_resynchronizes_shape_selection(self) -> None:
         toolbar = (REPO_ROOT / "src/ui/menus/main_toolbar_ui.cppinc").read_text(encoding="utf-8")
@@ -1057,7 +1090,9 @@ class AnnotationToolPolicyTests(unittest.TestCase):
                 r"CreateWindowExW\((?:(?!;).)*?\bg_hPdfToolbar,", layout, re.DOTALL
             )
         ]
-        self.assertTrue(toolbar_control_creations, "toolbar controls must be created in the main layout")
+        self.assertTrue(toolbar_control_creations, "the main layout must create its shared toolbar controls")
+        self.assertIn("ui::CreateAnnotationOptionControls(", layout)
+        toolbar_control_creations.append(layout.index("ui::CreateAnnotationOptionControls("))
         self.assertGreater(
             layout.rindex("ApplyToolbarChildUIFonts();"),
             max(toolbar_control_creations),
@@ -1071,13 +1106,17 @@ class AnnotationToolPolicyTests(unittest.TestCase):
         self.assertIn("automation:toolbar_fonts_ok", ui_automation_script)
 
     def test_annotation_color_defaults_are_orange(self) -> None:
-        core = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
+        styles = (REPO_ROOT / "src/core/annot_tool_styles.h").read_text(encoding="utf-8")
         config = (REPO_ROOT / "src/core/workspace_config.h").read_text(encoding="utf-8")
         for key in (
-            "g_textColor", "g_lineColor", "g_arrowColor", "g_waveColor",
-            "g_freehandColor", "g_markerFreeColor", "g_markerTextColor", "g_shapeColor",
+            "textColor",
+            "freehandColor", "markerFreeColor", "markerTextColor", "shapeColor",
         ):
-            self.assertIn(f"{key} = RGB(255, 140, 0)", core)
+            self.assertIn(f"{key} = RGB(255, 140, 0)", styles)
+        line_styles = (REPO_ROOT / "src/core/line_tool_styles.h").read_text(encoding="utf-8")
+        self.assertIn("COLORREF color = RGB(255, 140, 0);", line_styles)
+        for style in ("line", "arrow", "wave"):
+            self.assertIn(f"StrokeStyle {style}{{}};", line_styles)
         for key in (
             "textColor", "lineColor", "arrowColor", "waveColor", "freehandColor",
             "markerFreeColor", "markerTextColor", "shapeColor",
@@ -1087,7 +1126,7 @@ class AnnotationToolPolicyTests(unittest.TestCase):
     def test_quick_output_settings_round_trip_and_presets_include_them(self) -> None:
         """New quick-output controls must not silently disappear from workspace settings or presets."""
         config = (REPO_ROOT / "src/core/workspace_config.h").read_text(encoding="utf-8")
-        core = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
+        workspace_json = (REPO_ROOT / "src/workspace/workspace_config_json.cpp").read_text(encoding="utf-8")
         export_dialog = (REPO_ROOT / "src/ui/dialogs/export_dialog.cpp").read_text(encoding="utf-8")
         presets = (REPO_ROOT / "src/workspace/workspace_config_io.cpp").read_text(encoding="utf-8")
 
@@ -1103,16 +1142,18 @@ class AnnotationToolPolicyTests(unittest.TestCase):
         }
         for field, parser in fields.items():
             self.assertIn(field, config)
-            self.assertIn(f'{parser}(json, "{field}")', core)
-            self.assertIn(f'"{field}"', core)
-            self.assertIn(f'\\"{field}\\"', core)
+            self.assertIn(f'{parser}(json, "{field}")', workspace_json)
+            self.assertIn(f'"{field}"', workspace_json)
+            self.assertIn(f'\\"{field}\\"', workspace_json)
             self.assertIn(field, export_dialog)
 
         self.assertIn("ExportSettingsPresetToFile", presets)
         self.assertIn('"workspace.json", root / L"workspace.json"', presets)
         dispatch = (REPO_ROOT / "src/app/command_dispatch.cppinc").read_text(encoding="utf-8")
-        self.assertIn("g_config.quickNoteMathPlaceholderText", dispatch)
-        self.assertIn("EscapeJsonStringValue", core)
+        export_commands = (REPO_ROOT / "src/ui/dialogs/export_commands.cpp").read_text(encoding="utf-8")
+        self.assertIn("export_commands::Run", dispatch)
+        self.assertIn("config.quickNoteMathPlaceholderText", export_commands)
+        self.assertIn("json_string::Escape(WideToUTF8(cfg.quickNoteMathPlaceholderText))", workspace_json)
 
     def test_main_menu_keeps_the_requested_action_routes(self) -> None:
         """The public menu map is an action map, not a collection of disabled placeholders."""
@@ -1169,7 +1210,7 @@ class AnnotationToolPolicyTests(unittest.TestCase):
         self.assertIn("page == kSettingsNavPalette) target = EnsureUnifiedPalettePage", shell)
 
         viewer_picker = main.split("static bool PickFileForReadOnlyViewer(", 1)[1].split(
-            "static bool LaunchReadOnlyViewerForFolder(", 1
+            "[[nodiscard]] static bool ReloadWorkspaceListFromContext(", 1
         )[0]
         self.assertIn("PickFileUnder(owner,", viewer_picker)
         self.assertIn("LaunchReadOnlyViewerForFile(owner, *selected)", viewer_picker)
@@ -1202,14 +1243,14 @@ class AnnotationToolPolicyTests(unittest.TestCase):
     def test_exported_markdown_opens_in_the_bundled_readonly_viewer(self) -> None:
         """Markdown results must not depend on a Windows file association."""
         export_dialog = (REPO_ROOT / "src/ui/dialogs/export_dialog.cpp").read_text(encoding="utf-8")
-        app_core = (REPO_ROOT / "src/core/app_core.h").read_text(encoding="utf-8")
-        main = (REPO_ROOT / "src/main.cpp").read_text(encoding="utf-8")
+        launch_header = (REPO_ROOT / "src/app/readonly_viewer_launch.h").read_text(encoding="utf-8")
+        launch_source = (REPO_ROOT / "src/app/readonly_viewer_launch.cpp").read_text(encoding="utf-8")
 
         self.assertIn('return extension == L".md" || extension == L".markdown";', export_dialog)
         self.assertIn("IsReadOnlyViewerOutputPath", export_dialog)
         self.assertIn("LaunchReadOnlyViewerForFile(owner, path)", export_dialog)
-        self.assertIn("bool LaunchReadOnlyViewerForFile(HWND owner, const std::wstring& filePath);", app_core)
-        self.assertIn("bool LaunchReadOnlyViewerForFile(HWND owner, const std::wstring& filePath) {", main)
+        self.assertIn("bool LaunchReadOnlyViewerForFile(HWND owner, const std::wstring& filePath);", launch_header)
+        self.assertIn("bool LaunchReadOnlyViewerForFile(HWND owner, const std::wstring& filePath) {", launch_source)
 
     def test_stage_manager_stages_current_work_before_listing_diffs(self) -> None:
         """The review dialog must include edits made since the last auto-stage checkpoint."""
@@ -1317,17 +1358,17 @@ class AnnotationToolPolicyTests(unittest.TestCase):
 
     def test_magnifier_options_are_persistent_and_dpi_aware(self) -> None:
         config = (REPO_ROOT / "src/core/workspace_config.h").read_text(encoding="utf-8")
-        core = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
+        workspace_json = (REPO_ROOT / "src/workspace/workspace_config_json.cpp").read_text(encoding="utf-8")
         overlay = (REPO_ROOT / "src/pdf_view/interaction_overlay.cppinc").read_text(encoding="utf-8")
         settings = (REPO_ROOT / "src/settings/settings_annot.cppinc").read_text(encoding="utf-8")
         catalog = json.loads((REPO_ROOT / "locales/ja.json").read_text(encoding="utf-8"))
-        self.assertIn("Horizontal", config + core + overlay + settings)
+        self.assertIn("Horizontal", config + workspace_json + overlay + settings)
         self.assertIn("magnifierZoom", config)
         self.assertIn("magnifierSizeDip", config)
         self.assertIn("magnifierPosition", config)
-        self.assertIn('ParseJsonDoubleField(json, "magnifierZoom")', core)
-        self.assertIn('ParseJsonIntField(json, "magnifierSizeDip")', core)
-        self.assertIn('ParseJsonStringField(json, "magnifierPosition")', core)
+        self.assertIn('ParseJsonDoubleField(json, "magnifierZoom")', workspace_json)
+        self.assertIn('ParseJsonIntField(json, "magnifierSizeDip")', workspace_json)
+        self.assertIn('ParseJsonStringField(json, "magnifierPosition")', workspace_json)
         self.assertIn("GetDeviceCaps(hdc, LOGPIXELSX)", overlay)
         self.assertIn("cursorGap", overlay)
         self.assertIn("magnifier_shape.horizontal", settings)
@@ -1984,7 +2025,7 @@ class ValidateCodebaseTests(unittest.TestCase):
         input_path = validate_codebase.REPO_ROOT / "src/note_view/note_view_input_proc.cppinc"
         read_text = Path.read_text
         cases = (
-            (final_path, "const auto start = IsRichEditControl(hWnd)", "const auto end = IsRichEditControl(hWnd)",
+            (final_path, "const auto start =", "const auto end =",
              "NoteSourceLineMap::RichEditSelectionEndpointToCanonicalOffset(",
              "NoteSourceLineMap::RichEditIndexToCanonicalOffset(",
              "final selection and hit mapping must use the persistent source-line coordinate aggregate"),
@@ -3948,20 +3989,39 @@ class RenderHumanDocsTests(unittest.TestCase):
             self.assertEqual(render_human_docs.main([str(site)], page_updates=updates), 0)
             readme = (site / "README.html").read_text(encoding="utf-8")
             self.assertIn(
-                '</h1>\n<p class="doc-updated">最終更新 <time datetime="2026-11-27T17:31:05+09:00">'
-                '2026-11-27 17:31</time> <span class="doc-updated-version">(v0.9.620)</span></p>',
+                '</h1>\n<p class="doc-updated">原稿更新 <time datetime="2026-11-27T17:31:05+09:00">'
+                '2026-11-27 17:31 JST</time> <span class="doc-updated-version">(v0.9.620)</span></p>',
                 readme,
             )
-            self.assertIn("Last updated <time", (site / "docs" / "en" / "Guide.html").read_text(encoding="utf-8"))
+            self.assertIn("Source updated <time", (site / "docs" / "en" / "Guide.html").read_text(encoding="utf-8"))
             self.assertIn("(after v0.9.560)", (site / "docs" / "en" / "Guide.html").read_text(encoding="utf-8"))
             self.assertIn("(as of v0.9.561)", (site / "docs" / "en" / "Other.html").read_text(encoding="utf-8"))
             self.assertEqual(
                 render_human_docs.page_update_html({"datetime": "2026-11-27T19:27:00+09:00", "version": "0.9.620", "version_kind": "after"}, "ja"),
-                '<p class="doc-updated">最終更新 <time datetime="2026-11-27T19:27:00+09:00">2026-11-27 19:27</time>'
+                '<p class="doc-updated">原稿更新 <time datetime="2026-11-27T19:27:00+09:00">2026-11-27 19:27 JST</time>'
                 ' <span class="doc-updated-version">(v0.9.620 公開後)</span></p>',
             )
             self.assertIn("(v0.9.561 時点)", render_human_docs.page_update_html(
                 {"datetime": "2026-11-21T08:00:00+09:00", "version": "0.9.561"}, "ja"))
+
+    def test_update_dates_are_jst_and_source_and_presentation_remain_separate(self) -> None:
+        update = {"datetime": "2026-11-27T23:30:00Z", "presentation_datetime": "2026-11-28T09:00:00-05:00"}
+        for language, source_label, presentation_label in (
+            ("ja", "原稿更新", "表示・構成更新"), ("en", "Source updated", "Presentation updated"),
+        ):
+            rendered = render_human_docs.page_update_html(update, language)
+            self.assertIn(f'{source_label} <time datetime="2026-11-28T08:30:00+09:00">2026-11-28 08:30 JST</time>', rendered)
+            self.assertIn(f'{presentation_label} <time datetime="2026-11-28T23:00:00+09:00">2026-11-28 23:00 JST</time>', rendered)
+        for stamp in ("invalid", "2026-02-30T12:00:00+09:00", "2026-11-28T12:00:00"):
+            self.assertEqual(render_human_docs.page_update_html({"datetime": stamp}, "ja"), "")
+
+    def test_uncommitted_update_lines_do_not_claim_a_date_or_release(self) -> None:
+        update = {"state": "uncommitted", "presentation_state": "uncommitted", "version": "9.9.9"}
+        for language, pending in (("ja", "未コミットの変更あり（日時未確定）"), ("en", "Uncommitted changes (date not finalized)")):
+            rendered = render_human_docs.page_update_html(update, language)
+            self.assertEqual(rendered.count(pending), 2)
+            self.assertNotIn('<time', rendered)
+            self.assertNotIn('9.9.9', rendered)
 
     def test_prose_angle_brackets_are_shown_as_text_not_elements(self) -> None:
         rendered = render_human_docs.simple_markdown_to_html(
@@ -4976,6 +5036,7 @@ class ReleaseSetIntegrityGateTests(unittest.TestCase):
                 "version\t1.0.0\n"
                 f"edition\t{edition}\n"
                 "locale\tja\n"
+                "ui_automation\t0\n"
                 f"artifact\tpdf_note_workspace.exe\t{release_set_integrity_gate.sha256_file(executable)}\n"
                 f"artifact\tpdfium.dll\t{release_set_integrity_gate.sha256_file(runtime)}\n",
                 encoding="utf-8",
@@ -5041,6 +5102,18 @@ class ReleaseSetIntegrityGateTests(unittest.TestCase):
             errors = release_set_integrity_gate.validate_release_set(release_set)
 
             self.assertTrue(any("pdfium.dll does not match its build-info hash" in error for error in errors))
+
+    def test_rejects_test_or_unverified_ui_automation_profile(self) -> None:
+        with repo_tempdir() as root:
+            release_set, _, _ = self.make_release_set(root)
+            build_info = release_set / "release_full" / "pdf_note_workspace.exe.buildinfo.txt"
+            baseline = build_info.read_text(encoding="utf-8")
+            for profile in ("", "ui_automation\t1\n", "ui_automation\t1\nui_automation\t0\n",
+                            "ui_automation\t1\t0\n"):
+                with self.subTest(profile=profile):
+                    build_info.write_text(baseline.replace("ui_automation\t0\n", profile), encoding="utf-8")
+                    errors = release_set_integrity_gate.validate_release_set(release_set)
+                    self.assertTrue(any("UI automation explicitly disabled" in error for error in errors))
 
     def test_accepts_legacy_full_runtime_layout(self) -> None:
         with repo_tempdir() as root:
@@ -5364,6 +5437,55 @@ class BuildPublicSiteTests(unittest.TestCase):
         self.assertEqual(updates["a.md"]["version_kind"], "at")
         self.assertEqual(updates["b.md"]["version"], "1.0.1")
         self.assertEqual(updates["b.md"]["version_kind"], "at")
+
+    def test_uncommitted_sources_are_undated_and_stable_across_builds(self) -> None:
+        with repo_tempdir() as root:
+            try:
+                self._git_history_repo(root, tag_first=False)
+                (root / "a.md").write_text("# Pending\n", encoding="utf-8")
+                updates = self._collect(root)
+                self.assertEqual(updates["a.md"]["state"], "uncommitted")
+                self.assertNotIn("datetime", updates["a.md"])
+                self.assertEqual(updates, self._collect(root))
+                subprocess.run(["git", "-C", str(root), "add", "a.md"], check=True, capture_output=True)
+                self.assertEqual(updates, self._collect(root), "staging does not finalize the change date")
+                with mock.patch.object(build_public_site, "REPO_ROOT", root):
+                    (root / "new.md").write_text("# New\n", encoding="utf-8")
+                    new = build_public_site.collect_page_updates({"new.md": root / "new.md"}, "REPO_VERSION.txt", "1.0.1")
+                self.assertEqual(new["new.md"]["state"], "uncommitted")
+                self.assertNotIn("datetime", new["new.md"])
+            finally:
+                self._remove_git_dir(root)
+
+    def test_presentation_changes_are_tracked_without_redating_sources(self) -> None:
+        with repo_tempdir() as root:
+            try:
+                self._git_history_repo(root, tag_first=False)
+                source_updates = self._collect(root)
+                for relative in build_public_site.PRESENTATION_SOURCES:
+                    path = root / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("# Template\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(root), "add", "site"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                "-c", "commit.gpgsign=false", "commit", "-q", "-m", "presentation"],
+                               env={**os.environ, "GIT_AUTHOR_DATE": "2026-11-28T12:00:00+09:00", "GIT_COMMITTER_DATE": "2026-11-28T12:00:00+09:00"},
+                               check=True, capture_output=True)
+                updates = self._collect(root)
+                self.assertEqual(updates, self._collect(root), "rebuilding alone changes neither date")
+                for page in ("a.md", "b.md"):
+                    self.assertEqual(updates[page]["datetime"], source_updates[page]["datetime"])
+                    self.assertEqual(updates[page]["presentation_datetime"], "2026-11-28T12:00:00+09:00")
+                for relative in build_public_site.PRESENTATION_SOURCES:
+                    path = root / relative
+                    path.write_text("# Pending template\n", encoding="utf-8")
+                    pending = self._collect(root)
+                    self.assertEqual(pending["a.md"]["presentation_state"], "uncommitted")
+                    self.assertNotIn("presentation_datetime", pending["a.md"])
+                    self.assertEqual(pending["a.md"]["datetime"], source_updates["a.md"]["datetime"])
+                    path.write_text("# Template\n", encoding="utf-8")
+            finally:
+                self._remove_git_dir(root)
 
     def test_site_drops_release_version_marker_line(self) -> None:
         with repo_tempdir() as site:

@@ -3,8 +3,7 @@
 // single translation unit while physically splitting responsibilities.
 
 // NOTE: Timer IDs must be unique per HWND to avoid collisions in MainWndProc.
-// Keep this in sync with the MainWndProc timer registry in core/app_core.h.
-static constexpr UINT_PTR kSetupJsonExistenceVerifyTimerId = 0x508;
+// Keep this in sync with the MainWndProc timer registry in core/constants.h.
 static_assert(AllUniqueValues(std::array<UINT_PTR, 12>{
     kAutoSaveTimerId,
     kAutoIntegrateTimerId,
@@ -12,19 +11,21 @@ static_assert(AllUniqueValues(std::array<UINT_PTR, 12>{
     kAutoSaveExecuteTimerId,
     kNoteOverlayRefreshTimerId,
     kNoteFullReparseTimerId,
-    kSetupJsonExistenceVerifyTimerId,
+    ui::setup_file_verification::kTimerId,
     kTempPathWorkerTimerId,
     kOfficeWorkerPollTimerId,
     kProcessShutdownObserveTimerId,
     kExitRetryTimerId,
     ui::kSplitDragTimerId,
 }));
-static std::wstring s_setupJsonExistenceVerifyPath;
-static int s_setupJsonExistenceVerifyAttempt = 0;
 static bool s_initialWorkspaceFocusSet = false;
 static bool s_otherPackageHeadlessProcessDiagnosticsShown = false;
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 static bool s_uiAutomationPosted = false;
 static bool s_uiAutomationFinished = false;
+#else
+static constexpr bool s_uiAutomationFinished = false;
+#endif
 static bool s_noteOverlayRefreshPending = false;
 static constexpr UINT kDefaultNoteOverlayRefreshDelayMs = 400;
 static constexpr UINT kDefaultNoteFullReparseDelayMs = 900;
@@ -210,9 +211,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         const bool startupEvidenceSaved = write_checks::FlushNormalObservations(std::filesystem::path(g_workspaceRoot));
         (void)startupEvidenceSaved; // Diagnostics must not fail the real startup.
         if (auto pending = ConsumePendingSetupJsonExistenceCheckPath()) {
-            s_setupJsonExistenceVerifyPath = *pending;
-            s_setupJsonExistenceVerifyAttempt = 0;
-            SetTimer(hWnd, kSetupJsonExistenceVerifyTimerId, 1500, nullptr);
+            ui::setup_file_verification::Arm(hWnd, *pending);
         }
         LoadTempExternalLecturesFromSetup();
         g_config = LoadWorkspaceConfig(g_workspaceRoot);
@@ -292,10 +291,12 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }
             }
         }
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
         if (IsUiAutomationEnabled() && !s_uiAutomationPosted) {
             s_uiAutomationPosted = true;
             PostMessageW(hWnd, kMsgRunUiAutomation, 0, 0);
         }
+#endif
         if (!HasPendingStartupOpenDocumentPath()) {
             PostOtherPackageHeadlessProcessDiagnosticsOnce(hWnd);
         }
@@ -350,8 +351,9 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         // startup diagnostics after it returns to the normal message loop.
         PostOtherPackageHeadlessProcessDiagnosticsOnce(hWnd);
         return 0;
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     case kMsgRunUiAutomation: {
-        if (s_uiAutomationFinished) return 0;
+        if (!IsUiAutomationEnabled() || s_uiAutomationFinished) return 0;
         s_uiAutomationFinished = true;
         std::wstring error;
         bool ok = RunUiAutomationScenarios(hWnd, &error);
@@ -364,6 +366,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         PostMessageW(hWnd, WM_CLOSE, 0, 0);
         return 0;
     }
+#endif
     case kMsgReloadLectureList:
         s_ignoreLectureSelChange = true;
         LoadLectures();
@@ -687,10 +690,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             PersistConfig();
             return 0;
         }
-        if (hit != ui::SplitHit::None) {
+        if (hit == ui::SplitHit::HMain) {
             ResetSplitToDefault(hWnd);
-            return 0;
         }
+        if (hit != ui::SplitHit::None) return 0;
         break;
     }
     case WM_INITMENU:
@@ -951,35 +954,8 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             PollOtherPackageShutdownRequests(hWnd);
             return 0;
         }
-        if (wParam == kSetupJsonExistenceVerifyTimerId) {
-            if (s_setupJsonExistenceVerifyPath.empty()) {
-                KillTimer(hWnd, kSetupJsonExistenceVerifyTimerId);
-                s_setupJsonExistenceVerifyAttempt = 0;
-                return 0;
-            }
-            ++s_setupJsonExistenceVerifyAttempt;
-            std::wstring err;
-            bool ok = VerifySetupJsonStillExistsReadable(std::filesystem::path(s_setupJsonExistenceVerifyPath), &err);
-            if (!ok) {
-                KillTimer(hWnd, kSetupJsonExistenceVerifyTimerId);
-                // Policy: fail-fast on first failed check. A second check after failure is intentionally skipped.
-                std::wstring msg = localization::Format(err == L"file not found"
-                    ? L"ui.window.setup_json_missing" : L"ui.window.setup_json_unreadable",
-                    {{L"PATH", s_setupJsonExistenceVerifyPath},
-                     {L"DETAIL", err.empty() ? L"" : L"\n\n" + err}});
-                ShowSoftNotice(hWnd, msg);
-                s_setupJsonExistenceVerifyPath.clear();
-                s_setupJsonExistenceVerifyAttempt = 0;
-                return 0;
-            }
-            if (s_setupJsonExistenceVerifyAttempt >= 2) {
-                KillTimer(hWnd, kSetupJsonExistenceVerifyTimerId);
-                s_setupJsonExistenceVerifyPath.clear();
-                s_setupJsonExistenceVerifyAttempt = 0;
-                return 0;
-            }
-            // Second (final) check later.
-            SetTimer(hWnd, kSetupJsonExistenceVerifyTimerId, 4500, nullptr);
+        if (wParam == ui::setup_file_verification::kTimerId) {
+            ui::setup_file_verification::OnTimer(hWnd);
             return 0;
         }
         if (wParam == kExitRetryTimerId) {
@@ -1208,46 +1184,17 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         KillTimer(hWnd, kNoteOverlayRefreshTimerId);
         KillTimer(hWnd, kNoteFullReparseTimerId);
         KillTimer(hWnd, kExitRetryTimerId);
-        KillTimer(hWnd, kSetupJsonExistenceVerifyTimerId);
+        ui::setup_file_verification::Stop(hWnd);
         ClearPdfState();
-        if (g_hUIFont) {
-            DeleteObject(g_hUIFont);
-            g_hUIFont = nullptr;
-        }
-        if (g_hNoteFont) {
-            DeleteObject(g_hNoteFont);
-            g_hNoteFont = nullptr;
-        }
-        if (g_hNoteRenderFont) {
-            DeleteObject(g_hNoteRenderFont);
-            g_hNoteRenderFont = nullptr;
-        }
-        if (g_hThemeWindowBrush) {
-            DeleteObject(g_hThemeWindowBrush);
-            g_hThemeWindowBrush = nullptr;
-        }
-        if (g_hThemePanelBrush) {
-            DeleteObject(g_hThemePanelBrush);
-            g_hThemePanelBrush = nullptr;
-        }
-        if (g_hThemeNoteBrush) {
-            DeleteObject(g_hThemeNoteBrush);
-            g_hThemeNoteBrush = nullptr;
-        }
-        if (g_hThemeToolbarBrush) {
-            DeleteObject(g_hThemeToolbarBrush);
-            g_hThemeToolbarBrush = nullptr;
-        }
-        if (g_hThemeMenuBrush) {
-            DeleteObject(g_hThemeMenuBrush);
-            g_hThemeMenuBrush = nullptr;
-        }
+        ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::Interface, nullptr);
+        ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteSource, nullptr);
+        ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteRender, nullptr);
+        ui::ClearThemeBrushes();
         if (s_hShortcutTagBrush) {
             DeleteObject(s_hShortcutTagBrush);
             s_hShortcutTagBrush = nullptr;
             s_shortcutTagBrushColor = CLR_INVALID;
         }
-        g_menuItemData.clear();
         PostQuitMessage(UiAutomationExitCode());
         return 0;
     }

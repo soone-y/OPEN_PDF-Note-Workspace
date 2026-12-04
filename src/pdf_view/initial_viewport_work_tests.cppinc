@@ -1,5 +1,6 @@
-// Invoked only by the isolated UI automation fixture. Kept in this translation
-// unit to exercise the real private fit/restore/cache boundaries, not a replica.
+// Invoked only by the isolated UI automation fixture. Built into layout_cache.cpp
+// to exercise the real private cache boundaries, not a replica; fit and restore
+// state comes through pdf_view_internal.h.
 [[nodiscard]] static bool RunPdfBitmapRetentionProbe(HWND pdfWnd, std::wstring* outError) {
     const auto fail = [&](const wchar_t* message) {
         if (outError) *outError = message;
@@ -267,10 +268,19 @@ bool RunPdfInitialViewportWorkProbe(HWND pdfWnd, std::wstring* outError) {
     if (!ApplyPdfViewAnchor(pdfWnd, targetPage, 0.0, g_pdf.pages[targetPage].heightPt * 0.8))
         return fail(L"Cannot prepare persisted PDF view anchor.");
     const std::wstring path = g_pdf.path;
-    SaveLastPdfViewInfo();
-    QueuePendingPdfRestoreForPath(path);
-    if (!g_pendingPdfRestore || std::abs(g_pendingPdfRestore->scale - g_pdf.scale) >= 1e-6)
-        return fail(L"Persisted PDF view did not round-trip its zoom.");
+    {
+        open_work::Observation observation;
+        SaveLastPdfViewInfoAndQueueRestore(path, true);
+        if (open_work::Get(observation.Read(), open_work::Kind::PdfViewRecordMapRead) != 1)
+            return fail(L"PDF view save and restore did not share a single record map read.");
+    }
+    PdfViewRestorePoint persisted;
+    if (!ReadPdfViewRecordForPath(path, persisted) || !g_pendingPdfRestore ||
+        persisted.pageIndex != targetPage || persisted.pageIndex != g_pendingPdfRestore->pageIndex ||
+        persisted.flowMode != g_pendingPdfRestore->flowMode ||
+        std::abs(persisted.scale - g_pdf.scale) >= 1e-6 ||
+        std::abs(persisted.scale - g_pendingPdfRestore->scale) >= 1e-6)
+        return fail(L"Persisted PDF view did not round-trip its page, flow, and zoom.");
     g_config.pdfFlowMode = L"v_ttb";
     open_work::Counts reloadCounts{};
     {
@@ -288,6 +298,9 @@ bool RunPdfInitialViewportWorkProbe(HWND pdfWnd, std::wstring* outError) {
         reloadCounts = observation.Read();
     }
     PdfViewRestorePoint reloaded;
+    if (open_work::Get(reloadCounts, open_work::Kind::PdfPageSizeQuery) !=
+        static_cast<uint64_t>(g_pdf.pageCount))
+        return fail(L"PDF initial layout did not query each page size exactly once.");
     if (open_work::Get(reloadCounts, open_work::Kind::PdfViewportCacheUpdate) != 1 ||
         open_work::Get(reloadCounts, open_work::Kind::PdfCacheBeforeRestore) != 0 ||
         !BuildCurrentPdfViewRecord(reloaded) || reloaded.pageIndex != targetPage)

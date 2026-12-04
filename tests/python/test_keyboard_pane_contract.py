@@ -72,7 +72,7 @@ class KeyboardPaneContractTests(unittest.TestCase):
             self.assertIn(f"case L'{char}': command = {command};", handler)
         self.assertIn("command = ID_VIEW_FIRST_PAGE;", between(handler, "case L'g':", "default:"))
         self.assertIn("WM_COMMAND", handler)
-        char_route = between(pdf, "case WM_CHAR: {", "if (IsPdfPreviewReadOnlyActive())")
+        char_route = between(pdf, "case WM_CHAR: {", "if (g_pdf.editingText)")
         self.assertIn("!g_pdf.editingText", between(char_route, "IsCtrlPaneNavCharPdf(wParam)) {", "HandlePdfOperationChar"))
         self.assertNotIn("ScrollPdfByKeyboard(hwnd, 0.0, step)", pdf)
         probe = source("src/features/automation/main_ui_automation.cppinc")
@@ -85,7 +85,7 @@ class KeyboardPaneContractTests(unittest.TestCase):
         self.assertIn("bool g_noteVimModeEnabled = true;", core)
         self.assertIn("cfg.noteVimModeEnabled = true;", core)
         # Saved configs keep their explicit value.
-        self.assertIn('ParseJsonBoolField(json, "noteVimModeEnabled")', core)
+        self.assertIn('ParseJsonBoolField(json, "noteVimModeEnabled")', source("src/workspace/workspace_config_json.cpp"))
         pdf = source("src/pdf_view/input.cppinc")
         self.assertIn("if (movementKey && g_noteVimModeEnabled && !g_pdf.editingText", pdf)
         self.assertIn("if (g_noteVimModeEnabled && !g_pdf.editingText && (GetKeyState(VK_CONTROL) & 0x8000) == 0", pdf)

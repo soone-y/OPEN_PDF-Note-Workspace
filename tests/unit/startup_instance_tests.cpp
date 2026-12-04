@@ -3,6 +3,7 @@
 #include "app/main_window_liveness_policy.h"
 #include "app/main_window_recovery_notice.h"
 #include "core/constants.h"
+#include "core/ui_automation_build.h"
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
@@ -259,6 +260,14 @@ static void TestAutomationExecutionPolicy() {
         saved.push_back({name, present, value});
         Check(SetEnvironmentVariableW(name, nullptr), "clear automation mode for policy test");
     }
+#if !PDF_NOTE_ENABLE_UI_AUTOMATION
+    // The distributed build ignores every automation request from the environment.
+    Check(SetEnvironmentVariableW(names[0], L"1") && SetEnvironmentVariableW(names[1], L"1"),
+          "request background automation in a distributed build");
+    Check(!IsUiAutomationEnabled() && !IsBackgroundUiAutomationEnabled(),
+          "distributed build never enables UI automation");
+    return;
+#endif
     Check(!IsBackgroundUiAutomationEnabled(), "ordinary launch is foreground-capable");
     Check(SetEnvironmentVariableW(names[0], L"1"), "enable automation for policy test");
     Check(!IsBackgroundUiAutomationEnabled(), "full automation requires foreground capability");
@@ -312,11 +321,35 @@ static void TestStartupLastOpenRecord() {
     Check(!Parse(line, nullptr), "reject null output");
 }
 
+static void TestSessionHistoryRecord() {
+    using namespace startup_last_open;
+    const std::wstring escaped = L"C:\\t\\n\\r\\資料\t\r\n末尾\\";
+    SessionEntry input{L"講義/第１回", escaped, L""};
+    auto line = SerializeSessionEntry(input);
+    Check(line == Escape(input.key) + L"\t" + Escape(escaped) + L"\t\n", "history line layout");
+    line.pop_back();
+    SessionEntry output;
+    Check(ParseSessionEntry(line, &output) && output.key == input.key &&
+          output.pdfPath == escaped && output.notePath.empty(), "history roundtrip");
+    Check(ParseSessionEntry(L"key\tpdf\tnote\textra\tmore", &output) && output.key == L"key" &&
+          output.pdfPath == L"pdf" && output.notePath == L"note", "history ignores extra fields");
+    Check(ParseSessionEntry(L"\\q\\\tpdf\t", &output) && output.key == L"\\q\\" &&
+          output.notePath.empty(), "history keeps unknown and trailing escapes");
+    SessionEntry unchanged{L"keep", L"keep", L"keep"};
+    for (const auto* invalid : {L"", L"key", L"key\tpdf", L"\tpdf\tnote", L"\t\t"}) {
+        Check(!ParseSessionEntry(invalid, &unchanged) && unchanged.key == L"keep" &&
+              unchanged.pdfPath == L"keep" && unchanged.notePath == L"keep",
+              "reject short or keyless history line without publication");
+    }
+    Check(!ParseSessionEntry(L"key\tpdf\tnote", nullptr), "reject null history output");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc == 4 && std::wstring(argv[1]) == L"--child")
         return RunChild(argv[2], static_cast<DWORD>(std::stoul(argv[3])));
     try {
         TestStartupLastOpenRecord();
+        TestSessionHistoryRecord();
         TestAutomationExecutionPolicy();
         main_window_liveness::Policy policy(100);
         Check(!policy.Observe(false, 15099) && policy.Observe(false, 15100), "startup grace");

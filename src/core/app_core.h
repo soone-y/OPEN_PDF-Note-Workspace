@@ -2,7 +2,11 @@
 #pragma once
 
 #include "workspace/session_order.h"
-#include "core/annot_tool_definition.h"
+#include "core/annot_tool_shortcuts.h"
+#include "core/annot_tool_ui_config.h"
+#include "core/annot_tool_styles.h"
+#include "core/trim_whitespace.h"
+#include "core/save_operation_state.h"
 
 #if !defined(MAYBE_UNUSED)
 #  if defined(__has_cpp_attribute)
@@ -30,6 +34,9 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include "core/cache_dir_policy.h"
+#include "ui/font_resources.h"
+#include "ui/annotation_option_controls.h"
+#include "ui/note_input_assist_controls.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +58,7 @@
 
 #include "core/path_safety.h"
 #include "core/ui_notify.h"
+#include "ui/menus/quick_annot_popup.h"
 #include "core/app_log.h"
 #include "core/constants.h"
 #include "fpdfview.h"
@@ -86,38 +94,8 @@ inline constexpr bool kIsLiteEdition = (PDF_NOTE_LITE_EDITION == 1);
 
 LONG WINAPI CrashLogFilter(EXCEPTION_POINTERS* ep);
 
-enum class AnnotToolUiState { Enabled, Disabled, Hidden };
-enum class AnnotToolShortcutTargetKind { Category, Detail };
-struct AnnotToolShortcutBinding {
-    std::wstring key;
-    AnnotToolShortcutTargetKind targetKind = AnnotToolShortcutTargetKind::Detail;
-    AnnotToolFamily family = AnnotToolFamily::Select;
-    ToolMode mode = ToolMode::Select;
-    UINT vk = 0;
-    bool ctrl = false;
-    bool alt = false;
-    bool shift = false;
-};
 void SyncLegacyShapeStateFromDetail();
-bool ParseAnnotToolShortcutKeyForUser(const std::wstring& text, AnnotToolShortcutBinding& out);
-bool IsFixedAnnotToolNavigationShortcut(const AnnotToolShortcutBinding& binding);
-[[nodiscard]] bool IsReservedAnnotToolShortcut(const AnnotToolShortcutBinding& binding);
-[[nodiscard]] std::vector<AnnotToolShortcutBinding> DefaultAnnotToolShortcuts();
-HWND AnnotToolFamilyButtonHwnd(AnnotToolFamily family);
-int AnnotToolFamilyCommand(AnnotToolFamily family);
-std::wstring AnnotToolFamilyLabel(AnnotToolFamily family);
-AnnotToolUiState AnnotToolFamilyUiStateFor(AnnotToolFamily family);
-const std::vector<ToolMode>& AnnotToolModeUiOrder();
-AnnotToolUiState AnnotToolModeUiStateFor(ToolMode mode);
-std::vector<AnnotToolUiState> GetAnnotToolModeUiStates();
-void ApplyAnnotToolModeUiConfig(const std::vector<ToolMode>& order,
-                                const std::vector<AnnotToolUiState>& states,
-                                bool persistSetupJson);
-void LoadAnnotToolUiConfigFromSetupJson(const std::string& setupJson);
-bool PersistAnnotToolUiConfigToSetupJson();
-void RecordRecentMouseMove(HWND host, const POINT* clientPt);
-bool HandleQuickAnnotRightButtonDown(HWND host, const POINT* clientPt, bool allowWithoutCtrl = false);
-bool HandleQuickAnnotContextMenu(HWND host, const POINT* screenPt, bool allowWithoutCtrl);
+[[nodiscard]] bool PersistAnnotToolUiConfigToSetupJson(const AnnotToolUiConfigCandidate& preparedConfig);
 inline bool ToolbarHasFontOptions(ToolMode mode) {
     return mode == ToolMode::TextBox;
 }
@@ -383,9 +361,6 @@ inline std::wstring LeftRightLineMoveActionToString(LeftRightLineMoveAction a) {
 // Globals (extern)
 // ---------------------------------------------------------------------
 extern HINSTANCE g_hInst;
-extern HFONT g_hUIFont;
-extern HFONT g_hNoteFont;
-extern HFONT g_hNoteRenderFont;
 
 extern HWND g_hLectureList;
 extern HWND g_hSessionList;
@@ -452,18 +427,6 @@ extern HWND g_hRadioFontSizeSlotB;
 extern HWND g_hChkTextReadableBackground;
 extern HWND g_hRadioTextReadableBackgroundNormal;
 extern HWND g_hRadioTextReadableBackgroundInverted;
-extern HWND g_hComboWidth;
-extern HWND g_hComboMarkerAlpha;
-extern HWND g_hComboAnnotMethod;
-extern HWND g_hComboFreehandCorrection;
-extern HWND g_hComboMarkerTextStyle;
-extern HWND g_hRadioBlendNormal;
-extern HWND g_hRadioBlendMultiply;
-extern HWND g_hComboLineDashStyle;
-extern HWND g_hComboShapeKind;
-extern HWND g_hComboShapeGeometry;
-extern HWND g_hComboShapeDrawMode;
-extern HWND g_hComboMagnifierShape;
 extern HWND g_hComboStrokeWidth; // legacy
 extern HWND g_hAnnotShow;
 extern HWND g_hAnnotSettings;
@@ -482,43 +445,9 @@ extern HMENU g_hScrollDirectionMenu;
 extern HACCEL g_hAccel;
 extern std::vector<HWND> g_colorButtons;
 extern HWND g_hBtnPaletteCustom;
-extern HWND g_hChkShortcutHeading1;
-extern HWND g_hChkShortcutHeading2;
-extern HWND g_hShortcutHeadingLevelLabel;
-extern HWND g_hBtnShortcutHeadingLevelUp;
-extern HWND g_hChkShortcutBack;
-extern HWND g_hChkShortcutChar;
-extern HWND g_hChkShortcutBold;
-extern HWND g_hChkShortcutItalic;
-extern HWND g_hChkShortcutStrike;
-extern HWND g_hChkShortcutUnderline;
-extern HWND g_hChkShortcutLinkDecor;
-extern HWND g_hBtnShortcutBackPreview;
-extern HWND g_hBtnShortcutCharPreview;
-extern HWND g_hBtnShortcutBackPalette;
-extern HWND g_hBtnShortcutCharPalette;
-extern HWND g_hShortcutIndentLabel;
-extern HWND g_hShortcutIndentEdit;
-extern HWND g_hShortcutMarginLabel;
-extern HWND g_hShortcutMarginEdit;
-extern HWND g_hShortcutFontSizeLabel;
-extern HWND g_hShortcutFontSizeEdit;
-extern HWND g_hShortcutTagEdit;
-extern HWND g_hBtnShortcutInput;
-extern HWND g_hBtnNoteWritingGuide;
-extern HWND g_hBtnShortcutPdfLink;
-extern HWND g_hBtnNoteAssistBullet;
-extern HWND g_hBtnNoteAssistQuote;
-extern HWND g_hBtnNoteAssistPageRef;
 extern int g_noteShortcutHeadingLevel;
 extern COLORREF g_noteShortcutBackColor;
 extern COLORREF g_noteShortcutTextColor;
-extern double g_markerAlpha;
-extern double g_lineAlpha;
-extern double g_arrowAlpha;
-extern double g_waveAlpha;
-extern double g_freehandAlpha;
-extern double g_shapeAlpha;
 
 // Keyboard "normal mode" for note input (Esc to exit, 'i' to re-enter note typing).
 extern bool g_noteNormalMode;
@@ -549,13 +478,6 @@ extern int g_headingFontPx;
 
 // bottom-right status assist
 extern std::wstring g_previewNote;
-extern bool g_pdfPreviewEnabled;
-extern bool g_pdfPreviewActive;
-extern std::wstring g_pdfPreviewOriginalPdfPath;
-extern std::wstring g_pdfPreviewTempPath;
-extern std::vector<Annotation> g_pdfPreviewOriginalAnnotations;
-extern HANDLE g_pdfPreviewSourceFileHandle;
-extern FPDF_DOCUMENT g_pdfPreviewSourceDoc;
 extern BottomPanePin g_bottomPanePin;
 extern BottomNoteMode g_bottomNoteMode;
 extern NotePlacement g_notePlacement;
@@ -633,17 +555,9 @@ struct SavedToolbarState {
     bool readableBackgroundInverted = false;
 };
 extern SavedToolbarState g_preEditToolbarState;
-extern bool g_lineToolsShareStyle;
-extern double g_lineWidthPt;
-extern double g_arrowWidthPt;
 extern ArrowHead g_arrowHead;
-extern double g_waveWidthPt;
-extern double g_markerFreeWidthPt;
-extern double g_markerTextWidthPt;
 extern bool g_markerTextUnderline;
 extern std::wstring g_lineDashStyle;
-extern double g_freehandWidthPt;
-extern double g_eraserWidthPt;
 extern std::wstring g_noteFontName;
 extern double g_noteFontPt;
 extern std::wstring g_noteRenderFontName;
@@ -658,14 +572,6 @@ extern bool g_noteGridEnabled;
 extern int g_noteGridPitch;
 extern COLORREF g_noteBgColor;
 extern COLORREF g_noteFgColor;
-extern COLORREF g_textColor;
-extern COLORREF g_lineColor;
-extern COLORREF g_arrowColor;
-extern COLORREF g_waveColor;
-extern COLORREF g_freehandColor;
-extern COLORREF g_markerFreeColor;
-extern COLORREF g_markerTextColor;
-extern COLORREF g_shapeColor;
 extern ThemeColors g_theme;
 extern std::wstring g_themeName;
 extern std::vector<ThemeColors> g_themeCatalog;
@@ -680,20 +586,12 @@ extern HBRUSH g_hThemeMenuBrush;
 // ---------------------------------------------------------------------
 std::string  WideToUTF8(const std::wstring& w);
 std::wstring UTF8ToWide(const std::string& s);
-std::wstring TrimWhitespace(const std::wstring& s);
 bool IsEnglishUi();
 void UpdateLinkModeButtonState(bool active);
 inline bool IsDefaultCacheDir(const std::wstring& cacheDir) {
     return cache_dir_policy::IsManagedCacheDir(cacheDir);
 }
 
-void SetUIFont(HWND hWnd);
-HFONT CreateUIFont();
-HFONT CreateFontFromFaceName(const std::wstring& faceName, double pt);
-std::wstring GetDefaultFontFaceName();
-bool IsJapaneseRenderCharForNoteFont(wchar_t ch);
-std::wstring ResolveNoteRenderBaseFace();
-std::wstring ResolveNoteRenderJpFace();
 void SetPaletteCustomColor(COLORREF color);
 bool PickColorDialog(HWND owner, COLORREF initial, COLORREF* outColor);
 void SyncUserPaletteToRuntime();
@@ -717,24 +615,10 @@ void EnsureOwnerDrawUi(HWND owner);
 bool CreateThemeFromCurrent(HWND owner, const std::wstring& displayName, std::wstring* outThemeId, std::wstring* err);
 
 COLORREF ToolColorForMode(ToolMode mode);
-void StoreToolColorForMode(ToolMode mode, COLORREF color);
-double ToolWidthPtForMode(ToolMode mode);
-void StoreToolWidthPtForMode(ToolMode mode, double pt);
-double ToolAlphaForMode(ToolMode mode);
-void StoreToolAlphaForMode(ToolMode mode, double alpha);
 
 void UpdateWindowTitle(HWND hWnd);
 void RefreshStatusDisplay(HWND hWnd);
 void UpdateToolbarUI(HWND hWnd);
-void PumpSaveScrollMessages(HWND owner);
-void SetAppLogWorkspaceRoot(const std::wstring& root);
-void ApplyRuntimeLogConfigFromWorkspace(const std::wstring& root, const WorkspaceConfig& cfg);
-bool IsAppLogEnabled(AppLogKind kind);
-std::filesystem::path AppLogPath(AppLogKind kind);
-void AppendAppLogLine(AppLogKind kind, const std::wstring& line);
-void AppendAppLogLineUtf8(AppLogKind kind, const std::string& line);
-void AppendCrashLogLine(const char* area, const char* detail = nullptr);
-void AppendCrashLogWide(const std::wstring& title, const std::wstring& detail = L"");
 void RefreshMainMenuBar(HWND hWnd);
 void RefreshMainWindowUiState(HWND hWnd);
 void RequestAnnotPanelRevealLatest();
@@ -748,21 +632,12 @@ const std::wstring& CurrentLogicalPdfPath();
 void UpdateSessionLastOpenTargetsAfterOpen();
 FPDF_DOCUMENT CurrentLogicalPdfDocument();
 const std::vector<Annotation>* CurrentLogicalPdfAnnotations();
-bool IsPdfPreviewReadOnlyActive();
-void EndIntegratedPdfPreviewMode(HWND owner, bool restoreOriginalPdf);
 
-void SetListWide(HWND hList);
 bool IsPdfFile(const std::filesystem::path& p);
 bool IsImageFile(const std::filesystem::path& p);
 bool IsPdfOrImageFile(const std::filesystem::path& p);
 bool IsNoteFile(const std::filesystem::path& p);
 bool OpenSearchResultFileInCurrentFileList(HWND owner, const std::wstring& path);
-bool LaunchReadOnlyViewerForPdfAt(HWND owner,
-                                  const std::wstring& pdfPath,
-                                  int pageIndex,
-                                  double yPt,
-                                  bool hasY);
-bool LaunchReadOnlyViewerForFile(HWND owner, const std::wstring& filePath);
 void SyncLeftPaneSelection();
 void BeginDeferredLeftPaneSelection();
 void FlushDeferredLeftPaneSelection();
@@ -782,7 +657,6 @@ void SyncToolbarTextWritingMode();
 std::filesystem::path WorkspaceClassesPath(const std::wstring& root, const WorkspaceConfig& cfg);
 std::filesystem::path WorkspaceCachePath(const std::wstring& root, const WorkspaceConfig& cfg);
 const UiText& GetUiText();
-std::wstring BuildAboutDialogText();
 std::optional<std::wstring> LoadSetupWorkspaceRoot();
 bool ConsumePendingStartupNotice(std::wstring* outText, SoftNoticeKind* outKind);
 // If a setup JSON file was created during startup, returns its path once (then clears).
@@ -797,24 +671,4 @@ bool PersistSetupTempExternalLectureDirs(const std::vector<std::wstring>& dirs,
                                          const std::map<std::wstring, int>* priorities = nullptr);
 void CheckAndPromptClassdirMismatch(HWND hWnd, const std::wstring& workspaceRoot);
 
-// ---------------------------------------------------------------------
-// Save operation tracking (for safe shutdown)
-// ---------------------------------------------------------------------
-void EnterSaveOperation();
-void LeaveSaveOperation();
-bool IsSaveOperationInProgress();
-void NotifyEditRevisionChanged();
-uint64_t CurrentEditRevision();
-bool TryBeginSaveTransaction(uint64_t* outSnapshotRevision);
-void RequestQueuedSaveTransaction();
-bool ShouldRunQueuedSaveTransaction(uint64_t snapshotRevision);
-void EndSaveTransaction();
-bool IsSaveTransactionRunning();
-
-struct SaveOperationGuard {
-    SaveOperationGuard() { EnterSaveOperation(); }
-    ~SaveOperationGuard() { LeaveSaveOperation(); }
-    SaveOperationGuard(const SaveOperationGuard&) = delete;
-    SaveOperationGuard& operator=(const SaveOperationGuard&) = delete;
-};
 void InstallGlobalBeepFilter();

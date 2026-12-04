@@ -11,6 +11,11 @@
 
 namespace workspace_display {
 
+[[nodiscard]] inline std::wstring FilenameOrPath(const std::filesystem::path& path) {
+    if (!path.filename().empty()) return path.filename().wstring();
+    return path.wstring();
+}
+
 [[nodiscard]] inline std::wstring LabelKey(std::wstring label) {
     std::transform(label.begin(), label.end(), label.begin(), ::towlower);
     return label;

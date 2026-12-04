@@ -660,7 +660,7 @@ function Invoke-SafetyScans {
         '\\src\\readonly_viewer\\main\.cpp:\d+:.*\b(?:IFileOpenDialog|CLSID_FileOpenDialog)\b',
         '\\src\\readonly_viewer\\pdf_preview_panel\.cpp:\d+:.*\b(?:IFileOpenDialog|CLSID_FileOpenDialog)\b',
         '\\src\\readonly_viewer\\pdf_preview_panel\.cpp:\d+:.*\b(?:IFileSaveDialog|CLSID_FileSaveDialog)\b',
-        '\\src\\ui\\lists\\main_local_path_browser\.cppinc:\d+:.*\b(?:IFileOpenDialog|CLSID_FileOpenDialog)\b',
+        '\\src\\ui\\lists\\local_path_browser\.cpp:\d+:.*\b(?:IFileOpenDialog|CLSID_FileOpenDialog)\b',
         '\\src\\workspace\\workspace_actions\.cpp:\d+:.*\b(?:IFileSaveDialog|CLSID_FileSaveDialog)\b',
         '\\src\\workspace\\workspace_config_io\.cpp:\d+:.*\b(?:IFileOpenDialog|CLSID_FileOpenDialog|IFileSaveDialog|CLSID_FileSaveDialog)\b',
         '\\src\\file_output\\file_output\.cpp:\d+:.*\b(?:IFileSaveDialog|CLSID_FileSaveDialog)\b'
@@ -744,7 +744,7 @@ function Invoke-SafetyScans {
             Multiline = $true
             Pattern = '\b(?:LoadLibrary[AW]?|LoadLibraryEx[AW]?|SetDllDirectory[AW]?|SetDefaultDllDirectories|AddDllDirectory)\s*\('
             AllowLinePatterns = @(
-                '^\.[\\/]src[\\/]core[\\/]app_core\.cpp:\d+:\s*s_uxtheme = LoadLibraryExW\(L"uxtheme\.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32\);\s*$',
+                '^\.[\\/]src[\\/]ui[\\/]theme_presentation\.cpp:\d+:\s*s_uxtheme = LoadLibraryExW\(L"uxtheme\.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32\);\s*$',
                 '^\.[\\/]src[\\/]recovery[\\/]stage_recovery_window\.cpp:\d+:\s*LoadLibraryExW\(L"Msftedit\.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32\);\s*$',
                 '^\.[\\/]src[\\/]ui[\\/]window_corners\.h:\d+:\s*const HMODULE module = LoadLibraryExW\(L"dwmapi\.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32\);\s*$',
                 '^\.[\\/]src[\\/]features[\\/]automation[\\/]main_ui_automation\.cppinc:\d+:\s*HMODULE module = LoadLibraryExW\(L"(?:oleaut32|oleacc)\.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32\);\s*$',
@@ -954,6 +954,17 @@ function Invoke-RepoCheckParallelSteps {
     Write-Host ""
     Write-Host ("Running {0} checks concurrently (up to {1} at once); worker output: {2}" -f $Steps.Count, $limit, $workerRoot) -ForegroundColor Cyan
     $previousCompileJobs = $env:PDF_NOTE_TEST_COMPILE_JOBS
+    $previousModulePath = $env:PSModulePath
+    # Workers are Windows PowerShell 5.1. A PowerShell 7 parent exports its own
+    # module paths, which hide 5.1 core modules (e.g. Get-FileHash); unlike a
+    # direct call, Start-Process does not remove them. Rebuild the 5.1 path.
+    $env:PSModulePath = (@(
+        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\Modules'),
+        (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'),
+        (Join-Path (Split-Path -Parent $powershellExe) 'Modules')
+    ) + ([Environment]::GetEnvironmentVariable('PSModulePath', 'User') -split ';') +
+        ([Environment]::GetEnvironmentVariable('PSModulePath', 'Machine') -split ';') |
+        Where-Object { $_ } | Select-Object -Unique) -join ';'
     if ([string]::IsNullOrWhiteSpace($previousCompileJobs)) {
         # Split compiler parallelism between concurrent checks.
         $env:PDF_NOTE_TEST_COMPILE_JOBS = [string][Math]::Max(2, [int][Math]::Floor([Environment]::ProcessorCount / 2))
@@ -1008,6 +1019,7 @@ function Invoke-RepoCheckParallelSteps {
             try { if (-not $worker.Process.HasExited) { $worker.Process.Kill() } } catch { }
         }
         $env:PDF_NOTE_TEST_COMPILE_JOBS = $previousCompileJobs
+        $env:PSModulePath = $previousModulePath
     }
     if ($script:Interrupted) { throw [OperationCanceledException]::new("Checks interrupted from the notice.") }
     if (-not $ContinueOnFailure) {
@@ -1039,6 +1051,11 @@ try {
             Assert-ScriptExists -Path $buildScript
             Assert-ScriptExists -Path $releaseScript
             Assert-ScriptExists -Path $workspaceBuildScript
+            # The GUI automation runner needs the separate test executable; the
+            # distributed builds above it never contain UI automation.
+            $uiAutomationBuildArgs = @("-Edition", "Full", "-UiAutomation")
+            if ($Rebuild) { $uiAutomationBuildArgs += "-Rebuild" }
+            if ($VerboseOutput) { $uiAutomationBuildArgs += "-VerboseOutput" }
             if ($Release) {
                 if ($SkipReadOnlyViewerBuild) {
                     throw "-Release cannot be combined with -SkipReadOnlyViewerBuild because a full release always includes every application."
@@ -1047,6 +1064,7 @@ try {
                     throw "Use release.ps1 directly for a complete release; -Rebuild and -VerboseOutput are not supported with -Release."
                 }
                 Invoke-ChildPowerShellScript -ScriptPath $releaseScript
+                Invoke-ChildPowerShellScript -ScriptPath $workspaceBuildScript -Arguments $uiAutomationBuildArgs
                 return
             }
 
@@ -1055,6 +1073,7 @@ try {
                 if ($Rebuild) { $workspaceBuildArgs += "-Rebuild" }
                 if ($VerboseOutput) { $workspaceBuildArgs += "-VerboseOutput" }
                 Invoke-ChildPowerShellScript -ScriptPath $workspaceBuildScript -Arguments $workspaceBuildArgs
+                Invoke-ChildPowerShellScript -ScriptPath $workspaceBuildScript -Arguments $uiAutomationBuildArgs
                 return
             }
 
@@ -1062,6 +1081,7 @@ try {
             if ($Rebuild) { $buildArgs += "-Rebuild" }
             if ($VerboseOutput) { $buildArgs += "-VerboseOutput" }
             Invoke-ChildPowerShellScript -ScriptPath $buildScript -Arguments $buildArgs
+            Invoke-ChildPowerShellScript -ScriptPath $workspaceBuildScript -Arguments $uiAutomationBuildArgs
         }
 
     }
@@ -1248,10 +1268,10 @@ try {
             }
         }
         Invoke-Step -Name "UI Automation Rollback Tests" -Action {
-            # The complete suite measured over 120 seconds before shutdown.
-            # Use an explicit bounded budget; focused runs keep their default,
-            # and the child still fails and stops its owned app on timeout.
-            Invoke-ChildPowerShellScript -ScriptPath $uiAutomationScript -Arguments @("-TimeoutSeconds", "240")
+            # The complete suite measured over 120 seconds before shutdown, and
+            # concurrent test runs slow it further. Use an explicit bounded budget;
+            # the child still fails and stops its owned app on timeout.
+            Invoke-ChildPowerShellScript -ScriptPath $uiAutomationScript -Arguments @("-TimeoutSeconds", "480")
         }
     }
 

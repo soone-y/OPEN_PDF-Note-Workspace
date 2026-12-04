@@ -737,7 +737,7 @@ static void ApplyCurrentLineToolStyle(Annotation& ann) {
 
 // UI-thread metric cache. Only the resolved font affects the 576-DPI line height;
 // document text, zoom and viewport do not. Own no GDI resources between calls.
-[[nodiscard]] static double TextBoxReeditLineHeightPt(const Annotation& ann) {
+[[nodiscard]] double TextBoxReeditLineHeightPt(const Annotation& ann) {
     const double fontPt = ann.fontPt > 0.0 ? ann.fontPt
         : ResolveAdaptiveTextFontPtForPage(ann.pageIndex, g_textFontPt);
     std::wstring name = ann.fontName.empty() ? g_textFontName : ann.fontName;
@@ -803,7 +803,7 @@ static void ApplyCurrentLineToolStyle(Annotation& ann) {
 }
 
 static bool CanShowTextBoxEditCursorAtPoint(const POINT& pt) {
-    if (IsPdfPreviewReadOnlyActive() || g_pdf.kind != DocKind::Pdf) return false;
+    if (g_pdf.kind != DocKind::Pdf) return false;
     if (g_toolMode == ToolMode::TextBox && (GetKeyState(VK_MENU) & 0x8000)) return false;
     if (g_pdf.editingText) {
         size_t unused = 0;
@@ -824,7 +824,7 @@ static bool CanShowTextBoxEditCursorAtPoint(const POINT& pt) {
 }
 
 static bool CanShowAnnotationMoveCursorAtPoint(const POINT& pt) {
-    if (IsPdfPreviewReadOnlyActive() || g_pdf.kind != DocKind::Pdf) return false;
+    if (g_pdf.kind != DocKind::Pdf) return false;
     if (g_pdf.editingText || g_pdf.drawingAnnot || g_pdf.movingAnnot || g_pdf.pendingTextBoxHit ||
         g_pdf.selectingText || g_pdf.panning || g_pdf.erasing) {
         return false;
@@ -902,9 +902,194 @@ static bool TryShowPdfQuickAnnotRightDrag(HWND hwnd, const POINT& pt) {
 
 // ---------------------------------------------------------------------
 // PdfView window proc
+// The PDF view owns the gesture and preview. A viewport change invalidates
+// their client coordinates, and only a completed gesture writes to the clipboard.
+static embedded_pdf_link::ClickSequence g_embeddedLinkClicks;
+static bool g_embeddedLinkHoverPending = false;
+static struct {
+    embedded_pdf_link::PageView page;
+    POINT anchor{};
+    RECT area{};
+    std::wstring text;
+} g_embeddedLinkPreview;
+
+static bool CanUseEmbeddedPdfLink(WPARAM mouseKeys = 0) {
+    return g_pdf.doc && g_pdf.kind == DocKind::Pdf &&
+           (g_toolMode == ToolMode::Select || g_toolMode == ToolMode::Pan) &&
+           !g_pdf.editingText && !g_linkPending.active && !IsSaveTransactionRunning() &&
+           !(mouseKeys & (MK_CONTROL | MK_SHIFT | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) &&
+           !(GetKeyState(VK_MENU) & 0x8000);
+}
+
+static embedded_pdf_link::PageView EmbeddedLinkPageView(int index) {
+    if (index < 0 || index >= static_cast<int>(g_pdf.pages.size()) ||
+        index >= static_cast<int>(g_pdf.pageRects.size()) ||
+        (PdfSinglePageModeActive() && index != g_pdf.singlePageIndex)) return {};
+    const auto& page = g_pdf.pages[static_cast<size_t>(index)];
+    return {index, std::lround(PageClientLeft(index)), std::lround(PageClientTop(index)),
+            page.w, page.h, page.viewRotation};
+}
+
+static embedded_pdf_link::PageView EmbeddedLinkPageAt(POINT point) {
+    if (PdfSinglePageModeActive()) return EmbeddedLinkPageView(g_pdf.singlePageIndex);
+    for (int index = 0; index < static_cast<int>(g_pdf.pages.size()); ++index) {
+        auto page = EmbeddedLinkPageView(index);
+        if (page.Contains(point)) return page;
+    }
+    return {};
+}
+
+static void DismissEmbeddedPdfLinkPreview(HWND hwnd) {
+    if (g_embeddedLinkPreview.text.empty()) return;
+    const RECT area = g_embeddedLinkPreview.area;
+    g_embeddedLinkPreview = {};
+    if (hwnd) InvalidateRect(hwnd, &area, FALSE);
+}
+
+static void StopEmbeddedPdfLinkHover(HWND hwnd) {
+    const bool pending = std::exchange(g_embeddedLinkHoverPending, false);
+    if (hwnd && pending) {
+        TRACKMOUSEEVENT event{sizeof(event), TME_CANCEL | TME_HOVER, hwnd, 0};
+        TrackMouseEvent(&event);
+    }
+    DismissEmbeddedPdfLinkPreview(hwnd);
+}
+
+static void CancelEmbeddedPdfLinkInteraction(HWND hwnd) {
+    g_embeddedLinkClicks = {};
+    StopEmbeddedPdfLinkHover(hwnd);
+}
+
+static void TrackEmbeddedPdfLinkHover(HWND hwnd, WPARAM keys, POINT point) {
+    if (!CanUseEmbeddedPdfLink(keys) || (keys & MK_LBUTTON) || GetCapture()) {
+        StopEmbeddedPdfLinkHover(hwnd);
+        return;
+    }
+    if (!g_embeddedLinkPreview.text.empty()) {
+        if (g_embeddedLinkPreview.anchor.x == point.x && g_embeddedLinkPreview.anchor.y == point.y)
+            return;
+        DismissEmbeddedPdfLinkPreview(hwnd);
+    }
+    if (!g_embeddedLinkHoverPending) {
+        TRACKMOUSEEVENT event{sizeof(event), TME_HOVER | TME_LEAVE, hwnd, HOVER_DEFAULT};
+        g_embeddedLinkHoverPending = TrackMouseEvent(&event) != FALSE;
+    }
+}
+
+static void ShowEmbeddedPdfLinkPreview(HWND hwnd, WPARAM keys, POINT point) {
+    if (!std::exchange(g_embeddedLinkHoverPending, false) ||
+        !CanUseEmbeddedPdfLink(keys) || (keys & MK_LBUTTON) || GetCapture()) return;
+    const auto page = EmbeddedLinkPageAt(point);
+    if (!page.Contains(point)) return;
+    std::wstring text;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_pdfiumMutex);
+        text = embedded_pdf_link::ReadUri(g_pdf.doc, page, &point, 1);
+    }
+    int noteLinkIndex = -1;
+    if (text.empty() || HitTestLinkMarkerAtPoint(point, noteLinkIndex)) return;
+
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int dpi = ui::WindowDpi(hwnd);
+    const LONG width = std::min(client.right, static_cast<LONG>(MulDiv(560, dpi, 96)));
+    const LONG height = MulDiv(24, dpi, 96);
+    const LONG gap = MulDiv(18, dpi, 96);
+    if (width <= 0 || client.bottom < height) return;
+    const LONG left = std::clamp(point.x, 0L, client.right - width);
+    const LONG top = std::clamp(point.y + gap + height <= client.bottom
+        ? point.y + gap : point.y - height - gap, 0L, client.bottom - height);
+    DismissEmbeddedPdfLinkPreview(hwnd);
+    g_embeddedLinkPreview = {page, point, {left, top, left + width, top + height}, std::move(text)};
+    InvalidateRect(hwnd, &g_embeddedLinkPreview.area, FALSE);
+}
+
+static void PaintEmbeddedPdfLinkPreview(HWND hwnd, HDC hdc) {
+    if (g_embeddedLinkPreview.text.empty()) return;
+    const int saved = SaveDC(hdc);
+    if (!saved) return;
+    const int dpi = ui::WindowDpi(hwnd);
+    if (g_hUIFont) SelectObject(hdc, g_hUIFont);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, GetSysColor(COLOR_INFOTEXT));
+    constexpr UINT format = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    const auto& text = g_embeddedLinkPreview.text;
+    RECT measured{};
+    DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &measured, format | DT_CALCRECT);
+    const LONG pad = MulDiv(7, dpi, 96);
+    RECT box = g_embeddedLinkPreview.area;
+    box.right = std::min(box.right, box.left + measured.right + 2 * pad);
+    FillRect(hdc, &box, GetSysColorBrush(COLOR_INFOBK));
+    FrameRect(hdc, &box, GetSysColorBrush(COLOR_INFOTEXT));
+    box.left += pad;
+    box.right -= pad;
+    if (box.left < box.right)
+        DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &box, format);
+    RestoreDC(hdc, saved);
+}
+
+static void BeginEmbeddedPdfLinkClick(WPARAM keys, POINT point) {
+    if (!CanUseEmbeddedPdfLink(keys)) {
+        g_embeddedLinkClicks = {};
+        return;
+    }
+    g_embeddedLinkClicks.Begin(EmbeddedLinkPageAt(point), point, GetMessageTime(), GetDoubleClickTime());
+}
+
+static void FinishEmbeddedPdfLinkClick(HWND hwnd, WPARAM keys, POINT point) {
+    if (!CanUseEmbeddedPdfLink(keys)) {
+        g_embeddedLinkClicks = {};
+        return;
+    }
+    if (!g_embeddedLinkClicks.End(EmbeddedLinkPageView(g_embeddedLinkClicks.page.index),
+                                  point, GetMessageTime(), GetDoubleClickTime())) return;
+    const auto clicks = std::exchange(g_embeddedLinkClicks, {});
+    std::wstring text;
+    bool copyBlocked = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_pdfiumMutex);
+        text = embedded_pdf_link::ReadUri(g_pdf.doc, clicks.page, clicks.points.data(), clicks.count);
+        if (!text.empty())
+            copyBlocked = pdf_permissions::BlockMessage(g_pdf.doc, pdf_permissions::Operation::CopyText) != nullptr;
+    }
+    if (text.empty()) return;
+    if (copyBlocked) {
+        ShowPdfSoftNotice(hwnd, localization::Text(L"pdf.link.copy_denied"), SoftNoticeKind::Warning);
+    } else if (!CopyTextToClipboard(hwnd, text)) {
+        ShowPdfSoftNotice(hwnd, localization::Text(L"pdf.link.copy_failed"), SoftNoticeKind::Warning);
+    }
+}
+
 // ---------------------------------------------------------------------
 
 LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        StopEmbeddedPdfLinkHover(hwnd);
+        break;
+    case WM_CAPTURECHANGED:
+        if (!g_embeddedLinkClicks.pressed) break;
+        [[fallthrough]];
+    case WM_CANCELMODE:
+    case WM_MOUSELEAVE:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+    case WM_MBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+    case WM_POINTERDOWN:
+    case WM_VSCROLL:
+    case WM_HSCROLL:
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+    case WM_KILLFOCUS:
+    case WM_SIZE:
+    case WM_SHOWWINDOW:
+    case WM_DESTROY:
+        CancelEmbeddedPdfLinkInteraction(hwnd);
+        break;
+    }
     if(ShapeRotationMessage(hwnd,msg,wParam,lParam))return 0;
     if (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN ||
         msg == WM_POINTERDOWN || msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN ||
@@ -942,7 +1127,10 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         g_scrollVelocity = 0.0;
         KillTimer(hwnd, kScrollTimerId);
     }
-    if (BlockPdfViewEditInputDuringSave(hwnd, msg, wParam, lParam)) return 0;
+    if (BlockPdfViewEditInputDuringSave(hwnd, msg, wParam, lParam)) {
+        CancelEmbeddedPdfLinkInteraction(hwnd);
+        return 0;
+    }
     switch (msg) {
     case kMsgTextBoxFontUpdate: {
         if (wParam == kTextBoxFontDisplayOnly) {
@@ -1006,10 +1194,6 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_SETCURSOR: {
         if (LOWORD(lParam) == HTCLIENT && reinterpret_cast<HWND>(wParam) == hwnd) {
-            if (IsPdfPreviewReadOnlyActive() && g_toolMode != ToolMode::Select) {
-                SetCursor(LoadCursor(nullptr, IDC_ARROW));
-                return TRUE;
-            }
             DWORD pos = GetMessagePos();
             POINT pt{ GET_X_LPARAM(pos), GET_Y_LPARAM(pos) };
             ScreenToClient(hwnd, &pt);
@@ -1415,7 +1599,6 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (!CommitActiveNoteEditBoundary(GetParent(hwnd))) return 0;
         EnsurePdfViewFocus(hwnd);
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        bool previewReadOnly = IsPdfPreviewReadOnlyActive();
         bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool newTextBox = g_toolMode == ToolMode::TextBox && !ctrlDown &&
@@ -1454,30 +1637,6 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
         };
-        if (previewReadOnly) {
-            if (g_toolMode == ToolMode::Magnifier) {
-                g_pdf.magnifierPos = pt;
-                g_pdf.magnifierActive = true;
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (g_toolMode == ToolMode::Select && hitPage) {
-                beginTextSelection(hitPageIndex, ApplyPdfPointerOffset(pt));
-                return 0;
-            }
-            if (g_toolMode == ToolMode::Select) {
-                return 0;
-            }
-            if (g_toolMode == ToolMode::Pan && !g_pdf.pages.empty()) {
-                SetCapture(hwnd);
-                g_pdf.panning = true;
-                g_pdf.panAnchor = pt;
-                g_pdf.panStartY = g_pdf.scrollY;
-                g_pdf.panStartX = g_pdf.scrollX;
-                g_pdf.panAxisLock = PanAxisLock::None;
-            }
-            return 0;
-        }
         if (g_linkPending.active && !g_linkPending.id.empty() && g_pdf.kind == DocKind::Pdf) {
             if (hitPage) {
                 Annotation ann;
@@ -1606,6 +1765,7 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         if (g_toolMode == ToolMode::Pan) {
+            BeginEmbeddedPdfLinkClick(wParam, pt);
             SetCapture(hwnd);
             g_pdf.panning = true;
             g_pdf.panAnchor = pt;
@@ -1636,6 +1796,8 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (IsMarkerTextMode(g_toolMode) || g_toolMode == ToolMode::Select) {
                 if (IsMarkerTextMode(g_toolMode)) {
                     NotifyAnnotationInputWhileHidden(hwnd);
+                } else {
+                    BeginEmbeddedPdfLinkClick(wParam, pt);
                 }
                 beginTextSelection(hitPageIndex, ApplyPdfPointerOffset(pt));
             } else {
@@ -1656,6 +1818,8 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_MOUSEMOVE: {
         POINT cur{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        g_embeddedLinkClicks.Drag(cur);
+        TrackEmbeddedPdfLinkHover(hwnd, wParam, cur);
         if(ShapeRotationPointerMove(hwnd,cur))return 0;
         RecordRecentMouseMove(hwnd, &cur);
         if ((wParam & MK_RBUTTON) != 0 &&
@@ -1804,7 +1968,7 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         bool wantHoverCaret = (g_toolMode == ToolMode::TextBox &&
-                               g_pdf.kind == DocKind::Pdf && !IsPdfPreviewReadOnlyActive() &&
+                               g_pdf.kind == DocKind::Pdf &&
                                !g_linkPending.active &&
                                (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
                                !g_pdf.editingText && !g_pdf.drawingAnnot &&
@@ -1828,6 +1992,9 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     }
+    case WM_MOUSEHOVER:
+        ShowEmbeddedPdfLinkPreview(hwnd, wParam, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        return 0;
     case WM_MOUSELEAVE: {
         if (g_toolMode == ToolMode::Magnifier && g_pdf.magnifierActive) {
             g_pdf.magnifierActive = false;
@@ -1846,9 +2013,6 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
-        if (IsPdfPreviewReadOnlyActive()) {
-            return 0;
-        }
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         if (g_linkPending.active || ConsumeRecentPdfLinkPlacementDblClickSuppress(pt)) {
             return 0;
@@ -1864,6 +2028,7 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (TryJumpToLinkMarkerAtPoint(pt)) {
             return 0;
         }
+        BeginEmbeddedPdfLinkClick(wParam, pt);
         break;
     }
     case WM_CAPTURECHANGED: {
@@ -1899,9 +2064,7 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_LBUTTONUP: {
         if(ShapeRotationPointerUp(hwnd,POINT{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)}))return 0;
-        if (IsPdfPreviewReadOnlyActive() && !g_pdf.panning && !g_pdf.selectingText) {
-            return 0;
-        }
+        FinishEmbeddedPdfLinkClick(hwnd, wParam, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         (void)ctrlDown;
         if (g_pdf.editSelectingText) {
@@ -1967,7 +2130,8 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                             ann.shapeRotation = ShapeRotationFromClientEndpoints(start.x, start.y, end.x, end.y);
                         }
                         ann.alpha = ToolAlphaForMode(g_toolMode);
-                        ann.width = (g_lineWidthPt > 0.0) ? g_lineWidthPt : 2.5;
+                        const double lineWidthPt = ToolWidthPtForMode(ToolMode::Line);
+                        ann.width = (lineWidthPt > 0.0) ? lineWidthPt : 2.5;
                         if ((ann.shapeDrawMode != ShapeDrawMode::Fill || ann.shapeBoundary != ShapeBoundary::None) && g_lineDashStyle == L"dash") {
                             ann.dash = { std::max(1.0, ann.width * 4.0), std::max(1.0, ann.width * 2.0) };
                         }
@@ -2031,10 +2195,10 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         pts.push_back(start);
                         pts.push_back(end);
                     }
-                    ann.width = (g_toolMode == ToolMode::MarkerFree) ? g_markerFreeWidthPt : g_freehandWidthPt;
+                    ann.width = (g_toolMode == ToolMode::MarkerFree) ? annot_tool_styles::Current().markerFreeWidthPt : annot_tool_styles::Current().freehandWidthPt;
                     if (g_toolMode == ToolMode::MarkerFree) ann.blendMode = g_config.newMarkerDisplayMode == MarkerDisplayMode::Multiply
                         ? AnnotationBlendMode::Multiply : AnnotationBlendMode::Normal;
-                    ann.alpha = (g_toolMode == ToolMode::MarkerFree) ? g_markerAlpha : ToolAlphaForMode(g_toolMode);
+                    ann.alpha = (g_toolMode == ToolMode::MarkerFree) ? annot_tool_styles::Current().markerAlpha : ToolAlphaForMode(g_toolMode);
                     Annotation::Pt prevPt{};
                     bool first = true;
                     for (const auto& p : pts) {
@@ -2151,7 +2315,7 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     if (page.charBoxes.empty()) continue;
 
                     std::vector<LineSpan> lines;
-                    double padPt = textColorMarker ? 0.0 : MarkerTextPadPtFromWidthPt(g_markerTextWidthPt);
+                    double padPt = textColorMarker ? 0.0 : MarkerTextPadPtFromWidthPt(annot_tool_styles::Current().markerTextWidthPt);
                     bool underlineMarker = MarkerTextModeUsesUnderline(g_toolMode);
                     bool horizontalPad = !textColorMarker;
                     if (selectionByText && selCharStart >= 0 && selCharEnd >= 0) {
@@ -2198,8 +2362,8 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         ann.type = textColorMarker ? Annotation::Type::TextColor : Annotation::Type::MarkerText;
                         ann.pageIndex = annPageIndex;
                         ann.color = g_activeColor;
-                        ann.width = textColorMarker ? 0.0 : ((g_markerTextWidthPt > 0.0) ? g_markerTextWidthPt : 2.0);
-                        ann.alpha = textColorMarker ? 1.0 : g_markerAlpha;
+                        ann.width = textColorMarker ? 0.0 : ((annot_tool_styles::Current().markerTextWidthPt > 0.0) ? annot_tool_styles::Current().markerTextWidthPt : 2.0);
+                        ann.alpha = textColorMarker ? 1.0 : annot_tool_styles::Current().markerAlpha;
                         if (!textColorMarker) ann.markerDisplayMode = g_config.newMarkerDisplayMode;
                         if (selectionByText || !haveRect) {
                             ann.x1 = overallMinX;
@@ -2257,9 +2421,6 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_CONTEXTMENU: {
         if (reinterpret_cast<HWND>(wParam) != hwnd) break;
-        if (IsPdfPreviewReadOnlyActive()) {
-            return 0;
-        }
         ClearPdfQuickAnnotRightDrag();
         EnsurePdfViewFocus(hwnd);
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
@@ -2284,9 +2445,6 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_RBUTTONDOWN: {
-        if (IsPdfPreviewReadOnlyActive()) {
-            return 0;
-        }
         EnsurePdfViewFocus(hwnd);
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         if (g_pdf.editingText) {
@@ -2428,20 +2586,7 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 L" ctrl=" + preview_trace::Bool(ctrlDown) +
                 L" alt=" + preview_trace::Bool(altDown) +
                 L" shift=" + preview_trace::Bool(shiftDown) +
-                L" previewReadOnly=" + preview_trace::Bool(IsPdfPreviewReadOnlyActive()) +
                 L" editingText=" + preview_trace::Bool(g_pdf.editingText));
-        }
-        if (IsPdfPreviewReadOnlyActive()) {
-            if (wParam == 'I' || wParam == VK_DELETE || wParam == VK_RETURN) {
-                return 0;
-            }
-            bool allowPreviewSelectShortcut =
-                (g_toolMode == ToolMode::Select) && (wParam == 'A' || wParam == 'C');
-            if (ctrlDown && (wParam == 'Z' || wParam == 'Y' || wParam == 'R' ||
-                             wParam == 'A' || wParam == 'C' || wParam == 'V' || wParam == 'X') &&
-                !allowPreviewSelectShortcut) {
-                return 0;
-            }
         }
 
         // Keyboard software zoom (no Ctrl) when the PDF view has focus.
@@ -2955,9 +3100,6 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             HandlePdfOperationChar(hwnd, static_cast<wchar_t>(wParam))) {
             return 0;
         }
-        if (IsPdfPreviewReadOnlyActive()) {
-            return 0;
-        }
         if (g_pdf.editingText) {
             if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
                 return 0;
@@ -3159,6 +3301,11 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
+        if (!g_embeddedLinkPreview.text.empty() &&
+            (!CanUseEmbeddedPdfLink() ||
+             !(g_embeddedLinkPreview.page == EmbeddedLinkPageView(g_embeddedLinkPreview.page.index)))) {
+            DismissEmbeddedPdfLinkPreview(hwnd);
+        }
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
@@ -3169,6 +3316,7 @@ LRESULT CALLBACK PdfViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         UpdatePdfVirtualScrollCaches(hwnd, PdfVirtualUpdateMode::Paint);
         BeginPdfPaintFailureTracking();
         RenderPdf(hwnd, hdc, rc, paintRc);
+        PaintEmbeddedPdfLinkPreview(hwnd, hdc);
         EndPaint(hwnd, &ps);
         FlushPdfPaintFailureNotices(hwnd);
         return 0;

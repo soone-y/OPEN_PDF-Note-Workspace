@@ -124,12 +124,13 @@ foreach ($path in $keep) { if (!(Test-Path $path)) { throw "Clean deleted user d
         self.assertEqual(adapter.count('#include "pdf_preview_panel.cpp"'), 1)
 
     def test_existing_main_caller_and_settings_identity_preserved(self):
-        caller = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+        main = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+        launcher = (ROOT / 'src/app/readonly_viewer_launch.cpp').read_text(encoding='utf-8')
         reader = (ROOT / 'src/readonly_viewer/main.cpp').read_text(encoding='utf-8')
-        for needle in ('L"PdfReadonlyViewerWindow"',):
-            self.assertIn(needle, caller)
-            self.assertIn(needle, reader)
-        self.assertIn('L"readonly_viewer.exe"', caller)
+        self.assertIn('#include "app/readonly_viewer_launch.h"', main)
+        self.assertIn('L"PdfReadonlyViewerWindow"', launcher)
+        self.assertIn('L"PdfReadonlyViewerWindow"', reader)
+        self.assertIn('exeDir / L"readonly_viewer.exe"', launcher)
         self.assertIn('L"readonly_setup.json"', reader)
         self.assertIn('L"readonly.window.title"', reader)
         self.assertIn('dir / kViewerSessionFile', reader)

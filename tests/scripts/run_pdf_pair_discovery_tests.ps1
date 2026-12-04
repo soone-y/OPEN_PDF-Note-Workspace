@@ -21,7 +21,7 @@ try {
             -WorkingDirectory $output -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput (Join-Path $output 'test.log') -RedirectStandardError (Join-Path $output 'errors.log')
         $ownedHandle = $process.Handle
-        if (-not $process.WaitForExit(60000)) {
+        if (-not $process.WaitForExit(120000)) {
             $process.Kill(); $process.WaitForExit()
             throw "Discovery test timed out; only its owned process was stopped: $output"
         }

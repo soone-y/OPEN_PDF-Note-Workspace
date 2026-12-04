@@ -9,6 +9,7 @@ $executable = Join-Path $output 'note_auto_bullet_tests.exe'
 & g++ -std=c++17 -O2 -Wall -Wextra -Werror -I (Join-Path $repoRoot 'src') `
     (Join-Path $repoRoot 'tests/unit/note_auto_bullet_tests.cpp') `
     (Join-Path $repoRoot 'src/note/note_auto_bullet.cpp') `
+    (Join-Path $repoRoot 'src/note/note_markdown_indent.cpp') `
     -static-libgcc -static-libstdc++ -o $executable *> (Join-Path $output 'compile.log')
 if ($LASTEXITCODE -ne 0) {
     Get-Content -LiteralPath (Join-Path $output 'compile.log') -Tail 40

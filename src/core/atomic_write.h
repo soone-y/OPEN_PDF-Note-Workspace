@@ -8,6 +8,7 @@
 
 #include "path_safety.h"
 #include "document_source_protection.h"
+#include "workspace_write_boundary.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -394,6 +395,8 @@ inline bool AtomicWriteBytes(const std::filesystem::path& dest,
                              const std::filesystem::path& preferredTempDir,
                              const std::filesystem::path& quarantineDir,
                              std::wstring* err) {
+    // Management records never pass through a reparse point inside their workspace.
+    if (!workspace_write_boundary::Allows({}, dest, preferredTempDir, quarantineDir, err)) return false;
     if (dest.empty()) {
         if (err) *err = L"Invalid destination path.";
         return false;

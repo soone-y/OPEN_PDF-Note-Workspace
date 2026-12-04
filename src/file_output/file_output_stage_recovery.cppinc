@@ -42,10 +42,15 @@ std::string Take(std::string_view &bytes) {
   bytes.remove_prefix(static_cast<size_t>(*n));
   return field;
 }
-size_t Count(std::string_view &bytes) {
+uint64_t Number(std::string_view &bytes) {
   const auto n = ParseUint64(UTF8ToWide(Take(bytes)));
-  Need(n && *n <= 10000);
-  return static_cast<size_t>(*n);
+  Need(n.has_value());
+  return *n;
+}
+size_t Count(std::string_view &bytes) {
+  const auto n = Number(bytes);
+  Need(n <= 10000);
+  return static_cast<size_t>(n);
 }
 bool Flag(std::string_view &bytes) {
   const auto value = Take(bytes);
@@ -134,7 +139,8 @@ bool SourcesMatch(const recovery::Review &review) {
 }
 std::string Encode(const recovery::Candidate &candidate) {
   Need(text_encoding::DecodeUtf8Strict(candidate.note).has_value());
-  std::string bytes = "recovery-candidate-v1\n";
+  std::string bytes = candidate.labels.empty() ? "recovery-candidate-v1\n"
+                                               : "recovery-candidate-v2\n";
   for (const auto &field :
        {Annots(candidate.annotations), candidate.note,
         candidate.pdf.generic_u8string(),
@@ -146,11 +152,20 @@ std::string Encode(const recovery::Candidate &candidate) {
         candidate.saved ? std::string("1") : std::string("0"),
         std::to_string(static_cast<int>(candidate.noteEncoding))})
     Put(bytes, field);
+  if (!candidate.labels.empty()) {
+    Put(bytes, std::to_string(candidate.labels.size()));
+    for (const auto &[item, label] : candidate.labels) {
+      Put(bytes, std::to_string(item.source));
+      Put(bytes, std::to_string(item.annotation));
+      Put(bytes, std::to_string(static_cast<int>(label)));
+    }
+  }
   return bytes;
 }
 recovery::Candidate Decode(std::string_view bytes) {
   constexpr std::string_view magic = "recovery-candidate-v1\n";
-  Need(bytes.substr(0, magic.size()) == magic);
+  const bool hasLabels = bytes.substr(0, magic.size()) == "recovery-candidate-v2\n";
+  Need(hasLabels || bytes.substr(0, magic.size()) == magic);
   bytes.remove_prefix(magic.size());
   recovery::Candidate result;
   result.annotations = Annots(Take(bytes));
@@ -170,6 +185,20 @@ recovery::Candidate Decode(std::string_view bytes) {
   const auto encoding = Count(bytes);
   Need(encoding <= static_cast<size_t>(text_encoding::Encoding::Cp932));
   result.noteEncoding = static_cast<text_encoding::Encoding>(encoding);
+  if (hasLabels) {
+    const auto count = Number(bytes);
+    Need(count <= bytes.size() / 9);
+    for (uint64_t i = 0; i < count; ++i) {
+      const auto source = Number(bytes), annotation = Number(bytes);
+      Need(source <= SIZE_MAX && annotation <= SIZE_MAX);
+      const recovery::ReviewItem item{static_cast<size_t>(source),
+                                      static_cast<size_t>(annotation)};
+      const auto label = Count(bytes);
+      Need(label == static_cast<size_t>(recovery::ReviewLabel::Resolved) ||
+           label == static_cast<size_t>(recovery::ReviewLabel::NeedsReview));
+      Need(result.labels.emplace(item, static_cast<recovery::ReviewLabel>(label)).second);
+    }
+  }
   Need(bytes.empty());
   Need(result.destination.empty() ||
        (result.destination.is_absolute() &&
@@ -177,6 +206,15 @@ recovery::Candidate Decode(std::string_view bytes) {
   Need(result.pdf.empty() ||
        (result.pdf.is_absolute() && write_checks::IsSafeLocalPath(result.pdf)));
   return result;
+}
+void ValidateLabels(const recovery::Review &review,
+                    const recovery::Candidate &candidate) {
+  for (const auto &[item, label] : candidate.labels) {
+    Need(item.source > 0 && item.source < review.sources.size() &&
+         item.annotation <= review.sources[item.source].annotations.size());
+    Need(label == recovery::ReviewLabel::Resolved ||
+         label == recovery::ReviewLabel::NeedsReview);
+  }
 }
 void Observe(recovery::Candidate &candidate) {
   Need(CaptureStageDestinationObservation(
@@ -329,6 +367,7 @@ void ResumeSaveChecked(recovery::Review &review) {
       }
       Need(OutputMatches(review, saved));
       Observe(saved);
+      saved.labels = review.candidate.labels;
       saved.saved = true;
       review.candidate = std::move(saved);
     }
@@ -344,6 +383,15 @@ void ResumeSave(recovery::Review &review) {
 }
 void AddSource(recovery::Review &review, const recovery::Inspection &inspection,
                const std::wstring &title) {
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  const uint64_t recordedAt =
+      GetFileAttributesExW(
+          ToExtendedWin32PathIfAbsoluteLocal(inspection.stagePath).c_str(),
+          GetFileExInfoStandard, &info)
+          ? (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                info.ftLastWriteTime.dwLowDateTime
+          : 0;
+  const auto first = review.sources.size();
   recovery::Source source{title, inspection.annotations, inspection.noteBytes};
   if (!inspection.isNote) {
     bool earlier = false;
@@ -385,9 +433,11 @@ void AddSource(recovery::Review &review, const recovery::Inspection &inspection,
     }
   if (inspection.hasCandidate)
     review.sources.push_back(std::move(source));
+  for (size_t i = first; i < review.sources.size(); ++i)
+    review.sources[i].recordedAt = recordedAt;
 }
 std::string Manifest(const recovery::Review &review) {
-  std::string bytes = "recovery-review-v1\n";
+  std::string bytes = "recovery-review-v2\n";
   Put(bytes, review.isNote ? "1" : "0");
   Put(bytes, review.incomplete ? "1" : "0");
   Put(bytes, review.recoverable ? "1" : "0");
@@ -400,6 +450,7 @@ std::string Manifest(const recovery::Review &review) {
     Put(bytes, WideToUTF8(source.title));
     Put(bytes, Annots(source.annotations));
     Put(bytes, source.note);
+    Put(bytes, std::to_string(source.recordedAt));
   }
   Put(bytes, std::to_string(review.artifacts.size()));
   for (const auto &artifact : review.artifacts) {
@@ -411,7 +462,8 @@ std::string Manifest(const recovery::Review &review) {
 }
 void LoadManifest(recovery::Review &review, std::string_view bytes) {
   constexpr std::string_view magic = "recovery-review-v1\n";
-  Need(bytes.substr(0, magic.size()) == magic);
+  const bool dated = bytes.substr(0, magic.size()) == "recovery-review-v2\n";
+  Need(dated || bytes.substr(0, magic.size()) == magic);
   bytes.remove_prefix(magic.size());
   review.isNote = Flag(bytes);
   review.incomplete = Flag(bytes);
@@ -430,7 +482,8 @@ void LoadManifest(recovery::Review &review, std::string_view bytes) {
     const auto note = Take(bytes);
     Need(text_encoding::DecodeUtf8Strict(title).has_value() &&
          text_encoding::DecodeUtf8Strict(note).has_value());
-    review.sources.push_back({UTF8ToWide(title), Annots(annotations), note});
+    review.sources.push_back(
+        {UTF8ToWide(title), Annots(annotations), note, dated ? Number(bytes) : 0});
   }
   for (size_t n = Count(bytes); n; --n) {
     const auto original = fs::u8path(Take(bytes)).make_preferred(),
@@ -471,6 +524,7 @@ bool ProtectStageRecovery(const recovery::Review &review,
                           const recovery::Candidate &candidate) {
   try {
     recovery_store::Validate(review);
+    recovery_store::ValidateLabels(review, candidate);
     const auto bytes = recovery_store::Encode(candidate);
     static uint64_t sequence = 0;
     const auto version =
@@ -506,6 +560,7 @@ bool PrepareStageRecovery(const std::filesystem::path &stage,
       previous.directory = review.directory;
       LoadManifest(previous, Bytes(review.directory / L"review.bin"));
       previous.candidate = Decode(Bytes(review.directory / L"candidate.bin"));
+      ValidateLabels(previous, previous.candidate);
       bool published = previous.candidate.saved;
       if (!published &&
           PathExistsWin32(review.directory / L"save_intent.bin")) {
@@ -548,6 +603,7 @@ bool PrepareStageRecovery(const std::filesystem::path &stage,
     if (PathExistsWin32(review.directory / L"review.bin")) {
       LoadManifest(review, Bytes(review.directory / L"review.bin"));
       review.candidate = Decode(Bytes(review.directory / L"candidate.bin"));
+      ValidateLabels(review, review.candidate);
       ResumeSave(review);
       *output = std::move(review);
       return true;
@@ -725,9 +781,16 @@ bool CompleteStageRecovery(recovery::Review &review) {
       if (PathExistsWin32(artifact.original)) {
         Need(!PathExistsWin32(archive) &&
              Hash(artifact.original) == artifact.hash);
-        Need(MoveFileW(
-                 ToExtendedWin32PathIfAbsoluteLocal(artifact.original).c_str(),
-                 ToExtendedWin32PathIfAbsoluteLocal(archive).c_str()) != FALSE);
+        // Recovery can also archive a checkpoint it wrote while resuming a
+        // save. Release only our hold, retiring it after the verified move.
+        document_source_protection::Mutation hold(artifact.original, artifact.original);
+        Need(hold.ready());
+        const bool moved = MoveFileW(
+            ToExtendedWin32PathIfAbsoluteLocal(artifact.original).c_str(),
+            ToExtendedWin32PathIfAbsoluteLocal(archive).c_str()) != FALSE;
+        DWORD error = ERROR_SUCCESS;
+        const bool retired = hold.FinishRemoval(moved, &error);
+        Need(moved && retired);
       }
       Need(Hash(archive) == artifact.hash);
     }

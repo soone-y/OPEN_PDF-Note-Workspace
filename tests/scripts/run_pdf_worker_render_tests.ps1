@@ -21,7 +21,7 @@ try {
     $process = Start-Process -FilePath $exe -WorkingDirectory $output -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $output 'result.log') -RedirectStandardError (Join-Path $output 'errors.log')
     $ownedHandle = $process.Handle
-    if (-not $process.WaitForExit(30000)) {
+    if (-not $process.WaitForExit(60000)) {
         $process.Kill(); $process.WaitForExit()
         throw "PDF worker render test timeout: $output"
     }

@@ -220,6 +220,41 @@ size_t RichEditWindowTextLengthForIndexedText(std::wstring_view indexed_text) {
     return indexed_text.size() + line_breaks;
 }
 
+std::wstring NormalizeNoteIndexingText(std::wstring_view text) {
+    std::wstring normalized;
+    normalized.reserve(text.size());
+    for (size_t pos = 0; pos < text.size(); ++pos) {
+        if (text[pos] == L'\r') {
+            normalized.push_back(L'\n');
+            if (pos + 1 < text.size() && text[pos + 1] == L'\n') ++pos;
+        } else {
+            normalized.push_back(text[pos]);
+        }
+    }
+    return normalized;
+}
+
+size_t RichEditOffsetForRawTextOffset(std::wstring_view text, size_t raw_offset) noexcept {
+    raw_offset = std::min(raw_offset, text.size());
+    size_t edit_offset = 0;
+    for (size_t pos = 0; pos < raw_offset; ++pos) {
+        ++edit_offset;
+        if (text[pos] == L'\r' && pos + 1 < raw_offset && text[pos + 1] == L'\n') ++pos;
+    }
+    return edit_offset;
+}
+
+size_t RawTextOffsetForRichEditOffset(std::wstring_view text, size_t edit_offset) noexcept {
+    size_t raw_offset = 0;
+    while (raw_offset < text.size() && edit_offset > 0) {
+        const size_t length = text[raw_offset] == L'\r' && raw_offset + 1 < text.size() &&
+                              text[raw_offset + 1] == L'\n' ? 2 : 1;
+        raw_offset += length;
+        --edit_offset;
+    }
+    return raw_offset;
+}
+
 NoteDerivedRefreshPlan ResolveNoteDerivedRefreshPlan(
     const NoteDerivedRefreshRequest& request) {
     NoteDerivedRefreshPlan plan;

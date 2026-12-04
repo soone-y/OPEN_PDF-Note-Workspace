@@ -25,11 +25,7 @@ void ApplyNoteFont() {
     }
     if (g_noteFontName.empty()) g_noteFontName = GetDefaultFontFaceName();
     HFONT rawFont = CreateFontFromFaceName(g_noteFontName, pt);
-    if (rawFont) {
-        HFONT old = g_hNoteFont;
-        g_hNoteFont = rawFont;
-        if (old) DeleteObject(old);
-    }
+    if (rawFont) ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteSource, rawFont);
     g_noteRenderFontPt = g_noteFontPt;
     std::wstring renderFace = g_noteRenderFontName;
     if (g_config.noteFontCustomization == 0) {
@@ -38,11 +34,7 @@ void ApplyNoteFont() {
         renderFace = g_noteFontName;
     }
     HFONT renderFont = CreateFontFromFaceName(renderFace, g_noteRenderFontPt);
-    if (renderFont) {
-        HFONT old = g_hNoteRenderFont;
-        g_hNoteRenderFont = renderFont;
-        if (old) DeleteObject(old);
-    }
+    if (renderFont) ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteRender, renderFont);
     if (g_hNoteEdit) {
         HFONT active = (g_noteRenderEnabled && !g_noteRawOnly && g_hNoteRenderFont)
                            ? g_hNoteRenderFont

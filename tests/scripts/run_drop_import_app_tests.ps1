@@ -52,7 +52,7 @@ foreach ($phase in @('drop', 'restart')) {
     $process = Start-Process @startOptions
     $ownedHandle = $process.Handle
     # Include the full 100 MB copy comparison and recursive-import cases in one bounded phase.
-    if (-not $process.WaitForExit(60000)) {
+    if (-not $process.WaitForExit(120000)) {
         $process.Kill(); $process.WaitForExit()
         throw "D&D app test timed out (only the owned fixture was stopped): $outputDir"
     }

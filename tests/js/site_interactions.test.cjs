@@ -192,7 +192,26 @@ for (const relative of pages) {
   const canonicalTag = html.match(/<link\b[^>]*rel="canonical"[^>]*>/)[0];
   const canonical = canonicalTag.match(/href="([^"]+)"/)[1];
   const origin = new URL(canonical).origin;
-  const links = ['#content', 'next.html', `${origin}/same-site`, 'https://example.net/other', '//example.net/other', 'http://[invalid'].map(href => ({
+  const base = new URL(canonical);
+  const directory = base.pathname.endsWith('/');
+  const cases = [
+    ['#content', 'same-page'],
+    ['next.html', 'other-page'],
+    [`${origin}/same-site`, 'other-page'],
+    ['https://example.net/other', 'other-page'],
+    ['//example.net/other', 'other-page'],
+    ['http://[invalid', undefined],
+    [canonical + '#content', 'same-page'],
+    [canonical + '?view=plain#content', 'same-page'],
+    [directory ? 'index.html#top' : base.pathname.split('/').pop() + '#top', 'same-page'],
+    [directory ? './' : './' + base.pathname.split('/').pop(), 'same-page'],
+    ['', 'same-page'],
+    ['other.html#content', 'other-page'],
+    [`https://example.net${base.pathname}#content`, 'other-page'],
+    ['about/', 'other-page'],
+  ];
+  if (base.pathname.endsWith('/index.html')) cases.push(['./#top', 'same-page']);
+  const links = cases.map(([href]) => ({
     dataset: {}, getAttribute: name => { assert.equal(name, 'href'); return href; },
   }));
   const entries = [false, true, false, false].map(open => mockDisclosure(open));
@@ -207,7 +226,28 @@ for (const relative of pages) {
       },
     },
   }, { timeout: 1000 });
-  assert.deepEqual(links.map(link => link.dataset.linkKind), ['internal', 'internal', 'internal', 'external', 'external', undefined]);
+  assert.deepEqual(links.map(link => link.dataset.linkKind), cases.map(([, kind]) => kind), `${relative}: same/other page classification`);
+  assert.ok(html.includes(':root a[href] { --destination:var(--page-link); color:var(--destination); }'), `${relative}: page links default to blue without JavaScript`);
+  assert.ok(html.includes(':root a:is([href^="#"],[href=""]) { --destination:var(--action); }'), `${relative}: fragment-only links default to green`);
+  assert.ok(html.includes(':root a[data-link-kind="same-page"] { --destination:var(--action); }'));
+  assert.ok(html.includes(':root a[data-link-kind="other-page"] { --destination:var(--page-link); }'));
+  assert.ok(!html.includes(':root a[href="about/"]'), `${relative}: no special-case page color`);
+  if (html.includes('prefers-color-scheme: dark')) {
+    assert.ok(html.includes('--page-link:var(--link);'), `${relative}: page links retain the theme-aware blue`);
+  }
+  for (const aliasBase of ['https://example.org/area/', 'https://example.org/area/index.html']) {
+    const aliasLinks = ['./#top', 'index.html#top', '../area/#top', '/area/index.html?view=plain', 'next.html'].map(href => ({
+      dataset: {}, getAttribute: () => href,
+    }));
+    vm.runInNewContext(script[1], {
+      URL,
+      document: {
+        querySelector: () => ({ href: aliasBase }),
+        querySelectorAll: selector => selector === 'a[href]' ? aliasLinks : [],
+      },
+    }, { timeout: 1000 });
+    assert.deepEqual(aliasLinks.map(link => link.dataset.linkKind), ['same-page', 'same-page', 'same-page', 'same-page', 'other-page'], `${relative}: directory/index alias comparison must work both ways`);
+  }
   assert.equal(entries[0].dataset.opened, undefined);
   assert.equal(entries[1].dataset.opened, undefined, 'initially open sections do not count as individually read');
   const activate = (entry, { prevented = false, nestedLink = false } = {}) => {

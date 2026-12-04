@@ -383,7 +383,7 @@ static bool EnsureOperationResourceCatalogConfigured(std::wstring* outErr) {
         return false;
     }
     std::vector<std::filesystem::path> registeredRoots;
-    for (const auto& lecture : g_tempExternalLectures) registeredRoots.emplace_back(lecture.path);
+    for (const auto& lecture : temp_external_lectures::Current()) registeredRoots.emplace_back(lecture.path);
     if (!note::ConfigureRuntimeNoteIdentityStore(std::filesystem::path(g_workspaceRoot), outErr)) return false;
     note::SetRuntimeNoteIdentityExternalRoots(registeredRoots);
     return ConfigureRuntimeWorkspaceResourceCatalog(std::filesystem::path(g_workspaceRoot), registeredRoots, outErr);
@@ -402,7 +402,7 @@ static std::wstring OperationSessionKey(const std::filesystem::path& sessionRoot
         std::iswalpha(raw[4]) && raw[5] == L':' && raw[6] == L'\\';
     if (raw.rfind(L"\\\\", 0) == 0 && !extendedLocal) return false;
     if (IsPathUnderRoot(sessionRoot, std::filesystem::path(g_workspaceRoot))) return true;
-    for (const auto& lecture : g_tempExternalLectures) {
+    for (const auto& lecture : temp_external_lectures::Current()) {
         const std::filesystem::path root(lecture.path);
         if (!root.empty() && root.is_absolute() && IsPathUnderRoot(sessionRoot, root)) return true;
     }
@@ -973,7 +973,7 @@ enum class OperationManifestPathForm { Record, LegacyAbsolute };
 
 static std::vector<std::filesystem::path> OperationRecordExternalRoots() {
     std::vector<std::filesystem::path> roots;
-    for (const auto& lecture : g_tempExternalLectures) roots.emplace_back(lecture.path);
+    for (const auto& lecture : temp_external_lectures::Current()) roots.emplace_back(lecture.path);
     return roots;
 }
 
@@ -2351,7 +2351,7 @@ static bool MaybePreparePairedNoteChangeForPdf(HWND owner,
     if (outChange) *outChange = {};
     if (pdfSrc.empty() || pdfDest.empty()) return true;
 
-    const std::wstring matched = BestMatchByStem(pdfSrc, g_noteFiles);
+    const std::wstring matched = workspace::BestMatchByStem(pdfSrc, g_noteFiles);
     if (matched.empty()) return true;
 
     const std::filesystem::path noteSrc(matched);
@@ -2716,7 +2716,6 @@ struct OperationActiveNoteMove {
 
     bool pdfOpened = true;
     if (isPdf) {
-        EndIntegratedPdfPreviewMode(owner, true);
         pdfOpened = OpenMovedPdfWithAnnotations(owner, source.wstring(), dest.wstring());
     }
     RefreshCurrentSessionFiles();

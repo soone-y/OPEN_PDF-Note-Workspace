@@ -1,7 +1,9 @@
 // file: main/file_ops.cpp
 #include "workspace/file_ops.h"
+#include "workspace/file_selection.h"
 #include "recovery/stage_recovery.h"
 #include "ui/core/main_window_api.h"
+#include "workspace/temp_external_lectures.h"
 #include "workspace/workspace_tree.h"
 #include "workspace/workspace_actions.h"
 #include "workspace/workspace_config_io.h"

@@ -1,40 +1,25 @@
 // file: pdf_view/annotation_edit.cppinc
-// NOTE: Included by `src/pdf_view/navigation.cppinc` to keep annotation editing/history in the same translation unit.
+// NOTE: Built as its own translation unit by `src/pdf_view/annotation_edit.cpp`; shared
+// declarations live in `src/pdf_view/pdf_view_internal.h`.
 
 #include "core/localization.h"
 
-static std::vector<AnnotCommand> g_annotUndo;
-static std::vector<AnnotCommand> g_annotRedo;
-static std::vector<AnnotCommand> g_pendingAnnotStageCommands;
-static std::wstring g_pendingAnnotStageTargetPath;
-static bool g_pendingAnnotStageCommandsValid = true;
-static bool g_editingExistingAnnot = false;
-static int g_editingOriginalIndex = -1;
-static Annotation g_editingOriginal;
-static bool g_annotHistoryDirty = false;
-static bool g_annotHistoryLoadWarned = false;
+std::vector<AnnotCommand> g_annotUndo;
+std::vector<AnnotCommand> g_annotRedo;
+std::vector<AnnotCommand> g_pendingAnnotStageCommands;
+std::wstring g_pendingAnnotStageTargetPath;
+bool g_pendingAnnotStageCommandsValid = true;
+bool g_editingExistingAnnot = false;
+int g_editingOriginalIndex = -1;
+Annotation g_editingOriginal;
+bool g_annotHistoryDirty = false;
+bool g_annotHistoryLoadWarned = false;
 
 static void MarkAnnotHistoryDirty();
 
-struct TextEditSnapshot {
-    std::wstring text;
-    std::wstring fontName;
-    double fontPt = 0.0;
-    size_t caret = 0;
-    size_t selStart = 0;
-    size_t selEnd = 0;
-    TextWritingMode writingMode = TextWritingMode::Horizontal;
-    TextBoxEditBounds bounds{};
-};
-
-struct TextEditCommand {
-    TextEditSnapshot before;
-    TextEditSnapshot after;
-};
-
-static std::vector<TextEditCommand> g_textEditUndo;
-static std::vector<TextEditCommand> g_textEditRedo;
-static std::optional<TextEditSnapshot> g_pendingTextEditBefore;
+std::vector<TextEditCommand> g_textEditUndo;
+std::vector<TextEditCommand> g_textEditRedo;
+std::optional<TextEditSnapshot> g_pendingTextEditBefore;
 
 // ============================================================================
 // End of duplicates
@@ -107,7 +92,7 @@ static void QueuePendingAnnotStageCommand(const AnnotCommand& cmd) {
     g_pendingAnnotStageCommands.push_back(cmd);
 }
 
-static void ResetEditOriginal() {
+void ResetEditOriginal() {
     g_editingExistingAnnot = false;
     g_editingOriginalIndex = -1;
     g_editingOriginal = Annotation{};
@@ -200,7 +185,7 @@ static TextEditSnapshot WithSelectionTransformedThroughTextEdit(
     return next;
 }
 
-static bool TryCaptureTextEditSnapshot(TextEditSnapshot* out) {
+bool TryCaptureTextEditSnapshot(TextEditSnapshot* out) {
     if (!out) return false;
     try {
         *out = CaptureTextEditSnapshot();
@@ -243,7 +228,7 @@ static bool RestoreTextEditSnapshot(const TextEditSnapshot& snap) {
     return true;
 }
 
-static bool FinalizePendingTextEditChange() {
+bool FinalizePendingTextEditChange() {
     if (!g_pendingTextEditBefore.has_value()) return true;
     TextEditSnapshot after;
     if (!TryCaptureTextEditSnapshot(&after)) return false;
@@ -281,13 +266,13 @@ static bool PendingTextEditChangeExists(bool* outChanged) {
     return true;
 }
 
-static void ClearTextEditHistory() {
+void ClearTextEditHistory() {
     g_textEditUndo.clear();
     g_textEditRedo.clear();
     g_pendingTextEditBefore.reset();
 }
 
-static void RecordTextEditChange() {
+void RecordTextEditChange() {
     if (!g_pdf.editingText) return;
     if (!FinalizePendingTextEditChange()) return;
     TextEditSnapshot before;
@@ -295,7 +280,7 @@ static void RecordTextEditChange() {
     g_pendingTextEditBefore = std::move(before);
 }
 
-static bool UndoTextEdit(HWND hwnd) {
+bool UndoTextEdit(HWND hwnd) {
     if (!g_pdf.editingText || !FinalizePendingTextEditChange() || g_textEditUndo.empty()) return false;
     TextEditSnapshot current;
     if (!TryCaptureTextEditSnapshot(&current)) return false;
@@ -328,7 +313,7 @@ static bool UndoTextEdit(HWND hwnd) {
     return true;
 }
 
-static bool RedoTextEdit(HWND hwnd) {
+bool RedoTextEdit(HWND hwnd) {
     if (!g_pdf.editingText || !FinalizePendingTextEditChange() || g_textEditRedo.empty()) return false;
     TextEditSnapshot current;
     if (!TryCaptureTextEditSnapshot(&current)) return false;
@@ -410,7 +395,7 @@ static bool RevertAnnotCommand(const AnnotCommand& cmd) {
     return true;
 }
 
-static void RecordAnnotAdd(int index, const Annotation& ann, bool revealLatest = true) {
+void RecordAnnotAdd(int index, const Annotation& ann, bool revealLatest) {
     Annotation recorded = ann;
     if (index >= 0 && index < static_cast<int>(g_annots.size())) {
         EnsureAnnotationId(g_annots[static_cast<size_t>(index)], g_annots, index);
@@ -428,7 +413,7 @@ static void RecordAnnotAdd(int index, const Annotation& ann, bool revealLatest =
     PushAnnotCommand(std::move(cmd));
 }
 
-static void RecordAnnotRemove(int index, const Annotation& ann) {
+void RecordAnnotRemove(int index, const Annotation& ann) {
     Annotation recorded = ann;
     EnsureAnnotationId(recorded, g_annots, -1);
     AnnotCommand cmd;
@@ -438,7 +423,7 @@ static void RecordAnnotRemove(int index, const Annotation& ann) {
     PushAnnotCommand(std::move(cmd));
 }
 
-static void RecordAnnotUpdate(int beforeIndex, int afterIndex, const Annotation& before, const Annotation& after) {
+void RecordAnnotUpdate(int beforeIndex, int afterIndex, const Annotation& before, const Annotation& after) {
     Annotation beforeRecorded = before;
     Annotation afterRecorded = after;
     if (afterIndex >= 0 && afterIndex < static_cast<int>(g_annots.size())) {
@@ -569,7 +554,7 @@ static void MarkAnnotHistoryDirty() {
         file_output::NotifyAutoStageSaveStep(owner);
     }
 }
-static void EnsurePdfViewFocus(HWND hwnd) {
+void EnsurePdfViewFocus(HWND hwnd) {
     if (!hwnd) return;
     if (g_pdf.kind == DocKind::None) return; // no document -> keep focus in other panes
     if (GetFocus() == hwnd) return;
@@ -597,7 +582,7 @@ void MarkAnnotsDirty(HWND owner) {
 }
 
 bool DeleteAnnotationAtIndex(HWND owner, int index) {
-    if (g_pdf.kind != DocKind::Pdf || IsPdfPreviewReadOnlyActive() ||
+    if (g_pdf.kind != DocKind::Pdf ||
         index < 0 || index >= static_cast<int>(g_annots.size())) {
         return false;
     }
@@ -674,7 +659,7 @@ static void SelectAnnotListIndex(int index) {
 }
 
 bool DuplicateAnnotationAtIndex(HWND owner, int index) {
-    if (g_pdf.kind != DocKind::Pdf || IsPdfPreviewReadOnlyActive() ||
+    if (g_pdf.kind != DocKind::Pdf ||
         index < 0 || index >= static_cast<int>(g_annots.size())) {
         return false;
     }
@@ -696,7 +681,7 @@ bool DuplicateAnnotationAtIndex(HWND owner, int index) {
 }
 
 bool ReorderAnnotationAtIndex(HWND owner, int index, bool bringToFront) {
-    if (g_pdf.kind != DocKind::Pdf || IsPdfPreviewReadOnlyActive() ||
+    if (g_pdf.kind != DocKind::Pdf ||
         index < 0 || index >= static_cast<int>(g_annots.size())) {
         return false;
     }
@@ -749,7 +734,7 @@ bool ReorderAnnotationAtIndex(HWND owner, int index, bool bringToFront) {
 }
 
 bool UpdateAnnotationAtIndex(HWND owner, int index, const Annotation& after) {
-    if (g_pdf.kind != DocKind::Pdf || IsPdfPreviewReadOnlyActive() ||
+    if (g_pdf.kind != DocKind::Pdf ||
         index < 0 || index >= static_cast<int>(g_annots.size())) {
         return false;
     }
@@ -767,7 +752,7 @@ bool UpdateAnnotationAtIndex(HWND owner, int index, const Annotation& after) {
 }
 
 bool ApplyPdfTextBoxWritingMode(HWND hwnd, TextWritingMode mode) {
-    if (!hwnd || g_pdf.kind != DocKind::Pdf || IsPdfPreviewReadOnlyActive() || IsSaveTransactionRunning()) return false;
+    if (!hwnd || g_pdf.kind != DocKind::Pdf || IsSaveTransactionRunning()) return false;
     if (g_pdf.editingText) {
         if (g_pdf.editWritingMode == mode) return true;
         RECT before{};
@@ -835,7 +820,7 @@ bool DiscardPendingPdfLinkMarkers(const std::wstring& linkId) {
     return removed;
 }
 
-static bool UndoAnnotCommand(HWND owner) {
+bool UndoAnnotCommand(HWND owner) {
     if (g_pdf.kind != DocKind::Pdf) return false;
     if (g_annotUndo.empty()) return false;
     AnnotCommand cmd;
@@ -857,7 +842,7 @@ static bool UndoAnnotCommand(HWND owner) {
     return true;
 }
 
-static bool RedoAnnotCommand(HWND owner) {
+bool RedoAnnotCommand(HWND owner) {
     if (g_pdf.kind != DocKind::Pdf) return false;
     if (g_annotRedo.empty()) return false;
     AnnotCommand cmd;
@@ -887,7 +872,7 @@ static bool IsPdfUndoRedoFocusOwner() {
 }
 
 bool CanExecutePdfUndoRedoFromFocus(bool undo) {
-    if (!IsPdfUndoRedoFocusOwner() || g_pdf.kind != DocKind::Pdf || IsPdfPreviewReadOnlyActive()) {
+    if (!IsPdfUndoRedoFocusOwner() || g_pdf.kind != DocKind::Pdf) {
         return false;
     }
     if (g_pdf.editingText) {
@@ -942,7 +927,6 @@ static bool AddMathAnnotationCore(HWND pdfWnd,
                                   const POINT* screenPt,
                                   bool useViewCenterFallback) {
     if (!pdfWnd) return false;
-    if (g_pdfPreviewActive) return false;
     if (g_pdf.pages.empty()) return false;
     if (TrimWhitespace(rawText).empty()) return false;
 
@@ -974,7 +958,7 @@ static bool AddMathAnnotationCore(HWND pdfWnd,
     Annotation ann;
     ann.type = Annotation::Type::MathBox;
     ann.pageIndex = pageIndex;
-    ann.color = g_textColor;
+    ann.color = annot_tool_styles::Current().textColor;
     ann.text = rawText;
     ann.mathKind = kind;
     ann.fontName = g_textFontName;
@@ -1057,11 +1041,11 @@ bool AddMathAnnotationFromText(HWND pdfWnd, const std::wstring& rawText, MathKin
     return AddMathAnnotationCore(pdfWnd, rawText, kind, nullptr, true);
 }
 
-static void BeginTextEdit(HWND hwnd, int pageIndex, double anchorX, double anchorY,
+void BeginTextEdit(HWND hwnd, int pageIndex, double anchorX, double anchorY,
                           double wPt, double hPt, const std::wstring& text,
-                          const std::wstring& fontName, double fontPt, int contentRotation = 0,
-                          TextWritingMode writingMode = TextWritingMode::Horizontal,
-                          const POINT* caretClick = nullptr) {
+                          const std::wstring& fontName, double fontPt, int contentRotation,
+                          TextWritingMode writingMode,
+                          const POINT* caretClick) {
     if (pageIndex < 0 || pageIndex >= static_cast<int>(g_pdf.pages.size())) return;
     const auto& page = g_pdf.pages[static_cast<size_t>(pageIndex)];
     const auto initial = InitialTextBoxEditBounds(page, anchorX, anchorY, wPt, hPt, contentRotation);
@@ -1125,7 +1109,7 @@ static std::wstring DescribePdfId(const clrop::PdfId& id) {
     return ss.str();
 }
 
-static std::wstring BuildMismatchMessage(const clrop::PdfId& fileId, const clrop::PdfId& current) {
+std::wstring BuildMismatchMessage(const clrop::PdfId& fileId, const clrop::PdfId& current) {
     std::wstring msg = L"注釈ファイルのpdf_idが現在のPDFと一致しません。\n\n";
     msg += L"他の経路でPDFの内容や注釈が更新されたときにも起こり得ます。\n\n";
     msg += L"注釈側: " + DescribePdfId(fileId) + L"\n";
@@ -1175,7 +1159,7 @@ static std::wstring StripMarkupTags(const std::wstring& s) {
     return out;
 }
 
-static std::wstring NormalizeMathAnnotText(const Annotation& ann) {
+std::wstring NormalizeMathAnnotText(const Annotation& ann) {
     std::wstring body = StripMathDelims(ann.text);
     if (ann.mathKind == MathKind::Markup) {
         body = StripMarkupTags(body);

@@ -197,8 +197,8 @@ std::vector<ThemeColors> MakeBuiltInThemeCatalog() {
     return themes;
 }
 
-const ThemeColors* FindBuiltInThemeById(const std::vector<ThemeColors>& catalog,
-                                        const std::wstring& id) {
+const ThemeColors* FindThemeById(const std::vector<ThemeColors>& catalog,
+                                 const std::wstring& id) {
     if (catalog.empty()) return nullptr;
     for (const auto& theme : catalog) {
         if (theme.name == id) return &theme;
@@ -208,10 +208,10 @@ const ThemeColors* FindBuiltInThemeById(const std::vector<ThemeColors>& catalog,
 
 ThemeColors BuiltInThemeOrDefault(const std::wstring& id) {
     auto catalog = MakeBuiltInThemeCatalog();
-    if (const ThemeColors* requested = FindBuiltInThemeById(catalog, id)) {
+    if (const ThemeColors* requested = FindThemeById(catalog, id)) {
         return *requested;
     }
-    if (const ThemeColors* fallback = FindBuiltInThemeById(catalog, kDefaultBuiltInThemeId)) {
+    if (const ThemeColors* fallback = FindThemeById(catalog, kDefaultBuiltInThemeId)) {
         return *fallback;
     }
     return catalog.empty() ? ThemeColors{} : catalog.front();

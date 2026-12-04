@@ -1,7 +1,8 @@
 ﻿// file: pdf_view/zoom_flow.cppinc
-// NOTE: Included by `src/pdf_view/navigation.cppinc` for zoom, fit, and flow-mode transitions.
+// NOTE: Built as its own translation unit by `src/pdf_view/zoom_flow.cpp`; shared
+// declarations live in `src/pdf_view/pdf_view_internal.h`.
 
-static void ApplyPdfScaleDirect(HWND pdfWnd, double newScale, POINT focusInClient, bool renderPages) {
+void ApplyPdfScaleDirect(HWND pdfWnd, double newScale, POINT focusInClient, bool renderPages) {
     newScale = std::clamp(newScale, kMinScale, kMaxScale);
     if (g_pdf.kind == DocKind::None) return;
     MarkPdfVirtualViewportChange();
@@ -75,7 +76,7 @@ static void ApplyPdfScaleDirect(HWND pdfWnd, double newScale, POINT focusInClien
     }
 }
 
-static void StepPdfZoomAnimation(HWND pdfWnd) {
+void StepPdfZoomAnimation(HWND pdfWnd) {
     if (g_pdf.kind == DocKind::None || !g_zoomAnimating) {
         StopPdfZoomAnimation(pdfWnd);
         return;
@@ -128,7 +129,7 @@ static void CompleteInitialPdfFit(HWND pdfWnd, double fit) {
     return width ? CalcFitWidthScale(pdfWnd, legacySize) : CalcFitHeightScale(pdfWnd, legacySize);
 }
 
-static bool TryApplyInitialFitWidth(HWND pdfWnd) {
+bool TryApplyInitialFitWidth(HWND pdfWnd) {
     if (g_pdfInitialViewportUpdateDepth != 0) return false;
     if (!g_pendingInitialFitWidth) return false;
     if (!FlowIsVertical(CurrentFlowMode())) {
@@ -149,7 +150,7 @@ static bool TryApplyInitialFitWidth(HWND pdfWnd) {
     return true;
 }
 
-static bool TryApplyInitialFitHeight(HWND pdfWnd) {
+bool TryApplyInitialFitHeight(HWND pdfWnd) {
     if (g_pdfInitialViewportUpdateDepth != 0) return false;
     if (!g_pendingInitialFitHeight) return false;
     if (FlowIsVertical(CurrentFlowMode())) {

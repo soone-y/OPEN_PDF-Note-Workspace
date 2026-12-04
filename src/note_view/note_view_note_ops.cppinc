@@ -4,8 +4,6 @@
 // ---------------------------------------------------------------------
 // Note handling and math extraction
 // ---------------------------------------------------------------------
-constexpr size_t kNoteTabDisplaySpaces = 4;
-
 static std::wstring GetEditText(HWND hEdit) {
     int len = GetWindowTextLengthW(hEdit);
     if (len <= 0) return L"";
@@ -17,31 +15,15 @@ static std::wstring GetEditText(HWND hEdit) {
 }
 
 static std::wstring GetEditTextForIndexing(HWND hEdit) {
-    // RichEdit's internal indices count line breaks as a single '\r', while GetWindowTextW returns CRLF.
-    // Normalize to an index-compatible representation by collapsing CRLF -> CR.
     std::wstring text = GetEditText(hEdit);
-    if (text.empty()) return text;
-    if (!IsRichEditControl(hEdit)) return text;
-    std::wstring normalized;
-    normalized.reserve(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        wchar_t ch = text[i];
-        if (ch == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') {
-            normalized.push_back(L'\n');
-            ++i; // skip '\n'
-        } else if (ch == L'\r') {
-            normalized.push_back(L'\n');
-        } else {
-            normalized.push_back(ch);
-        }
-    }
-    return normalized;
+    if (text.empty() || !note_view::IsRichEditControl(hEdit)) return text;
+    return note::NormalizeNoteIndexingText(text);
 }
 
 // Keep U+0009 in the document unchanged, but make the native raw editor use
 // a tab stop matching four displayed space glyphs.
 static void ConfigureNoteEditTabStops(HWND hEdit) {
-    if (!hEdit || !IsRichEditControl(hEdit)) return;
+    if (!hEdit || !note_view::IsRichEditControl(hEdit)) return;
     HDC hdc = GetDC(hEdit);
     if (!hdc) return;
     HFONT font = GetActiveNoteFont();
@@ -55,7 +37,7 @@ static void ConfigureNoteEditTabStops(HWND hEdit) {
 
     const int spaceWidth = measuredSpace ? std::max(1, static_cast<int>(spaceSize.cx)) : 1;
     const int averageWidth = measuredMetrics ? std::max(1, static_cast<int>(metrics.tmAveCharWidth)) : spaceWidth;
-    const int targetPixels = static_cast<int>(kNoteTabDisplaySpaces) * spaceWidth;
+    const int targetPixels = static_cast<int>(note_view::kNoteTabDisplaySpaces) * spaceWidth;
     const int tabStopDlu = std::max(1, (targetPixels * 4 + averageWidth / 2) / averageWidth);
     const int tabStops[] = {tabStopDlu};
     SendMessageW(hEdit, EM_SETTABSTOPS, 1, reinterpret_cast<LPARAM>(tabStops));
@@ -66,24 +48,6 @@ static void ConfigureNoteEditTabStops(HWND hEdit) {
 // normal Backspace never needs to copy the entire note just to reject a
 // non-indentation caret position.
 static std::wstring GetEditTextRangeForIndexing(HWND hWnd, size_t start, size_t end);
-
-static std::wstring NormalizeTextForNoteIndexing(std::wstring text) {
-    if (text.empty()) return text;
-    std::wstring normalized;
-    normalized.reserve(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        wchar_t ch = text[i];
-        if (ch == L'\r') {
-            normalized.push_back(L'\n');
-            if (i + 1 < text.size() && text[i + 1] == L'\n') {
-                ++i;
-            }
-        } else {
-            normalized.push_back(ch);
-        }
-    }
-    return normalized;
-}
 
 namespace {
 
@@ -98,7 +62,7 @@ namespace {
     HWND hEdit,
     const note::NoteSourceLineMap::Snapshot& sourceLineMap,
     size_t canonicalOffset) noexcept {
-    if (!IsRichEditControl(hEdit)) return canonicalOffset;
+    if (!note_view::IsRichEditControl(hEdit)) return canonicalOffset;
     return note::NoteSourceLineMap::CanonicalOffsetToRichEditIndex(
         sourceLineMap, {canonicalOffset});
 }
@@ -111,7 +75,7 @@ namespace {
 
 [[nodiscard]] static std::optional<size_t> EditorTransportOffsetToCanonicalNote(
     HWND hEdit, const note::NoteTextCore& core, size_t editorOffset) noexcept {
-    if (!IsRichEditControl(hEdit)) {
+    if (!note_view::IsRichEditControl(hEdit)) {
         return std::min(editorOffset, core.text_length());
     }
     const auto canonical = note::NoteSourceLineMap::RichEditSelectionEndpointToCanonicalOffset(
@@ -129,86 +93,32 @@ namespace {
     return note::NoteTextSelection{{*canonicalStart}, {*canonicalEnd}};
 }
 
-struct NoteUndoEntry {
-    note::TextEdit edit;
-    std::wstring deletedText;
-    // These are canonical history coordinates.  Never compare them to an
-    // EM_GETSEL result directly.
-    note::NoteTextSelection beforeSelection{};
-    note::NoteTextSelection afterSelection{};
-    // These are RichEdit transport coordinates used only to prove that the
-    // native operation accepted the reserved ticket.
-    DWORD expectedEditorSelStart = 0;
-    DWORD expectedEditorSelEnd = 0;
-    DWORD editorEditStart = 0;
-    DWORD editorEditEnd = 0;
-    size_t expectedWindowTextLength = 0;
-    bool hasExpectedWindowTextLength = false;
-    bool forceHistoryBoundary = false;
-};
+using note_view::NoteUndoEntry;
 
-struct ExpectedNoteTextEdit {
-    HWND hEdit = nullptr;
-    NoteUndoEntry entry;
-    bool active = false;
-};
-
-// The input ticket is bound to the same immutable root as NoteTextCore.  Do
-// not keep a second mutable whole-note string and move its tail for every
-// character typed into a long note.
-note::NoteTextPieceSequence::Snapshot g_noteUndoTextSnapshot;
-ExpectedNoteTextEdit g_expectedNoteTextEdit;
-bool g_noteUndoSnapshotReady = false;
-size_t g_noteUndoWindowTextLength = 0;
-bool g_noteUndoWindowTextLengthReady = false;
-bool g_noteApplyingUndoRedo = false;
-
-struct NoteUndoHistoryState {
-    note::NoteTextPieceSequence::Snapshot snapshot;
-    ExpectedNoteTextEdit expectedEdit;
-    bool snapshotReady = false;
-    size_t windowTextLength = 0;
-    bool windowTextLengthReady = false;
-};
-
-std::unordered_map<HWND, NoteUndoHistoryState> g_noteUndoHistoryByWindow;
+note_view::NoteUndoState g_noteUndo;
 
 void CaptureNoteUndoHistoryForWindow(HWND hEdit) {
     if (!hEdit || !IsWindow(hEdit) || hEdit != g_hNoteEdit) return;
-    NoteUndoHistoryState state;
-    state.snapshot = g_noteUndoTextSnapshot;
-    state.expectedEdit = (g_expectedNoteTextEdit.hEdit == hEdit) ? g_expectedNoteTextEdit : ExpectedNoteTextEdit{};
-    state.snapshotReady = g_noteUndoSnapshotReady;
-    state.windowTextLength = g_noteUndoWindowTextLength;
-    state.windowTextLengthReady = g_noteUndoWindowTextLengthReady;
-    g_noteUndoHistoryByWindow[hEdit] = std::move(state);
+    g_noteUndo.Park(hEdit, NoteViewIdentityForWindow(hEdit));
 }
 
 bool RestoreNoteUndoHistoryForWindow(HWND hEdit) {
     if (!hEdit || !IsWindow(hEdit)) return false;
-    auto it = g_noteUndoHistoryByWindow.find(hEdit);
-    if (it == g_noteUndoHistoryByWindow.end()) return false;
-    g_noteUndoTextSnapshot = it->second.snapshot;
-    g_expectedNoteTextEdit = it->second.expectedEdit;
-    if (g_expectedNoteTextEdit.active) g_expectedNoteTextEdit.hEdit = hEdit;
-    g_noteUndoSnapshotReady = it->second.snapshotReady;
-    g_noteUndoWindowTextLength = it->second.windowTextLength;
-    g_noteUndoWindowTextLengthReady = it->second.windowTextLengthReady;
-    g_noteApplyingUndoRedo = false;
-    return true;
+    return g_noteUndo.Restore(hEdit, NoteViewIdentityForWindow(hEdit));
 }
 
 void ForgetNoteUndoHistoryForWindow(HWND hEdit) {
     if (!hEdit) return;
-    g_noteUndoHistoryByWindow.erase(hEdit);
+    g_noteUndo.Forget(hEdit);
 }
 
 [[nodiscard]] static note::NoteTextCore* CurrentNoteUndoSnapshotCore() {
+    auto& editorUndo = g_noteUndo.Current();
     note::LocalNoteKernel* kernel = CurrentNoteKernel();
     if (!kernel) return nullptr;
     note::NoteTextCore& core = kernel->text_core();
-    if (!core.valid() || !g_noteUndoTextSnapshot.valid() ||
-        !core.MatchesSnapshot(g_noteUndoTextSnapshot)) {
+    if (!core.valid() || !editorUndo.snapshot.valid() ||
+        !core.MatchesSnapshot(editorUndo.snapshot)) {
         return nullptr;
     }
     return &core;
@@ -232,9 +142,10 @@ static bool TryGetNoteEditorWindowTextLength(HWND hEdit, size_t* outLength) {
 // when that occurs, failure to obtain the native length merely disables the
 // local fast path for the next edit.  It must never make us infer an edit.
 static void UpdateNoteUndoWindowTextLengthFromEditor(HWND hEdit) {
-    g_noteUndoWindowTextLengthReady =
-        TryGetNoteEditorWindowTextLength(hEdit, &g_noteUndoWindowTextLength);
-    if (!g_noteUndoWindowTextLengthReady) g_noteUndoWindowTextLength = 0;
+    auto& editorUndo = g_noteUndo.Current();
+    editorUndo.windowTextLengthReady =
+        TryGetNoteEditorWindowTextLength(hEdit, &editorUndo.windowTextLength);
+    if (!editorUndo.windowTextLengthReady) editorUndo.windowTextLength = 0;
 }
 
 static bool TryGetRichEditWindowLengthForIndexedText(std::wstring_view indexedText,
@@ -376,13 +287,14 @@ bool EntryMatchesSnapshot(const NoteUndoEntry& entry) {
 } // namespace
 
 void ResetNoteEditHistorySnapshot(HWND hEdit) {
+    auto& editorUndo = g_noteUndo.Current();
     if (hEdit && IsNoteImeCanonicalChangeDeferred(hEdit)) return;
     const std::wstring observedText = hEdit ? GetEditTextForIndexing(hEdit) : L"";
-    g_expectedNoteTextEdit = {};
-    g_noteUndoTextSnapshot = {};
-    g_noteUndoSnapshotReady = false;
+    editorUndo.expectedEdit = {};
+    editorUndo.snapshot = {};
+    editorUndo.snapshotReady = false;
     UpdateNoteUndoWindowTextLengthFromEditor(hEdit);
-    g_noteApplyingUndoRedo = false;
+    editorUndo.applyingUndoRedo = false;
     if (note::LocalNoteKernel* kernel = CurrentNoteKernel()) {
         kernel->DiscardPendingEditAndRequireFullRefresh();
     }
@@ -394,8 +306,8 @@ void ResetNoteEditHistorySnapshot(HWND hEdit) {
     SynchronizeCurrentNoteTextCore(observedText);
     note::LocalNoteKernel* kernel = CurrentNoteKernel();
     if (!kernel || !kernel->text_core().MatchesRaw(observedText)) return;
-    g_noteUndoTextSnapshot = kernel->text_core().TakeSnapshot();
-    g_noteUndoSnapshotReady = g_noteUndoTextSnapshot.valid();
+    editorUndo.snapshot = kernel->text_core().TakeSnapshot();
+    editorUndo.snapshotReady = editorUndo.snapshot.valid();
     MarkCurrentNoteTextCoreAsEditorSynchronized(hEdit, observedText);
 }
 
@@ -406,20 +318,21 @@ static void RegisterExpectedNoteTextEdit(HWND hEdit,
                                          DWORD afterSelStart,
                                          DWORD afterSelEnd,
                                          bool allowCoalesce) {
-    if (!hEdit || g_noteApplyingUndoRedo) return;
+    auto& editorUndo = g_noteUndo.Current();
+    if (!hEdit || editorUndo.applyingUndoRedo) return;
     (void)allowCoalesce;
-    if (!g_noteUndoSnapshotReady) {
+    if (!editorUndo.snapshotReady) {
         ResetNoteEditHistorySnapshot(hEdit);
     }
     size_t observedWindowLength = 0;
-    if (!g_noteUndoWindowTextLengthReady ||
+    if (!editorUndo.windowTextLengthReady ||
         !TryGetNoteEditorWindowTextLength(hEdit, &observedWindowLength) ||
-        observedWindowLength != g_noteUndoWindowTextLength) {
+        observedWindowLength != editorUndo.windowTextLength) {
         // A prior native mutation was not yet bound to this snapshot.  Keep
         // the existing exact full-sync fallback at this input boundary; never
         // create a local ticket from mismatched editor state.
         ResetNoteEditHistorySnapshot(hEdit);
-        observedWindowLength = g_noteUndoWindowTextLength;
+        observedWindowLength = editorUndo.windowTextLength;
     }
     note::NoteTextCore* core = CurrentNoteUndoSnapshotCore();
     if (!core) {
@@ -435,7 +348,7 @@ static void RegisterExpectedNoteTextEdit(HWND hEdit,
     NoteUndoEntry entry;
     entry.edit.start = beforeSelection->anchor;
     entry.edit.deleted_len = beforeSelection->caret.value - beforeSelection->anchor.value;
-    entry.edit.inserted_text = NormalizeTextForNoteIndexing(insertedText);
+    entry.edit.inserted_text = note::NormalizeNoteIndexingText(insertedText);
     entry.deletedText = core->CopyRawRange(entry.edit.start, entry.edit.deleted_len);
     entry.beforeSelection = *beforeSelection;
     entry.expectedEditorSelStart = afterSelStart;
@@ -447,12 +360,12 @@ static void RegisterExpectedNoteTextEdit(HWND hEdit,
         afterSelStart, afterSelEnd);
     if (!afterSelection.has_value()) return;
     entry.afterSelection = *afterSelection;
-    entry.hasExpectedWindowTextLength = g_noteUndoWindowTextLengthReady &&
+    entry.hasExpectedWindowTextLength = editorUndo.windowTextLengthReady &&
         TryComputeExpectedNoteEditorWindowTextLength(
             observedWindowLength, entry, &entry.expectedWindowTextLength);
-    g_expectedNoteTextEdit.hEdit = hEdit;
-    g_expectedNoteTextEdit.entry = std::move(entry);
-    g_expectedNoteTextEdit.active = true;
+    editorUndo.expectedEdit.hEdit = hEdit;
+    editorUndo.expectedEdit.entry = std::move(entry);
+    editorUndo.expectedEdit.active = true;
 }
 
 static void RegisterExpectedCurrentNoteSelectionReplacement(HWND hEdit,
@@ -502,13 +415,14 @@ static bool ExpectedNoteTextEditMatchesEditor(HWND hEdit, const NoteUndoEntry& e
 bool AcceptNoteImeResultWithContinuation(
     HWND hEdit, std::wstring_view result,
     const note::NoteImePreeditPayload& preedit) noexcept {
+    auto& editorUndo = g_noteUndo.Current();
     if (!hEdit || hEdit != g_hNoteEdit || !IsNoteImeCanonicalChangeDeferred(hEdit)) return false;
     try {
         note::LocalNoteKernel* kernel = CurrentNoteKernel();
         note::NoteTextCore* core = CurrentNoteUndoSnapshotCore();
         if (!kernel || !core || g_currentNotePath.empty()) return false;
-        const std::wstring canonicalResult = NormalizeTextForNoteIndexing(std::wstring(result));
-        const std::wstring canonicalPreedit = NormalizeTextForNoteIndexing(preedit.text);
+        const std::wstring canonicalResult = note::NormalizeNoteIndexingText(result);
+        const std::wstring canonicalPreedit = note::NormalizeNoteIndexingText(preedit.text);
         const std::wstring observed = GetEditTextForIndexing(hEdit);
         note::NoteImeCommittedContinuation proposal;
         auto& session = GetViewContext(hEdit).finalImePreedit;
@@ -529,12 +443,12 @@ bool AcceptNoteImeResultWithContinuation(
             g_noteNeedsIntegrate = true;
         }
         ApplyNoteKernelHistoryResult(kernel, apply);
-        g_expectedNoteTextEdit = {};
-        g_noteUndoTextSnapshot = kernel->text_core().TakeSnapshot();
-        g_noteUndoSnapshotReady = g_noteUndoTextSnapshot.valid();
+        editorUndo.expectedEdit = {};
+        editorUndo.snapshot = kernel->text_core().TakeSnapshot();
+        editorUndo.snapshotReady = editorUndo.snapshot.valid();
         // The native length includes provisional text. Do not use it to form
         // a canonical ticket; the next stable result/end refresh restores it.
-        g_noteUndoWindowTextLengthReady = false;
+        editorUndo.windowTextLengthReady = false;
         ClearNoteImeCompositionPresentationAnchor(hEdit);
         if (!session.Begin({core->note_id(), core->content_revision()},
                            {proposal.committed_caret, proposal.committed_caret})) return false;
@@ -570,89 +484,107 @@ static void FinalizeNoteImeCanonicalText(HWND hEdit) {
     if (IsCurrentNoteTextCoreSynchronizedWithEditor(hEdit)) UpdateNoteUndoWindowTextLengthFromEditor(hEdit);
 }
 
-bool SynchronizeActiveNoteEditorToKernel(HWND owner) {
-    if (!g_hNoteEdit || !IsWindow(g_hNoteEdit)) return true;
-    if (!owner) owner = g_hMainWnd;
-    if (!owner) owner = GetParent(g_hNoteEdit);
+static note_view::NoteEditBoundaryTarget CaptureActiveNoteEditTarget() {
+    return {g_hNoteEdit, CurrentNoteViewIdentity(), g_currentNotePath};
+}
 
-    if (IsNoteImeCanonicalChangeDeferred(g_hNoteEdit) || IsNoteImeComposing()) {
-        if (!CommitNoteImeCompositionNow() || IsNoteImeCanonicalChangeDeferred(g_hNoteEdit) || IsNoteImeComposing()) {
+static bool IsCurrentNoteEditTarget(const note_view::NoteEditBoundaryTarget& target) {
+    return target.Matches(g_hNoteEdit, CurrentNoteViewIdentity(), g_currentNotePath) && IsWindow(target.editor);
+}
+
+static std::optional<std::wstring> ReadNoteEditTarget(const note_view::NoteEditBoundaryTarget& target) {
+    if (!IsCurrentNoteEditTarget(target)) return std::nullopt;
+    open_work::Record(open_work::Kind::NoteEditorSyncFullRead);
+    auto text = GetEditTextForIndexing(target.editor);
+    if (!IsCurrentNoteEditTarget(target)) return std::nullopt;
+    return text;
+}
+
+static bool SynchronizeNoteEditTarget(HWND owner, const note_view::NoteEditBoundaryTarget& target) {
+    if (!target.editor || !IsWindow(target.editor)) return true;
+    if (!owner) owner = g_hMainWnd;
+    if (!owner) owner = GetParent(target.editor);
+
+    if (IsNoteImeCanonicalChangeDeferred(target.editor) || IsNoteImeComposing()) {
+        if (!IsCurrentNoteEditTarget(target) || !CommitNoteImeCompositionNow() || !IsCurrentNoteEditTarget(target) ||
+            IsNoteImeCanonicalChangeDeferred(target.editor) || IsNoteImeComposing()) {
             return false;
         }
     }
+    if (!IsCurrentNoteEditTarget(target)) return false;
 
-    // A deferred new note has no kernel identity yet. Its IME result is now
-    // committed, and the normal path-assignment flow will synchronize it once
-    // the target note exists.
-    if (g_currentNotePath.empty()) return true;
+    // The initial path-assignment flow owns synchronization of a draft.
+    if (target.path.empty()) return true;
 
-    const bool editorModified = (SendMessageW(g_hNoteEdit, EM_GETMODIFY, 0, 0) != 0);
-    note::LocalNoteKernel* kernel = CurrentNoteKernel();
-    open_work::Record(open_work::Kind::NoteEditorSyncFullRead);
-    const std::wstring editorText = GetEditTextForIndexing(g_hNoteEdit);
-    const bool kernelWasOutOfSync =
-        kernel && !kernel->text_core().MatchesRaw(editorText);
+    const bool editorModified = (SendMessageW(target.editor, EM_GETMODIFY, 0, 0) != 0);
+    const auto editorText = ReadNoteEditTarget(target);
+    if (!editorText) return false;
+    auto* kernel = CurrentNoteKernel();
+    const bool kernelWasOutOfSync = kernel && !kernel->text_core().MatchesRaw(*editorText);
     if (kernelWasOutOfSync) {
-        RecordCurrentNoteTextEditForUndo(g_hNoteEdit);
-        open_work::Record(open_work::Kind::NoteEditorSyncFullRead);
-        if (!kernel->text_core().MatchesRaw(GetEditTextForIndexing(g_hNoteEdit))) {
-            // A freshly loaded RichEdit can normalize its text (notably line
-            // endings) before the undo snapshot exists.  In that first-sync
-            // case RecordCurrentNoteTextEditForUndo correctly creates the
-            // snapshot but has no delta to apply to the kernel yet.  Reset the
-            // kernel from the still-visible editor contents instead of
-            // rejecting an otherwise clean note as an IME/save failure.
-            open_work::Record(open_work::Kind::NoteEditorSyncFullRead);
-            const std::wstring stableEditorText = GetEditTextForIndexing(g_hNoteEdit);
-            SynchronizeCurrentNoteTextCore(stableEditorText);
+        RecordCurrentNoteTextEditForUndo(target.editor);
+        const auto afterRecording = ReadNoteEditTarget(target);
+        if (!afterRecording) return false;
+        kernel = CurrentNoteKernel();
+        if (!kernel) return false;
+        if (!kernel->text_core().MatchesRaw(*afterRecording)) {
+            // RichEdit may normalize freshly loaded text before an Undo
+            // snapshot exists. Recover from the still-visible editor.
+            const auto stableEditorText = ReadNoteEditTarget(target);
+            if (!stableEditorText) return false;
+            SynchronizeCurrentNoteTextCore(*stableEditorText);
+            if (!IsCurrentNoteEditTarget(target)) return false;
             kernel = CurrentNoteKernel();
-            if (!kernel || !kernel->text_core().MatchesRaw(stableEditorText)) {
-                preview_trace::Append(L"NoteEditorSync",
-                                      L"kernel_reconcile_failed path=" + g_currentNotePath);
+            if (!kernel || !kernel->text_core().MatchesRaw(*stableEditorText)) {
+                preview_trace::Append(L"NoteEditorSync", L"kernel_reconcile_failed path=" + target.path);
                 return false;
             }
-            preview_trace::Append(L"NoteEditorSync",
-                                  L"kernel_reconciled_from_editor path=" + g_currentNotePath);
+            preview_trace::Append(L"NoteEditorSync", L"kernel_reconciled_from_editor path=" + target.path);
         }
     }
 
-    if ((editorModified || kernelWasOutOfSync) && !IsNoteChangeSuppressed()) {
-        const bool wasClean = !g_noteDirty;
+    using note_view::EditPublication;
+    const auto publication = note_view::ClassifyEditPublication(
+        editorModified, kernelWasOutOfSync, IsNoteChangeSuppressed(), g_noteDirty);
+    if (publication != EditPublication::None) {
         g_noteDirty = true;
         g_noteNeedsIntegrate = true;
-        if (wasClean || kernelWasOutOfSync) {
-            NotifyEditRevisionChanged();
-        }
+        if (publication == EditPublication::ReviseAndStage) NotifyEditRevisionChanged();
         file_output::NotifyNoteStageEdit(owner);
     }
 
-    if (kernel && kernel->text_core().MatchesRaw(editorText)) {
-        MarkCurrentNoteTextCoreAsEditorSynchronized(g_hNoteEdit, editorText);
+    if (!IsCurrentNoteEditTarget(target)) return false;
+    kernel = CurrentNoteKernel();
+    if (kernel && kernel->text_core().MatchesRaw(*editorText)) {
+        MarkCurrentNoteTextCoreAsEditorSynchronized(target.editor, *editorText);
     }
-
     return true;
 }
 
-bool CommitActiveNoteEditBoundary(HWND owner) {
-    if (!SynchronizeActiveNoteEditorToKernel(owner)) return false;
-    if (!g_hNoteEdit || !IsWindow(g_hNoteEdit)) return true;
-    if (g_currentNotePath.empty()) return true;
-    if (!owner) owner = g_hMainWnd;
-    if (!owner) owner = GetParent(g_hNoteEdit);
+bool SynchronizeActiveNoteEditorToKernel(HWND owner) {
+    return SynchronizeNoteEditTarget(owner, CaptureActiveNoteEditTarget());
+}
 
-    const bool editorModified = (SendMessageW(g_hNoteEdit, EM_GETMODIFY, 0, 0) != 0);
-    if (g_noteDirty || g_noteNeedsIntegrate || editorModified) {
-        return file_output::SaveNoteIfDirty(owner);
-    }
+bool CommitActiveNoteEditBoundary(HWND owner) {
+    const auto target = CaptureActiveNoteEditTarget();
+    if (!SynchronizeNoteEditTarget(owner, target)) return false;
+    if (!target.editor || !IsWindow(target.editor) || target.path.empty()) return true;
+    if (!owner) owner = g_hMainWnd;
+    if (!owner) owner = GetParent(target.editor);
+
+    const bool editorModified = (SendMessageW(target.editor, EM_GETMODIFY, 0, 0) != 0);
+    if (!IsCurrentNoteEditTarget(target)) return false;
+    if (g_noteDirty || g_noteNeedsIntegrate || editorModified) return file_output::SaveNoteIfDirty(owner);
     return true;
 }
 
 static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
-    if (!hEdit || g_noteApplyingUndoRedo || IsNoteImeCanonicalChangeDeferred(hEdit)) return;
-    if (g_expectedNoteTextEdit.active && g_expectedNoteTextEdit.hEdit == hEdit) {
-        NoteUndoEntry entry = std::move(g_expectedNoteTextEdit.entry);
-        g_expectedNoteTextEdit = {};
-        if (!g_noteUndoSnapshotReady) {
+    auto& editorUndo = g_noteUndo.Current();
+    if (!hEdit || editorUndo.applyingUndoRedo || IsNoteImeCanonicalChangeDeferred(hEdit)) return;
+    if (editorUndo.expectedEdit.active && editorUndo.expectedEdit.hEdit == hEdit) {
+        NoteUndoEntry entry = std::move(editorUndo.expectedEdit.entry);
+        editorUndo.expectedEdit = {};
+        if (!editorUndo.snapshotReady) {
             ResetNoteEditHistorySnapshot(hEdit);
             return;
         }
@@ -675,8 +607,8 @@ static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
             // prove that RichEdit accepted that exact operation. The Kernel
             // advances the shared persistent root; no UI whole-note mirror is
             // copied or tail-shifted here.
-            g_noteUndoWindowTextLength = entry.expectedWindowTextLength;
-            g_noteUndoWindowTextLengthReady = true;
+            editorUndo.windowTextLength = entry.expectedWindowTextLength;
+            editorUndo.windowTextLengthReady = true;
             const note::NoteKernelApplyResult apply = ApplyNoteDirtyGraphForUserTextEdit(
                 edit, entry.beforeSelection, entry.afterSelection,
                 entry.forceHistoryBoundary ? note::NoteHistoryOperationKind::Replace :
@@ -686,10 +618,10 @@ static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
                 ResetNoteEditHistorySnapshot(hEdit);
                 return;
             }
-            g_noteUndoTextSnapshot = kernel->text_core().TakeSnapshot();
-            g_noteUndoSnapshotReady = g_noteUndoTextSnapshot.valid();
+            editorUndo.snapshot = kernel->text_core().TakeSnapshot();
+            editorUndo.snapshotReady = editorUndo.snapshot.valid();
             if (!MarkCurrentNoteTextCoreAsEditorSynchronizedForAcceptedTicket(
-                    hEdit, g_noteUndoTextSnapshot)) {
+                    hEdit, editorUndo.snapshot)) {
                 ResetNoteEditHistorySnapshot(hEdit);
             } else {
                 // This is the only ordinary typing path that carries a
@@ -758,8 +690,8 @@ static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
                 ResetNoteEditHistorySnapshot(hEdit);
                 return;
             }
-            g_noteUndoTextSnapshot = kernel->text_core().TakeSnapshot();
-            g_noteUndoSnapshotReady = g_noteUndoTextSnapshot.valid();
+            editorUndo.snapshot = kernel->text_core().TakeSnapshot();
+            editorUndo.snapshotReady = editorUndo.snapshot.valid();
             MarkCurrentNoteTextCoreAsEditorSynchronized(hEdit, currentText);
             RefreshFinalNoteRenderFrame(hEdit);
             return;
@@ -775,8 +707,8 @@ static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
             ResetNoteEditHistorySnapshot(hEdit);
             return;
         }
-        g_noteUndoTextSnapshot = kernel->text_core().TakeSnapshot();
-        g_noteUndoSnapshotReady = g_noteUndoTextSnapshot.valid();
+        editorUndo.snapshot = kernel->text_core().TakeSnapshot();
+        editorUndo.snapshotReady = editorUndo.snapshot.valid();
         MarkCurrentNoteTextCoreAsEditorSynchronized(hEdit, currentText);
         RefreshFinalNoteRenderFrame(hEdit);
         return;
@@ -785,7 +717,7 @@ static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
     if (preview_trace::IsEnabled()) preview_trace::Append(L"NoteEditTicket", L"recovery=no_ticket");
     const std::wstring currentText = GetEditTextForIndexing(hEdit);
     const note::NoteTextCore* beforeCore = CurrentNoteUndoSnapshotCore();
-    if (!g_noteUndoSnapshotReady || !beforeCore) {
+    if (!editorUndo.snapshotReady || !beforeCore) {
         ResetNoteEditHistorySnapshot(hEdit);
         return;
     }
@@ -845,8 +777,8 @@ static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
         ResetNoteEditHistorySnapshot(hEdit);
         return;
     }
-    g_noteUndoTextSnapshot = kernel->text_core().TakeSnapshot();
-    g_noteUndoSnapshotReady = g_noteUndoTextSnapshot.valid();
+    editorUndo.snapshot = kernel->text_core().TakeSnapshot();
+    editorUndo.snapshotReady = editorUndo.snapshot.valid();
     MarkCurrentNoteTextCoreAsEditorSynchronized(hEdit, currentText);
     RefreshFinalNoteRenderFrame(hEdit);
 }
@@ -854,7 +786,7 @@ static void RecordCurrentNoteTextEditForUndoImpl(HWND hEdit) {
 NoteCanonicalTextChangeResult ObserveCurrentNoteTextChange(HWND hEdit) noexcept {
     if (!hEdit || hEdit != g_hNoteEdit) return NoteCanonicalTextChangeResult::Unavailable;
     try {
-        if (g_noteApplyingUndoRedo || IsNoteImeCanonicalChangeDeferred(hEdit)) {
+        if (g_noteUndo.Current().applyingUndoRedo || IsNoteImeCanonicalChangeDeferred(hEdit)) {
             return NoteCanonicalTextChangeResult::Deferred;
         }
         const auto* beforeCore = CurrentNoteTextCore();
@@ -933,6 +865,7 @@ static void SynchronizePendingNoteLinkPointAfterUndoRedo(const std::wstring& tex
 }
 
 bool ExecuteNoteUndoRedoFromFocus(HWND owner, bool undo) {
+    auto& editorUndo = g_noteUndo.Current();
     (void)owner;
     note::LocalNoteKernel* kernel = CurrentNoteKernel();
     if (!kernel || !IsEditableNoteUndoRedoFocusOwner()) return false;
@@ -975,7 +908,7 @@ bool ExecuteNoteUndoRedoFromFocus(HWND owner, bool undo) {
         ResetNoteEditHistorySnapshot(g_hNoteEdit);
         return false;
     }
-    g_noteApplyingUndoRedo = true;
+    editorUndo.applyingUndoRedo = true;
     ReleaseNoteChangeSuppressionForUserEdit();
     SendMessageW(g_hNoteEdit, EM_SETSEL,
                  static_cast<WPARAM>(*editorEditStart),
@@ -985,7 +918,7 @@ bool ExecuteNoteUndoRedoFromFocus(HWND owner, bool undo) {
     SendMessageW(g_hNoteEdit, EM_SETSEL,
                  static_cast<WPARAM>(*editorSelectionAfterStart),
                  static_cast<LPARAM>(*editorSelectionAfterEnd));
-    g_noteApplyingUndoRedo = false;
+    editorUndo.applyingUndoRedo = false;
     const std::wstring replayedText = GetEditTextForIndexing(g_hNoteEdit);
     UpdateNoteUndoWindowTextLengthFromEditor(g_hNoteEdit);
     ApplyNoteKernelHistoryResult(kernel, replay->apply_result);
@@ -997,8 +930,8 @@ bool ExecuteNoteUndoRedoFromFocus(HWND owner, bool undo) {
         SendMessageW(g_hNoteEdit, EM_SCROLLCARET, 0, 0);
         return true;
     }
-    g_noteUndoTextSnapshot = kernel->text_core().TakeSnapshot();
-    g_noteUndoSnapshotReady = g_noteUndoTextSnapshot.valid();
+    editorUndo.snapshot = kernel->text_core().TakeSnapshot();
+    editorUndo.snapshotReady = editorUndo.snapshot.valid();
     MarkCurrentNoteTextCoreAsEditorSynchronized(g_hNoteEdit, replayedText);
     RefreshFinalNoteRenderFrame(g_hNoteEdit, edit);
     SynchronizePendingNoteLinkPointAfterUndoRedo(replayedText);
@@ -1006,112 +939,11 @@ bool ExecuteNoteUndoRedoFromFocus(HWND owner, bool undo) {
     return true;
 }
 
-struct CachedNoteEditWindow {
-    HWND hEdit = nullptr;
-    note::NoteId noteId{};
-};
-
-static std::unordered_map<std::wstring, CachedNoteEditWindow> g_noteEditWindowCache;
-
-static std::wstring NormalizeNoteEditPathKey(const std::filesystem::path& path) {
-    if (path.empty()) return {};
-    std::error_code ec;
-    std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
-    std::wstring out = ec ? path.wstring() : canon.wstring();
-    std::replace(out.begin(), out.end(), L'/', L'\\');
-    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t ch) {
-        return static_cast<wchar_t>(std::towlower(ch));
-    });
-    return out;
-}
-
-static std::wstring NoteEditCacheKey(const std::wstring& notePath) {
-    if (notePath.empty()) return {};
-    return NormalizeNoteEditPathKey(std::filesystem::path(notePath));
-}
-
-static HWND FindCachedNoteEditWindow(const std::wstring& notePath) {
-    const std::wstring key = NoteEditCacheKey(notePath);
-    if (key.empty()) return nullptr;
-    auto it = g_noteEditWindowCache.find(key);
-    if (it == g_noteEditWindowCache.end()) return nullptr;
-    const CachedNoteEditWindow cached = it->second;
-    if (!IsWindow(cached.hEdit)) {
-        ForgetNoteViewState(cached.hEdit);
-        ForgetNoteUndoHistoryForWindow(cached.hEdit);
-        g_noteEditWindowCache.erase(it);
-        return nullptr;
-    }
-    const auto noteIdentity = g_noteIdentityRegistry.FindPath(key);
-    const note::ViewIdentity viewIdentity = NoteViewIdentityForWindow(cached.hEdit);
-    if (!noteIdentity.has_value() || cached.noteId != noteIdentity->note_id ||
-        !viewIdentity.valid() || viewIdentity.note_id != cached.noteId) {
-        g_noteEditWindowCache.erase(it);
-        return nullptr;
-    }
-    return cached.hEdit;
-}
-
-static void CacheNoteEditWindowForPath(const std::wstring& notePath, HWND hEdit) {
-    const std::wstring key = NoteEditCacheKey(notePath);
-    if (key.empty() || !hEdit || !IsWindow(hEdit)) return;
-    const note::ViewIdentity viewIdentity = NoteViewIdentityForWindow(hEdit);
-    if (!viewIdentity.valid()) return;
-    for (auto it = g_noteEditWindowCache.begin(); it != g_noteEditWindowCache.end(); ) {
-        if (it->first != key && it->second.hEdit == hEdit) {
-            it = g_noteEditWindowCache.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    g_noteEditWindowCache[key] = CachedNoteEditWindow{hEdit, viewIdentity.note_id};
-}
-
-static void ParkCachedNoteEditWindow(HWND hEdit) {
-    if (!hEdit || !IsWindow(hEdit)) return;
-    HWND focused = GetFocus();
-    if (focused == hEdit || IsChild(hEdit, focused)) {
-        HWND owner = GetParent(hEdit);
-        if (owner && IsWindow(owner)) SetFocus(owner);
-    }
-    EnableWindow(hEdit, FALSE);
-    ShowWindow(hEdit, SW_HIDE);
-    SetWindowPos(hEdit, HWND_BOTTOM, 0, 0, 0, 0,
-                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_HIDEWINDOW);
-}
+static note_view::NoteEditorWindowCache cachedNoteEditors(
+    g_noteIdentityRegistry, g_noteViewStates, ForgetNoteUndoHistoryForWindow);
 
 void EnsureInactiveCachedNoteEditWindowsParked() {
-    for (auto it = g_noteEditWindowCache.begin(); it != g_noteEditWindowCache.end(); ) {
-        HWND hEdit = it->second.hEdit;
-        if (!hEdit || !IsWindow(hEdit)) {
-            ForgetNoteViewState(hEdit);
-            ForgetNoteUndoHistoryForWindow(hEdit);
-            it = g_noteEditWindowCache.erase(it);
-            continue;
-        }
-        if (hEdit != g_hNoteEdit) {
-            ParkCachedNoteEditWindow(hEdit);
-        }
-        ++it;
-    }
-}
-
-static void DestroyInactiveCachedNoteEditWindows() {
-    std::vector<HWND> toDestroy;
-    toDestroy.reserve(g_noteEditWindowCache.size());
-    for (const auto& entry : g_noteEditWindowCache) {
-        HWND hEdit = entry.second.hEdit;
-        if (!hEdit || !IsWindow(hEdit) || hEdit == g_hNoteEdit) continue;
-        if (std::find(toDestroy.begin(), toDestroy.end(), hEdit) == toDestroy.end()) {
-            toDestroy.push_back(hEdit);
-        }
-    }
-    g_noteEditWindowCache.clear();
-    for (HWND hEdit : toDestroy) {
-        ForgetNoteViewState(hEdit);
-        ForgetNoteUndoHistoryForWindow(hEdit);
-        DestroyWindow(hEdit);
-    }
+    cachedNoteEditors.ParkInactive(g_hNoteEdit);
 }
 
 static HWND CreateAdditionalNoteEditWindow(HWND owner) {
@@ -1137,7 +969,7 @@ static HWND CreateAdditionalNoteEditWindow(HWND owner) {
                                  owner, nullptr, g_hInst, nullptr);
     if (!hEdit) return nullptr;
 
-    if (IsRichEditControl(g_hNoteEdit)) {
+    if (note_view::IsRichEditControl(g_hNoteEdit)) {
         SendMessageW(hEdit, EM_SETTEXTMODE, TM_RICHTEXT | TM_MULTILEVELUNDO | TM_MULTICODEPAGE, 0);
         SendMessageW(hEdit, EM_EXLIMITTEXT, 0, 0x7FFFFFF0);
         SendMessageW(hEdit, EM_SETBKGNDCOLOR, 0, g_noteBgColor);
@@ -1183,7 +1015,7 @@ static void ActivateNoteEditWindow(HWND owner, HWND nextEdit) {
         GetWindowRect(g_hNoteEdit, &rc);
         MapWindowPoints(nullptr, owner, reinterpret_cast<POINT*>(&rc), 2);
         haveRect = true;
-        ParkCachedNoteEditWindow(g_hNoteEdit);
+        note_view::ParkNoteEditorWindow(g_hNoteEdit);
     }
 
     g_hNoteEdit = nextEdit;
@@ -1217,17 +1049,17 @@ static HWND PrepareNoteEditWindowForPath(HWND owner,
                                          bool* outReusedCachedWindow = nullptr) {
     if (outReusedCachedWindow) *outReusedCachedWindow = false;
 
-    const std::wstring currentKey = NoteEditCacheKey(g_currentNotePath);
-    const std::wstring targetKey = NoteEditCacheKey(notePath);
+    const std::wstring currentKey = note::NoteNavigationPathKey(g_currentNotePath);
+    const std::wstring targetKey = note::NoteNavigationPathKey(notePath);
     if (g_hNoteEdit && IsWindow(g_hNoteEdit)) {
         CaptureNoteViewState(g_hNoteEdit, currentKey);
         CaptureNoteUndoHistoryForWindow(g_hNoteEdit);
     }
     if (!currentKey.empty() && currentKey != targetKey && g_hNoteEdit && IsWindow(g_hNoteEdit)) {
-        CacheNoteEditWindowForPath(g_currentNotePath, g_hNoteEdit);
+        cachedNoteEditors.Remember(g_currentNotePath, g_hNoteEdit);
     }
 
-    HWND targetEdit = FindCachedNoteEditWindow(notePath);
+    HWND targetEdit = cachedNoteEditors.Find(notePath);
     if (targetEdit) {
         if (outReusedCachedWindow) *outReusedCachedWindow = true;
     } else if (!g_hNoteEdit || !IsWindow(g_hNoteEdit) || (!currentKey.empty() && currentKey != targetKey)) {
@@ -1239,7 +1071,7 @@ static HWND PrepareNoteEditWindowForPath(HWND owner,
 
     ActivateNoteEditWindow(owner, targetEdit);
     BeginNoteViewActivation(g_hNoteEdit, targetKey);
-    CacheNoteEditWindowForPath(notePath, g_hNoteEdit);
+    cachedNoteEditors.Remember(notePath, g_hNoteEdit);
     EnsureInactiveCachedNoteEditWindowsParked();
     return g_hNoteEdit;
 }
@@ -1255,7 +1087,7 @@ static void FinalizeImmediateNoteEdit(HWND hWnd) {
 }
 
 static std::wstring NoteEditHardLineBreakForInsert(HWND hWnd) {
-    return IsRichEditControl(hWnd) ? L"\r" : L"\r\n";
+    return note_view::IsRichEditControl(hWnd) ? L"\r" : L"\r\n";
 }
 
 static bool TryHandleAutoBulletEnter(HWND hWnd) {
@@ -1323,7 +1155,7 @@ static bool TryHandleAutoBulletEnter(HWND hWnd) {
     }
     ReleaseNoteChangeSuppressionForUserEdit();
     const DWORD afterCaret = static_cast<DWORD>(
-        std::min<size_t>(caret + NormalizeTextForNoteIndexing(insertText).size(),
+        std::min<size_t>(caret + note::NormalizeNoteIndexingText(insertText).size(),
                          static_cast<size_t>(std::numeric_limits<DWORD>::max())));
     RegisterExpectedCurrentNoteSelectionReplacement(hWnd, insertText, afterCaret, afterCaret);
     SendMessageW(hWnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(insertText.c_str()));
@@ -1434,6 +1266,7 @@ static bool ReplaceNoteSelectionAndSetSelection(HWND hWnd,
                                                 size_t newSelStart,
                                                 size_t newSelEnd,
                                                 bool forceHistoryBoundary = false) {
+    auto& editorUndo = g_noteUndo.Current();
     if (!hWnd) return false;
     ReleaseNoteChangeSuppressionForUserEdit();
     SendMessageW(hWnd, EM_SETSEL, selStart, selEnd);
@@ -1441,8 +1274,8 @@ static bool ReplaceNoteSelectionAndSetSelection(HWND hWnd,
     DWORD nextStart = static_cast<DWORD>(std::min<size_t>(replacement.size(), newSelStart)) + base;
     DWORD nextEnd = static_cast<DWORD>(std::min<size_t>(replacement.size(), newSelEnd)) + base;
     RegisterExpectedCurrentNoteSelectionReplacement(hWnd, replacement, nextStart, nextEnd);
-    if (forceHistoryBoundary && g_expectedNoteTextEdit.active && g_expectedNoteTextEdit.hEdit == hWnd)
-        g_expectedNoteTextEdit.entry.forceHistoryBoundary = true;
+    if (forceHistoryBoundary && editorUndo.expectedEdit.active && editorUndo.expectedEdit.hEdit == hWnd)
+        editorUndo.expectedEdit.entry.forceHistoryBoundary = true;
     SendMessageW(hWnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()));
     SendMessageW(hWnd, EM_SETSEL, nextStart, nextEnd);
     FinalizeImmediateNoteEdit(hWnd);
@@ -1521,184 +1354,25 @@ static bool SurroundNoteSelectionWithMarkdown(HWND hWnd,
     if (selStart > selEnd) std::swap(selStart, selEnd);
 
     const std::wstring text = GetEditTextForIndexing(hWnd);
-    size_t safeStart = std::min<size_t>(selStart, text.size());
-    size_t safeEnd = std::min<size_t>(selEnd, text.size());
+    const bool bold = prefix == L"**" && suffix == L"**";
+    if (bold && (g_noteImeComposing || IsNoteImeCanonicalChangeDeferred(hWnd))) return true;
 
-    if (prefix == L"**" && suffix == L"**") {
-        if (g_noteImeComposing || IsNoteImeCanonicalChangeDeferred(hWnd)) return true;
-        // The pure proposal uses the same index-compatible UTF-16 source as
-        // EM_GETSEL. Apply it through the existing one-replacement history path.
+    note::MarkdownInlineEdit proposal;
+    if (bold) {
         const auto model = note::MakeNoteTextModel(CurrentNoteTextMetadata(), text, 1);
-        const auto proposal = note::BuildMarkdownBoldToggle(model, {{safeStart}, {safeEnd}});
-        if (!proposal) return true;
-        return ReplaceNoteSelectionAndSetSelection(hWnd,
-            static_cast<DWORD>(proposal->edit.start.value),
-            static_cast<DWORD>(proposal->edit.start.value + proposal->edit.deleted_len),
-            proposal->edit.inserted_text, proposal->selection.start.value, proposal->selection.end.value, true);
-    }
-
-    // Asterisk-based Markdown emphasis is line-local.  A single pair of
-    // delimiters around a multi-line selection is not valid emphasis, so wrap
-    // each selected line independently instead.
-    const std::wstring selectedRange = text.substr(safeStart, safeEnd - safeStart);
-    if (selectedRange.find_first_of(L"\r\n") != std::wstring::npos) {
-        std::wstring replacement;
-        replacement.reserve(selectedRange.size() + prefix.size() * 2 + suffix.size() * 2);
-        for (size_t offset = 0; offset < selectedRange.size();) {
-            const size_t lineEnd = selectedRange.find_first_of(L"\r\n", offset);
-            const size_t contentEnd = (lineEnd == std::wstring::npos) ? selectedRange.size() : lineEnd;
-            if (contentEnd > offset) {
-                replacement += prefix;
-                replacement.append(selectedRange, offset, contentEnd - offset);
-                replacement += suffix;
-            }
-            if (lineEnd == std::wstring::npos) break;
-            if (selectedRange[lineEnd] == L'\r' && lineEnd + 1 < selectedRange.size() &&
-                selectedRange[lineEnd + 1] == L'\n') {
-                replacement += L"\r\n";
-                offset = lineEnd + 2;
-            } else {
-                replacement.push_back(selectedRange[lineEnd]);
-                offset = lineEnd + 1;
-            }
-        }
-
-        // Do not leave the just-formatted text selected: Return and ordinary
-        // typing must continue after the emphasis, rather than replace it.
-        return ReplaceNoteSelectionAndSetSelection(hWnd, selStart, selEnd, replacement,
-                                                   replacement.size(), replacement.size());
-    }
-
-    auto getContiguousCount = [&](size_t pos, wchar_t ch, size_t& outStart, size_t& outEnd) {
-        size_t start = pos;
-        while (start > 0 && text[start - 1] == ch) start--;
-        size_t end = pos;
-        while (end < text.size() && text[end] == ch) end++;
-        outStart = start;
-        outEnd = end;
-        return end - start;
-    };
-
-    bool uniformPrefix = !prefix.empty();
-    for (wchar_t c : prefix) if (c != prefix[0]) { uniformPrefix = false; break; }
-    
-    bool uniformSuffix = !suffix.empty();
-    for (wchar_t c : suffix) if (c != suffix[0]) { uniformSuffix = false; break; }
-
-    bool foundL = false;
-    size_t bestL = 0;
-    size_t minL = (safeStart >= prefix.size()) ? safeStart - prefix.size() : 0;
-    for (size_t i = safeStart; i + 1 >= minL + 1; --i) {
-        if (i + prefix.size() <= text.size() && text.substr(i, prefix.size()) == prefix) {
-            if (uniformPrefix) {
-                size_t gStart, gEnd;
-                int c = static_cast<int>(getContiguousCount(i, prefix[0], gStart, gEnd));
-                int p = static_cast<int>(prefix.size());
-                bool contains = (p == 1) ? (c == 1 || c == 3) :
-                                (p == 2) ? (c == 2 || c == 3) : (c >= p);
-                if (!contains) continue;
-            }
-            bestL = i;
-            foundL = true;
-            break;
-        }
-    }
-
-    bool foundR = false;
-    size_t bestR = 0;
-    size_t minR = (safeEnd >= suffix.size()) ? safeEnd - suffix.size() : 0;
-    for (size_t i = minR; i <= safeEnd; ++i) {
-        if (i + suffix.size() <= text.size() && text.substr(i, suffix.size()) == suffix) {
-            if (uniformSuffix) {
-                size_t gStart, gEnd;
-                int c = static_cast<int>(getContiguousCount(i, suffix[0], gStart, gEnd));
-                int p = static_cast<int>(suffix.size());
-                bool contains = (p == 1) ? (c == 1 || c == 3) :
-                                (p == 2) ? (c == 2 || c == 3) : (c >= p);
-                if (!contains) continue;
-            }
-            bestR = i;
-            foundR = true;
-            break;
-        }
-    }
-
-    std::wstring replacement;
-    size_t nextSelStart = 0;
-    size_t nextSelEnd = 0;
-
-    bool isCursorInsideSingleBoundary = false;
-    size_t insideBoundaryOffset = 0;
-    if (safeStart == safeEnd && prefix == suffix && prefix.size() >= 2) {
-        for (size_t i = 1; i < prefix.size(); ++i) {
-            if (safeStart >= i && safeStart + (prefix.size() - i) <= text.size()) {
-                if (text.substr(safeStart - i, prefix.size()) == prefix) {
-                    bool valid = true;
-                    if (uniformPrefix) {
-                        size_t gStart, gEnd;
-                        int c = static_cast<int>(getContiguousCount(safeStart - i, prefix[0], gStart, gEnd));
-                        int p = static_cast<int>(prefix.size());
-                        valid = (p == 1) ? (c == 1 || c == 3) :
-                                (p == 2) ? (c == 2 || c == 3) : (c >= p);
-                    }
-                    if (valid) {
-                        isCursorInsideSingleBoundary = true;
-                        insideBoundaryOffset = i;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (foundL && foundR && bestL + prefix.size() <= bestR) {
-        // Remove formatting
-        selStart = static_cast<DWORD>(bestL);
-        selEnd = static_cast<DWORD>(bestR + suffix.size());
-        replacement = text.substr(bestL + prefix.size(), bestR - (bestL + prefix.size()));
-        
-        size_t innerOldStart = bestL + prefix.size();
-        if (safeStart <= innerOldStart) {
-            nextSelStart = 0;
-        } else {
-            nextSelStart = safeStart - innerOldStart;
-        }
-        
-        if (safeEnd <= innerOldStart) {
-            nextSelEnd = 0;
-        } else {
-            nextSelEnd = safeEnd - innerOldStart;
-        }
-        
-        if (nextSelStart > replacement.size()) nextSelStart = replacement.size();
-        if (nextSelEnd > replacement.size()) nextSelEnd = replacement.size();
-    } else if (isCursorInsideSingleBoundary) {
-        // Remove the single boundary we are inside
-        replacement = L"";
-        selStart -= static_cast<DWORD>(insideBoundaryOffset);
-        selEnd += static_cast<DWORD>(prefix.size() - insideBoundaryOffset);
-        nextSelStart = 0;
-        nextSelEnd = 0;
+        auto edit = note::BuildMarkdownBoldToggle(
+            model, {{std::min<size_t>(selStart, text.size())}, {std::min<size_t>(selEnd, text.size())}});
+        if (!edit) return true;
+        proposal = std::move(*edit);
     } else {
-        // Add
-        replacement = prefix + selectedRange + suffix;
-        if (selectedRange.empty()) {
-            nextSelStart = prefix.size();
-            nextSelEnd = prefix.size();
-        } else {
-            // Match word processors: after applying a style to selected text,
-            // collapse the selection after its closing marker.  Further input
-            // therefore appends after the emphasis instead of replacing it.
-            nextSelStart = replacement.size();
-            nextSelEnd = replacement.size();
-        }
+        proposal = note::BuildMarkdownInlineToggle(text, {{selStart}, {selEnd}}, prefix, suffix);
     }
 
-    return ReplaceNoteSelectionAndSetSelection(hWnd, selStart, selEnd, replacement,
-                                               nextSelStart, nextSelEnd);
+    return ReplaceNoteSelectionAndSetSelection(
+        hWnd, static_cast<DWORD>(proposal.edit.start.value),
+        static_cast<DWORD>(proposal.edit.start.value + proposal.edit.deleted_len),
+        proposal.edit.inserted_text, proposal.selection.start.value, proposal.selection.end.value, bold);
 }
-
-
 
 static bool InsertMarkdownLinkAtSelection(HWND hWnd) {
     if (!hWnd) return false;
@@ -1770,29 +1444,8 @@ static bool ReplaceNoteLineBlock(HWND hWnd,
     return true;
 }
 
-static bool BuildNoteSelectedLineRange(const std::wstring& text,
-                                       DWORD selStart,
-                                       DWORD selEnd,
-                                       size_t* outBlockStart,
-                                       size_t* outBlockEnd) {
-    if (!outBlockStart || !outBlockEnd) return false;
-    if (selStart > selEnd) std::swap(selStart, selEnd);
-    size_t safeStart = std::min<size_t>(selStart, text.size());
-    size_t safeEnd = std::min<size_t>(selEnd, text.size());
-    if (safeEnd > safeStart && safeEnd <= text.size()) {
-        wchar_t prev = text[safeEnd - 1];
-        if (prev == L'\r' || prev == L'\n') {
-            --safeEnd;
-        }
-    }
-    *outBlockStart = note::FindNoteLineStart(text, safeStart);
-    *outBlockEnd = note::FindNoteLineEnd(text, safeEnd);
-    return *outBlockStart <= *outBlockEnd;
-}
-
 static bool TryIndentSelectedMarkdownLines(HWND hWnd) {
-    if (!hWnd) return false;
-    if (CurrentNoteContentRoute() != NoteContentRoute::MarkdownMd4c) return false;
+    if (!hWnd || CurrentNoteContentRoute() != NoteContentRoute::MarkdownMd4c) return false;
 
     DWORD selStart = 0;
     DWORD selEnd = 0;
@@ -1801,35 +1454,12 @@ static bool TryIndentSelectedMarkdownLines(HWND hWnd) {
                  reinterpret_cast<LPARAM>(&selEnd));
     if (selStart == selEnd) return false;
 
-    const std::wstring text = GetEditTextForIndexing(hWnd);
-    size_t blockStart = 0;
-    size_t blockEnd = 0;
-    if (!BuildNoteSelectedLineRange(text, selStart, selEnd, &blockStart, &blockEnd)) return false;
-    if (blockStart > text.size() || blockEnd > text.size() || blockStart > blockEnd) return false;
-
-    std::wstring replacement;
-    replacement.reserve((blockEnd - blockStart) + 8);
-    size_t scan = blockStart;
-    while (scan <= blockEnd) {
-        size_t lineEnd = note::FindNoteLineEnd(text, scan);
-        lineEnd = std::min(lineEnd, blockEnd);
-        // A Markdown list item moves by one semantic level (two spaces),
-        // while non-list lines retain the existing four-space block indent.
-        replacement += note::IsMarkdownListLine(text, scan, lineEnd) ? L"  " : L"    ";
-        replacement.append(text, scan, lineEnd - scan);
-        if (lineEnd >= blockEnd) break;
-        replacement.push_back(text[lineEnd]);
-        scan = lineEnd + 1;
-    }
-
-    return ReplaceNoteLineBlock(hWnd, blockStart, blockEnd, replacement, 0, replacement.size());
+    const auto edit = note::BuildMarkdownBlockIndentEdit(GetEditTextForIndexing(hWnd), selStart, selEnd,
+                                                        note::MarkdownIndentDirection::Indent);
+    if (!edit) return false;
+    return ReplaceNoteLineBlock(hWnd, edit->start, edit->end, edit->replacement, 0, edit->replacement.size());
 }
 
-// Tab on a Markdown list marker is a structural editing command, not four
-// literal spaces in the item text. A just-typed unordered or ordered marker
-// becomes valid Markdown first; later Tab presses nest that item one level.
-// Keep this narrow: ordinary lines and markers with a selection still follow
-// the established generic indentation path.
 static bool TryHandleCurrentMarkdownListTab(HWND hWnd) {
     if (!hWnd || CurrentNoteContentRoute() != NoteContentRoute::MarkdownMd4c) return false;
 
@@ -1840,67 +1470,13 @@ static bool TryHandleCurrentMarkdownListTab(HWND hWnd) {
                  reinterpret_cast<LPARAM>(&selEnd));
     if (selStart != selEnd) return false;
 
-    const std::wstring text = GetEditTextForIndexing(hWnd);
-    const size_t caret = std::min<size_t>(selStart, text.size());
-    const size_t lineStart = note::FindNoteLineStart(text, caret);
-    const size_t lineEnd = note::FindNoteLineEnd(text, caret);
-    size_t marker = lineStart;
-    while (marker < lineEnd && note::IsNoteBulletIndentChar(text[marker])) {
-        ++marker;
+    const auto edit = note::BuildMarkdownListTabEdit(GetEditTextForIndexing(hWnd), selStart);
+    if (!edit) return false;
+    const size_t caret = edit->caretInReplacement;
+    if (edit->completesMarker) {
+        return ReplaceNoteSelectionAndSetSelection(hWnd, selStart, selEnd, edit->text.replacement, caret, caret);
     }
-    if (marker >= lineEnd) return false;
-
-    size_t afterMarker = marker;
-    bool incompleteMarker = false;
-    if (note::IsMarkdownBulletMarker(text[marker])) {
-        afterMarker = marker + 1;
-        incompleteMarker = (afterMarker == lineEnd && caret == afterMarker);
-    } else if (note::IsMarkdownOrderedListDigit(text[marker])) {
-        while (afterMarker < lineEnd && note::IsMarkdownOrderedListDigit(text[afterMarker])) {
-            ++afterMarker;
-        }
-        if (afterMarker < lineEnd && (text[afterMarker] == L'.' || text[afterMarker] == L')')) {
-            ++afterMarker;
-            incompleteMarker = (afterMarker == lineEnd && caret == afterMarker);
-        }
-    }
-    if (incompleteMarker) {
-        // `-`, `*`, `+`, `1.`, and `1)` + Tab complete the separator without
-        // inserting a literal tab into the list item.
-        return ReplaceNoteSelectionAndSetSelection(hWnd, selStart, selEnd, L" ", 1, 1);
-    }
-    if (!note::IsMarkdownListLine(text, lineStart, lineEnd)) return false;
-
-    // Two spaces are one nesting level for a Markdown list item. Four leading spaces
-    // can instead become a code block in CommonMark, so do not reuse the
-    // generic block-indent width here.
-    constexpr std::wstring_view kNestedListIndent = L"  ";
-    std::wstring replacement(kNestedListIndent);
-    replacement.append(text, lineStart, lineEnd - lineStart);
-    const size_t caretInReplacement = (caret - lineStart) + kNestedListIndent.size();
-    return ReplaceNoteLineBlock(hWnd, lineStart, lineEnd, replacement,
-                                caretInReplacement, caretInReplacement);
-}
-
-static size_t CountMarkdownOutdentChars(const std::wstring& text, size_t lineStart, size_t lineEnd) {
-    if (lineStart >= lineEnd) return 0;
-    if (note::IsMarkdownListLine(text, lineStart, lineEnd)) {
-        if (text[lineStart] == L'\t') return 1;
-        size_t leadingSpaces = 0;
-        while (lineStart + leadingSpaces < lineEnd &&
-               text[lineStart + leadingSpaces] == L' ') {
-            ++leadingSpaces;
-        }
-        // List Tab adds two spaces, therefore Shift+Tab removes only that
-        // one level even if an older pasted item has deeper indentation.
-        return std::min<size_t>(2, leadingSpaces);
-    }
-    if (text[lineStart] == L'\t') return 1;
-    size_t removed = 0;
-    while (lineStart + removed < lineEnd && removed < 4 && text[lineStart + removed] == L' ') {
-        ++removed;
-    }
-    return removed;
+    return ReplaceNoteLineBlock(hWnd, edit->text.start, edit->text.end, edit->text.replacement, caret, caret);
 }
 
 static bool TryOutdentSelectedMarkdownLines(HWND hWnd) {
@@ -1918,7 +1494,7 @@ static bool TryOutdentSelectedMarkdownLines(HWND hWnd) {
         size_t caret = std::min<size_t>(selStart, text.size());
         size_t lineStart = note::FindNoteLineStart(text, caret);
         size_t lineEnd = note::FindNoteLineEnd(text, caret);
-        size_t removeCount = CountMarkdownOutdentChars(text, lineStart, lineEnd);
+        size_t removeCount = note::CountMarkdownOutdentChars(text, lineStart, lineEnd);
         if (removeCount == 0) return true;
         size_t nextCaret = (caret > lineStart + removeCount) ? (caret - removeCount) : lineStart;
         SendMessageW(hWnd, EM_SETSEL,
@@ -1935,25 +1511,10 @@ static bool TryOutdentSelectedMarkdownLines(HWND hWnd) {
         return true;
     }
 
-    size_t blockStart = 0;
-    size_t blockEnd = 0;
-    if (!BuildNoteSelectedLineRange(text, selStart, selEnd, &blockStart, &blockEnd)) return false;
-    if (blockStart > text.size() || blockEnd > text.size() || blockStart > blockEnd) return false;
-
-    std::wstring replacement;
-    replacement.reserve(blockEnd - blockStart);
-    size_t scan = blockStart;
-    while (scan <= blockEnd) {
-        size_t lineEnd = note::FindNoteLineEnd(text, scan);
-        lineEnd = std::min(lineEnd, blockEnd);
-        size_t removeCount = CountMarkdownOutdentChars(text, scan, lineEnd);
-        replacement.append(text, scan + removeCount, lineEnd - scan - removeCount);
-        if (lineEnd >= blockEnd) break;
-        replacement.push_back(text[lineEnd]);
-        scan = lineEnd + 1;
-    }
-
-    return ReplaceNoteLineBlock(hWnd, blockStart, blockEnd, replacement, 0, replacement.size());
+    const auto edit = note::BuildMarkdownBlockIndentEdit(text, selStart, selEnd,
+                                                        note::MarkdownIndentDirection::Outdent);
+    if (!edit) return false;
+    return ReplaceNoteLineBlock(hWnd, edit->start, edit->end, edit->replacement, 0, edit->replacement.size());
 }
 
 static std::pair<size_t, size_t> GetNoteSelectionBounds() {
@@ -2059,18 +1620,8 @@ void ClearCurrentNoteUndoHistory() {
 namespace {
 
 static size_t RawTextIndexToRichEditIndex(const std::wstring& text, size_t rawPos) {
-    rawPos = std::min(rawPos, text.size());
-    if (!IsRichEditControl(CurrentNoteViewContextWindow())) {
-        return rawPos;
-    }
-    size_t editPos = 0;
-    for (size_t i = 0; i < rawPos; ++i) {
-        ++editPos;
-        if (text[i] == L'\r' && i + 1 < rawPos && text[i + 1] == L'\n') {
-            ++i;
-        }
-    }
-    return editPos;
+    if (!note_view::IsRichEditControl(CurrentNoteViewContextWindow())) return std::min(rawPos, text.size());
+    return note::RichEditOffsetForRawTextOffset(text, rawPos);
 }
 
 } // namespace
@@ -2348,70 +1899,6 @@ void RecomputeMathFromNote() {
         L"end elapsed_ms=" + preview_trace::ElapsedMs(startTick));
 }
 
-struct NoteTextReadSnapshot {
-    std::wstring targetPath;
-    std::wstring text;
-    note_snapshot::TextSnapshotSource source = note_snapshot::TextSnapshotSource::None;
-    note::SnapshotIdentity identity{};
-    std::filesystem::path stagePath;
-};
-
-static bool DecodeNoteTextForLoad(const std::wstring& path, const std::string& bytes,
-                                  text_encoding::DecodedText* out,
-                                  std::wstring* outError = nullptr);
-
-static std::optional<NoteTextReadSnapshot> LoadLatestNoteTextSnapshotForRead(const std::wstring& path) {
-    note_snapshot::LatestTextSnapshot snapshot = note_snapshot::LoadLatestTextSnapshot(path);
-    if (!snapshot.ok) return std::nullopt;
-    text_encoding::DecodedText decoded;
-    std::wstring decodeError;
-    if (!DecodeNoteTextForLoad(path, snapshot.bytes, &decoded, &decodeError)) {
-        preview_trace::Append(L"LoadLatestNoteTextSnapshot", L"decode_failed path=" + path + L" err=" + decodeError);
-        return std::nullopt;
-    }
-    NoteTextReadSnapshot result;
-    result.targetPath = std::move(snapshot.targetPath);
-    result.text = std::move(decoded.text);
-    result.source = snapshot.source;
-    result.identity = snapshot.identity;
-    result.stagePath = std::move(snapshot.stagePath);
-    return result;
-}
-
-static bool IsAppManagedUtf8NotePath(const std::wstring& path) {
-    std::wstring extension = std::filesystem::path(path).extension().wstring();
-    std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t ch) {
-        return static_cast<wchar_t>(std::towlower(ch));
-    });
-    return extension == L".clro";
-}
-
-static bool DecodeNoteTextForLoad(const std::wstring& path, const std::string& bytes,
-                                  text_encoding::DecodedText* out,
-                                  std::wstring* outError) {
-    if (IsAppManagedUtf8NotePath(path)) {
-        const bool hasBom = bytes.size() >= 3 &&
-            static_cast<unsigned char>(bytes[0]) == 0xEF &&
-            static_cast<unsigned char>(bytes[1]) == 0xBB &&
-            static_cast<unsigned char>(bytes[2]) == 0xBF;
-        const auto decoded = text_encoding::DecodeUtf8Strict(
-            hasBom ? std::string_view(bytes).substr(3) : std::string_view(bytes));
-        if (!decoded.has_value()) {
-            if (outError) *outError = localization::Text(L"note.encoding.managed_utf8_invalid");
-            return false;
-        }
-        if (out) {
-            out->text = *decoded;
-            out->encoding = hasBom ? text_encoding::Encoding::Utf8Bom : text_encoding::Encoding::Utf8;
-        }
-        return true;
-    }
-    text_encoding::ErrorCode code = text_encoding::ErrorCode::None;
-    if (text_encoding::DecodeExternalText(bytes, out, outError, &code)) return true;
-    if (outError) *outError = localization::Text(text_encoding::ErrorTextId(code));
-    return false;
-}
-
 static void ApplyStagedNoteRestoreViewState(HWND hEdit,
                                             const file_output::StagedNoteRestoreViewState& restore,
                                             uint64_t loadedContentRevision) {
@@ -2445,18 +1932,10 @@ static void ApplyStagedNoteRestoreViewState(HWND hEdit,
     }
 }
 
-// A stage that predates this process is a recovery candidate. Stages written
-// after startup belong to the current editing session and can be resumed
-// without asking the user again.
-static const std::filesystem::file_time_type g_noteRecoveryProcessStartTime =
-    std::filesystem::file_time_type::clock::now();
-
-static bool IsNoteStageCreatedDuringCurrentProcess(const std::filesystem::path& stagePath) {
-    if (stagePath.empty()) return false;
-    std::error_code ec;
-    const auto writeTime = std::filesystem::last_write_time(stagePath, ec);
-    return !ec && writeTime >= g_noteRecoveryProcessStartTime;
-}
+[[nodiscard]] static bool ApplyLoadedNote(HWND hWnd, const std::wstring& path,
+                                         const note::NoteLoadCandidate& candidate,
+                                         DocumentOpenLockCandidate& documentLock,
+                                         const std::wstring& previousNotePath, ULONGLONG startTick);
 
 [[nodiscard]] static bool LoadNoteFile(HWND hWnd, const std::wstring& path,
                                        bool reloadingMovedNote) {
@@ -2475,72 +1954,43 @@ static bool IsNoteStageCreatedDuringCurrentProcess(const std::filesystem::path& 
         }
         return false;
     }
-    const bool hasCachedEditForTarget = FindCachedNoteEditWindow(path) != nullptr;
-    note_snapshot::TextStorageSnapshot storageSnapshot =
+    const bool hasCachedEditForTarget = cachedNoteEditors.Find(path) != nullptr;
+    const note_snapshot::TextStorageSnapshot storageSnapshot =
         note_snapshot::LoadTextStorageSnapshot(
             path, note_snapshot::TextSnapshotReadPolicy::DiskAndStage);
-    std::string buffer = std::move(storageSnapshot.diskBytes);
-    bool diskOk = storageSnapshot.diskOk;
-    bool selectedStageSnapshot = false;
-    std::optional<file_output::StagedNoteRestoreViewState> selectedStageRestoreView;
     preview_trace::Append(
         L"LoadNoteFile",
-        L"after_disk_read bytes=" + std::to_wstring(buffer.size()) +
-        L" diskOk=" + preview_trace::Bool(diskOk) +
+        L"after_disk_read bytes=" + std::to_wstring(storageSnapshot.diskBytes.size()) +
+        L" diskOk=" + preview_trace::Bool(storageSnapshot.diskOk) +
         L" elapsed_ms=" + preview_trace::ElapsedMs(startTick));
 
     // Keep the candidate's metadata local until the editor is ready. A failed
     // load must leave the currently displayed note's stage and encoding intact.
-    bool loadedNeedsIntegrate = false;
-    if (storageSnapshot.hasStage && storageSnapshot.stageResolved) {
-        if (storageSnapshot.diskOk && storageSnapshot.stageBytes == buffer) {
-            file_output::DiscardRedundantStagedNoteFilesMatchingOriginal(path);
-        } else {
-            std::string& staged = storageSnapshot.stageBytes;
-            const bool stageCreatedDuringCurrentProcess =
-                IsNoteStageCreatedDuringCurrentProcess(storageSnapshot.stagePath);
-            if (hasCachedEditForTarget || stageCreatedDuringCurrentProcess) {
-                buffer.swap(staged);
-                selectedStageSnapshot = true;
-                loadedNeedsIntegrate = true;
-                diskOk = true;
-            } else if (!diskOk) {
-                // No prompt: the original file couldn't be opened, so the staged diff is the only recoverable state.
-                buffer.swap(staged);
-                selectedStageSnapshot = true;
-                loadedNeedsIntegrate = true;
-                diskOk = true;
-            } else {
-                std::wstring msg = localization::Text(L"dialog.recovery.note_prompt");
-                SilentDialogOptions options;
-                options.title = L"Note recovery";
-                options.message = msg;
-                options.kind = SoftNoticeKind::Warning;
-                options.buttons = SilentDialogButtons::YesNo;
-                options.defaultResult = SilentDialogResult::No;
-                options.escapeResult = SilentDialogResult::No;
-                options.paths = {{L"", storageSnapshot.stagePath.wstring()}};
-                if (ShowSilentDialog(hWnd, options) == SilentDialogResult::Yes) {
-                    buffer.swap(staged);
-                    selectedStageSnapshot = true;
-                    loadedNeedsIntegrate = true;
-                    diskOk = true;
-                }
-            }
-        }
+    const auto loadChoice = note::ChooseNoteLoadSourceFromStorage(storageSnapshot, hasCachedEditForTarget);
+    bool selectedStageSnapshot = loadChoice == note::NoteLoadChoice::Stage;
+    if (loadChoice == note::NoteLoadChoice::DiscardRedundantStage) {
+        file_output::DiscardRedundantStagedNoteFilesMatchingOriginal(path);
+    } else if (loadChoice == note::NoteLoadChoice::AskAboutStage) {
+        SilentDialogOptions options;
+        options.title = L"Note recovery";
+        options.message = localization::Text(L"dialog.recovery.note_prompt");
+        options.kind = SoftNoticeKind::Warning;
+        options.buttons = SilentDialogButtons::YesNo;
+        options.defaultResult = SilentDialogResult::No;
+        options.escapeResult = SilentDialogResult::No;
+        options.paths = {{L"", storageSnapshot.stagePath.wstring()}};
+        selectedStageSnapshot = ShowSilentDialog(hWnd, options) == SilentDialogResult::Yes;
     } else if (storageSnapshot.hasStage && !storageSnapshot.stageResolved) {
         preview_trace::Append(L"LoadNoteFile", L"stage_resolve_failed");
     }
-    if (selectedStageSnapshot) {
-        selectedStageRestoreView = storageSnapshot.stageRestoreView;
-    }
+    const bool candidateReadable = loadChoice != note::NoteLoadChoice::Unavailable;
     preview_trace::Append(
         L"LoadNoteFile",
-        L"after_stage_check noteNeedsIntegrate=" + preview_trace::Bool(loadedNeedsIntegrate) +
-        L" diskOk=" + preview_trace::Bool(diskOk) +
+        L"after_stage_check noteNeedsIntegrate=" + preview_trace::Bool(selectedStageSnapshot) +
+        L" diskOk=" + preview_trace::Bool(candidateReadable) +
         L" elapsed_ms=" + preview_trace::ElapsedMs(startTick));
 
-    if (!diskOk) {
+    if (!candidateReadable) {
         preview_trace::Append(
             L"LoadNoteFile",
             L"abort=disk_open_failed elapsed_ms=" + preview_trace::ElapsedMs(startTick));
@@ -2551,9 +2001,9 @@ static bool IsNoteStageCreatedDuringCurrentProcess(const std::filesystem::path& 
         return false;
     }
 
-    text_encoding::DecodedText decoded;
-    std::wstring decodeError;
-    if (!DecodeNoteTextForLoad(path, buffer, &decoded, &decodeError)) {
+    const auto prepared = note::PrepareNoteLoadCandidate(path, storageSnapshot, selectedStageSnapshot);
+    if (!prepared.candidate) {
+        const auto decodeError = localization::Text(prepared.errorTextId);
         preview_trace::Append(L"LoadNoteFile", L"abort=decode_failed path=" + path + L" err=" + decodeError);
         if (ShouldNotifyDocumentOpenLockFailure()) {
             ShowSilentMessageDialog(hWnd, localization::Text(L"menu.common.note"), decodeError, SoftNoticeKind::Error,
@@ -2561,29 +2011,33 @@ static bool IsNoteStageCreatedDuringCurrentProcess(const std::filesystem::path& 
         }
         return false;
     }
-    std::wstring text = std::move(decoded.text);
-    if (decoded.encoding != text_encoding::Encoding::Utf8) {
+    const auto& candidate = *prepared.candidate;
+    if (candidate.decoded.encoding != text_encoding::Encoding::Utf8) {
         preview_trace::Append(L"LoadNoteFile", L"decoded=" +
-            std::wstring(text_encoding::Name(decoded.encoding)) + L" path=" + path);
+            std::wstring(text_encoding::Name(candidate.decoded.encoding)) + L" path=" + path);
     }
-    const note::SnapshotIdentity loadedSnapshot = selectedStageSnapshot
-        ? note::BuildSnapshotIdentity(storageSnapshot.noteIdentity.note_id,
-              storageSnapshot.stageContentRevision,
-              storageSnapshot.stagePersistenceRevision, buffer)
-        : note::SnapshotIdentity{storageSnapshot.noteIdentity.note_id, 0,
-              storageSnapshot.diskPersistenceRevision, storageSnapshot.diskContentFingerprint};
+    const auto& loadedSnapshot = candidate.snapshot;
 
     // A committed move can reload the verified disk snapshot at the new
     // current path. A staged snapshot still has to pass the revision check.
-    if ((!reloadingMovedNote || selectedStageSnapshot) &&
-        path == g_currentNotePath && loadedSnapshot.content_revision < CurrentEditRevision()) {
+    const auto currentRevision = CurrentEditRevision();
+    if (note::IsStaleNoteLoad(path == g_currentNotePath, reloadingMovedNote, selectedStageSnapshot,
+                              loadedSnapshot.content_revision, currentRevision)) {
         preview_trace::Append(
             L"LoadNoteFile",
             L"abort=stale_snapshot loaded_rev=" + std::to_wstring(loadedSnapshot.content_revision) +
-            L" current_rev=" + std::to_wstring(CurrentEditRevision()));
+            L" current_rev=" + std::to_wstring(currentRevision));
         return false;
     }
+    return ApplyLoadedNote(hWnd, path, candidate, documentLock, previousNotePath, startTick);
+}
 
+[[nodiscard]] static bool ApplyLoadedNote(HWND hWnd, const std::wstring& path,
+                                         const note::NoteLoadCandidate& candidate,
+                                         DocumentOpenLockCandidate& documentLock,
+                                         const std::wstring& previousNotePath, ULONGLONG startTick) {
+    const auto& loadedSnapshot = candidate.snapshot;
+    const auto& text = candidate.decoded.text;
     // Must be set before PrepareNoteEditWindowForPath: creating or replacing
     // the RichEdit can synchronously deliver WM_SETFOCUS and its first paint.
     // That opening paint must not expose the automatic caret line as raw text.
@@ -2600,7 +2054,7 @@ static bool IsNoteStageCreatedDuringCurrentProcess(const std::filesystem::path& 
         }
         return false;
     }
-    const std::wstring indexedText = NormalizeTextForNoteIndexing(text);
+    const std::wstring indexedText = note::NormalizeNoteIndexingText(text);
     // RichEdit exposes CRLF regardless of the file's line endings. Compare in
     // canonical index coordinates, not native transport spelling.
     const bool keepCachedUndo = reusedCachedWindow &&
@@ -2610,8 +2064,8 @@ static bool IsNoteStageCreatedDuringCurrentProcess(const std::filesystem::path& 
     ResetNoteInteractionState(targetEdit);
     g_currentNotePath = path;
     if (g_hPdfView && g_pdf.kind == DocKind::None) InvalidateRect(g_hPdfView, nullptr, FALSE);
-    g_noteNeedsIntegrate = loadedNeedsIntegrate;
-    g_currentNoteStorageEncoding = decoded.encoding;
+    g_noteNeedsIntegrate = candidate.needsIntegration;
+    g_currentNoteStorageEncoding = candidate.decoded.encoding;
     note::LocalNoteKernel* cachedKernel = CurrentNoteKernel();
     // Disk/stage resolution and native text equality are still checked on every
     // open. Reuse only this note's canonical syntax, never another view's metrics.
@@ -2671,10 +2125,10 @@ static bool IsNoteStageCreatedDuringCurrentProcess(const std::filesystem::path& 
             L"after_refresh_main_ui elapsed_ms=" + preview_trace::ElapsedMs(startTick));
         UpdateNoteViewMode();
         RestoreNoteViewState(
-            g_hNoteEdit, NoteEditCacheKey(path), keepCachedUndo, loadedSnapshot);
-        if (selectedStageRestoreView.has_value()) {
+            g_hNoteEdit, note::NoteNavigationPathKey(path), keepCachedUndo, loadedSnapshot);
+        if (candidate.restoreView) {
             ApplyStagedNoteRestoreViewState(
-                g_hNoteEdit, *selectedStageRestoreView, loadedSnapshot.content_revision);
+                g_hNoteEdit, *candidate.restoreView, loadedSnapshot.content_revision);
         }
         preview_trace::Append(
             L"LoadNoteFile",
@@ -2725,10 +2179,10 @@ bool ReloadMovedNoteFile(HWND owner, const std::wstring& destination) {
     // A failed load can then keep the last good text without using the old path.
     const auto sourceKey = NormalizePathKey(g_currentNotePath);
     g_currentNotePath = destination;
-    if (g_currentNoteFileSnapshot.pathKey == sourceKey) {
-        g_currentNoteFileSnapshot.pathKey = NormalizePathKey(destination);
+    if (g_noteExternalChanges.HasBaselineFor(sourceKey)) {
+        g_noteExternalChanges.Retarget(NormalizePathKey(destination));
     }
-    CacheNoteEditWindowForPath(destination, g_hNoteEdit);
+    cachedNoteEditors.Remember(destination, g_hNoteEdit);
     if (auto* kernel = CurrentNoteKernel(); kernel &&
         kernel->UpdateFileMetadata(CurrentNoteTextMetadata(), CurrentNoteContentKind())) {
         ClearLegacyRenderCache();
@@ -2745,10 +2199,10 @@ void ClearNoteEditorSilently(HWND hWnd, const std::wstring& nextNotePath) {
         ReleaseDocumentOpenLock(std::filesystem::path(g_currentNotePath));
     }
     if (g_hNoteEdit && IsWindow(g_hNoteEdit)) {
-        CaptureNoteViewState(g_hNoteEdit, NoteEditCacheKey(g_currentNotePath));
+        CaptureNoteViewState(g_hNoteEdit, note::NoteNavigationPathKey(g_currentNotePath));
         CaptureNoteUndoHistoryForWindow(g_hNoteEdit);
     }
-    DestroyInactiveCachedNoteEditWindows();
+    cachedNoteEditors.DestroyInactive(g_hNoteEdit);
     const note::NoteTransactionToken clearTransaction = BeginSuppressedNoteChange(
         note::NoteChangeOrigin::ProgramClear,
         true,
@@ -2756,7 +2210,7 @@ void ClearNoteEditorSilently(HWND hWnd, const std::wstring& nextNotePath) {
     ResetNoteInteractionState(g_hNoteEdit);
     g_currentNotePath = nextNotePath;
     if (g_hPdfView && g_pdf.kind == DocKind::None) InvalidateRect(g_hPdfView, nullptr, FALSE);
-    BeginNoteViewActivation(g_hNoteEdit, NoteEditCacheKey(nextNotePath));
+    BeginNoteViewActivation(g_hNoteEdit, note::NoteNavigationPathKey(nextNotePath));
     ResetCurrentNoteTextCore(CurrentActiveNoteViewIdentity().note_id, L"", 0);
 
     struct NoteSwitchRedrawGuard {
@@ -2777,7 +2231,7 @@ void ClearNoteEditorSilently(HWND hWnd, const std::wstring& nextNotePath) {
     file_output::ResetNoteStageSaveTracking(hWnd);
     RefreshMainWindowUiState(hWnd);
     UpdateNoteViewMode();
-    RestoreNoteViewState(g_hNoteEdit, NoteEditCacheKey(nextNotePath), false);
+    RestoreNoteViewState(g_hNoteEdit, note::NoteNavigationPathKey(nextNotePath), false);
     SyncLeftPaneSelection();
 
     if (g_bottomPanePin == BottomPanePin::Math && g_hBottomMath) {
@@ -2795,10 +2249,16 @@ bool BindDeferredNoteEditorToPath(const std::wstring& path, std::wstring* outErr
     const note::ViewIdentity before = CurrentActiveNoteViewIdentity();
     const auto draft = g_noteIdentityRegistry.FindNote(before.note_id);
     if (!before.valid() || !draft || !draft->transient) return false;
-    auto stateIt = g_noteViewStateByWindow.find(g_hNoteEdit);
-    if (stateIt == g_noteViewStateByWindow.end()) return false;
+    const HWND editor = g_hNoteEdit;
     std::wstring assignedPath = path;
-    SynchronizeCurrentNoteTextCore(GetEditTextForIndexing(g_hNoteEdit));
+    const std::wstring editorText = GetEditTextForIndexing(editor);
+    if (editor != g_hNoteEdit || !g_currentNotePath.empty() ||
+        !note::SameViewBinding(before, CurrentActiveNoteViewIdentity())) {
+        return false;
+    }
+    auto* state = g_noteViewStates.Find(editor);
+    if (!state || !note::SameViewBinding(before, state->identity)) return false;
+    SynchronizeCurrentNoteTextCore(editorText);
     const auto target = note::ResolveRuntimeNoteIdentityPath(path, outError);
     if (!target.note_id.valid() || (outError && !outError->empty())) return false;
     auto metadata = BuildNoteTextMetadata(g_config, std::filesystem::path(path).filename().wstring());
@@ -2810,17 +2270,17 @@ bool BindDeferredNoteEditorToPath(const std::wstring& path, std::wstring* outErr
             before.note_id, target.note_id, std::move(metadata),
             note::ContentKindForNotePath(std::filesystem::path(path)))) {
         if (const auto restored = g_noteIdentityRegistry.RebindView(before.view_id, before.note_id)) {
-            stateIt->second.identity = *restored;
+            state->identity = *restored;
         }
         return false;
     }
     // Publish without resetting the editor or allocating another path string.
     // The source snapshot is withdrawn until the new owner publishes a frame.
     g_currentNotePath.swap(assignedPath);
-    stateIt->second.identity = *rebound;
-    stateIt->second.sourceSnapshot = {};
+    state->identity = *rebound;
+    state->sourceSnapshot = {};
     GetViewContext(g_hNoteEdit).Clear();
-    CacheNoteEditWindowForPath(path, g_hNoteEdit);
+    cachedNoteEditors.Remember(path, g_hNoteEdit);
     ResetNoteEditHistorySnapshot(g_hNoteEdit);
     UpdateNoteViewMode();
     return true;
@@ -2855,10 +2315,10 @@ bool NoteInputAssistSupportsMarkup() {
                  reinterpret_cast<WPARAM>(&start),
                  reinterpret_cast<LPARAM>(&end));
     const size_t base = std::min(start, end);
-    const auto inserted = NormalizeTextForNoteIndexing(snippet);
+    const auto inserted = note::NormalizeNoteIndexingText(snippet);
     if (verifyInsertion) {
         GETTEXTLENGTHEX lengthQuery{GTL_NUMCHARS | GTL_PRECISE, 1200};
-        const LRESULT nativeLength = IsRichEditControl(g_hNoteEdit)
+        const LRESULT nativeLength = note_view::IsRichEditControl(g_hNoteEdit)
             ? SendMessageW(g_hNoteEdit, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&lengthQuery), 0)
             : GetWindowTextLengthW(g_hNoteEdit);
         if (nativeLength < 0 || base > static_cast<size_t>(LONG_MAX)) {
@@ -2921,7 +2381,7 @@ bool InsertSnippetIntoCurrentNoteAt(size_t pos, const std::wstring& snippet) {
     const DWORD insertPos = static_cast<DWORD>(
         std::min<size_t>(std::min(pos, maxPos), static_cast<size_t>(std::numeric_limits<DWORD>::max())));
     const DWORD insertedLength = static_cast<DWORD>(
-        std::min<size_t>(NormalizeTextForNoteIndexing(snippet).size(),
+        std::min<size_t>(note::NormalizeNoteIndexingText(snippet).size(),
                          static_cast<size_t>(std::numeric_limits<DWORD>::max() - insertPos)));
     RegisterExpectedNoteTextEdit(g_hNoteEdit, insertPos, insertPos, snippet,
                                  insertPos + insertedLength, insertPos + insertedLength);
@@ -2954,52 +2414,6 @@ ResolveCurrentNoteWorkspaceIndex() {
         CurrentNoteContentKind());
 }
 
-
-static std::optional<note::SemanticLinkTargetResolution> FindNoteTargetForLinkId(
-    const std::wstring& linkId,
-    const std::wstring& skipPath,
-    const std::wstring& sourcePath,
-    std::optional<size_t> sourcePos) {
-    if (linkId.empty()) return std::nullopt;
-    const std::wstring skipKey = NoteEditCacheKey(skipPath);
-    const std::wstring sourceKey = NoteEditCacheKey(sourcePath);
-    for (const auto& f : g_noteFiles) {
-        if (f.path.empty()) continue;
-        const std::wstring candidateKey = NoteEditCacheKey(f.path);
-        if (!skipKey.empty() && candidateKey == skipKey) continue;
-        if (!NoteContentRouteSupportsLinkTargets(NoteContentRouteForPath(f.path))) continue;
-        auto snapshot = LoadLatestNoteTextSnapshotForRead(f.path);
-        if (!snapshot) continue;
-        std::optional<size_t> localExclude = std::nullopt;
-        if (!sourceKey.empty() && candidateKey == sourceKey) {
-            localExclude = sourcePos;
-        }
-        auto metadata = BuildNoteTextMetadata(g_config, std::filesystem::path(snapshot->targetPath).filename().wstring());
-        const auto candidateIndex =
-            note::RuntimeNoteWorkspaceService().ResolveIndex(
-                snapshot->identity,
-                snapshot->targetPath,
-                std::move(metadata),
-                snapshot->text,
-                note::NoteContentKind::Markdown);
-        if (!candidateIndex) continue;
-        const auto anchorPos = note::FindWorkspaceLinkIdAnchor(
-            *candidateIndex, linkId, localExclude);
-        if (anchorPos) {
-            if (note_snapshot::IsStageSource(snapshot->source)) {
-                preview_trace::Append(L"FindNoteTargetForLinkId",
-                                      L"found_in_stage path=" + snapshot->targetPath);
-            }
-            note::SemanticLinkTargetResolution target;
-            target.target_path = snapshot->targetPath.empty() ? f.path : snapshot->targetPath;
-            target.snapshot_identity = snapshot->identity;
-            target.anchor_position = *anchorPos;
-            return target;
-        }
-    }
-    return std::nullopt;
-}
-
 static bool CurrentNoteContentMatchesLinkTarget(
     const note::SemanticLinkTargetResolution& target) {
     if (!target.valid() || !g_hNoteEdit) return false;
@@ -3012,53 +2426,6 @@ static bool CurrentNoteContentMatchesLinkTarget(
         currentIdentity.persistence_revision,
         bytes);
     return note::SemanticLinkTargetMatchesSnapshot(target, currentIdentity);
-}
-
-static bool FindLinkAnnotation(const std::vector<Annotation>& annots,
-                               const std::wstring& linkId,
-                               Annotation* out) {
-    if (linkId.empty()) return false;
-    for (const auto& ann : annots) {
-        if (ann.type != Annotation::Type::LinkMarker) continue;
-        if (ann.linkId != linkId) continue;
-        if (out) *out = ann;
-        return true;
-    }
-    return false;
-}
-
-static bool FindPdfLinkHit(const std::wstring& linkId, std::wstring& outPdfPath, Annotation& outAnn) {
-    if (linkId.empty()) return false;
-    for (const auto& f : g_pdfFiles) {
-        if (f.path.empty() || !f.isPdf) continue;
-        if (!CurrentLogicalPdfPath().empty() && f.path == CurrentLogicalPdfPath()) continue;
-        std::wstring err;
-        std::vector<Annotation> annots;
-        const auto staged = file_output::FindLatestStagedClropPathForPdf(f.path);
-        bool loaded = false;
-        if (!staged.empty()) {
-            loaded = file_output::LoadResolvedStagedAnnotations(f.path, staged, &annots, &err);
-            if (!loaded) {
-                annots.clear();
-            }
-        }
-        if (!loaded) {
-            std::wstring clropPath = clrop_bridge::ClropPathForPdf(f.path);
-            if (clropPath.empty()) continue;
-            if (!PathExistsWin32(std::filesystem::path(clropPath))) continue;
-            bool mismatch = false;
-            loaded = clrop_bridge::LoadAnnotations(clropPath, f.path, annots, mismatch, nullptr, err,
-                                                   clrop_bridge::LoadAnnotationsValidation::None);
-            if (!loaded) {
-                continue;
-            }
-        }
-        if (FindLinkAnnotation(annots, linkId, &outAnn)) {
-            outPdfPath = f.path;
-            return true;
-        }
-    }
-    return false;
 }
 
 bool JumpToNoteLinkId(const std::wstring& linkId,
@@ -3117,20 +2484,20 @@ bool JumpToNoteLinkId(const std::wstring& linkId,
 
     auto excludeForCurrent = [&]() -> std::optional<size_t> {
         if (sourceNotePath.empty() || g_currentNotePath.empty()) return std::nullopt;
-        if (NoteEditCacheKey(sourceNotePath) != NoteEditCacheKey(g_currentNotePath)) {
+        if (note::NoteNavigationPathKey(sourceNotePath) != note::NoteNavigationPathKey(g_currentNotePath)) {
             return std::nullopt;
         }
         return sourcePos;
     };
 
     if (!notePath.empty() &&
-        NoteEditCacheKey(notePath) != NoteEditCacheKey(g_currentNotePath)) {
+        note::NoteNavigationPathKey(notePath) != note::NoteNavigationPathKey(g_currentNotePath)) {
         if (owner) {
             if (!file_output::SaveNoteIfDirty(owner)) return false;
             if (!LoadNoteFile(owner, notePath)) return false;
         }
         std::optional<size_t> exclude =
-            (NoteEditCacheKey(notePath) == NoteEditCacheKey(sourceNotePath))
+            (note::NoteNavigationPathKey(notePath) == note::NoteNavigationPathKey(sourceNotePath))
             ? sourcePos
             : std::nullopt;
         if (tryJumpCurrent(exclude, std::nullopt)) return true;
@@ -3139,11 +2506,12 @@ bool JumpToNoteLinkId(const std::wstring& linkId,
     if (tryJumpCurrent(excludeForCurrent(), std::nullopt)) return true;
 
     if (owner) {
-        auto found = FindNoteTargetForLinkId(
+        auto found = note_link_targets::FindInOtherNotes(
+            g_noteFiles, g_config, note::RuntimeNoteWorkspaceService(),
             linkId, g_currentNotePath, sourceNotePath, sourcePos);
         if (found) {
             if (!file_output::SaveNoteIfDirty(owner)) return false;
-            if (NoteEditCacheKey(found->target_path) != NoteEditCacheKey(g_currentNotePath)) {
+            if (note::NoteNavigationPathKey(found->target_path) != note::NoteNavigationPathKey(g_currentNotePath)) {
                 if (!LoadNoteFile(owner, found->target_path)) return false;
             }
             if (!CurrentNoteContentMatchesLinkTarget(*found)) {
@@ -3153,7 +2521,7 @@ bool JumpToNoteLinkId(const std::wstring& linkId,
                 return false;
             }
             std::optional<size_t> exclude =
-                (NoteEditCacheKey(found->target_path) == NoteEditCacheKey(sourceNotePath))
+                (note::NoteNavigationPathKey(found->target_path) == note::NoteNavigationPathKey(sourceNotePath))
                 ? sourcePos
                 : std::nullopt;
             if (tryJumpCurrent(exclude, found->anchor_position)) return true;
@@ -3223,129 +2591,8 @@ static void PaintNativeNoteClient(HWND hWnd, HDC hdc, HRGN clipRegion) {
 }
 
 
-void MarkupFontProvider::Initialize(HDC hdc, HFONT preferred) {
-    if (!hdc) return;
-    baseFont = preferred ? preferred : g_hUIFont;
-    if (!baseFont) return;
-    HFONT old = static_cast<HFONT>(SelectObject(hdc, baseFont));
-    TEXTMETRICW tm{};
-    if (GetTextMetricsW(hdc, &tm)) {
-        baseMetrics = tm;
-    }
-    baseAscent = baseMetrics.tmAscent;
-    SIZE spaceSz{};
-    if (GetTextExtentPoint32W(hdc, L" ", 1, &spaceSz)) {
-        spaceWidth = spaceSz.cx;
-    } else {
-        spaceWidth = baseMetrics.tmAveCharWidth;
-    }
-    if (spaceWidth < 0) spaceWidth = 0;
-    if (GetObjectW(baseFont, sizeof(baseLf), &baseLf)) {
-        hasBaseLf = true;
-        jpLf = baseLf;
-
-        std::wstring baseFace = ResolveNoteRenderBaseFace();
-        std::wstring jpFace = ResolveNoteRenderJpFace();
-
-        wcsncpy_s(baseLf.lfFaceName, baseFace.c_str(), _TRUNCATE);
-        wcsncpy_s(jpLf.lfFaceName, jpFace.c_str(), _TRUNCATE);
-        hasJpLf = true;
-    }
-    SelectObject(hdc, old);
-}
-
-HFONT MarkupFontProvider::Acquire(HDC hdc,
-                                  bool bold,
-                                  bool italic,
-                                  int extraPx,
-                                  TEXTMETRICW* out,
-                                  bool japanese,
-                                  const std::wstring* fontFaceOverride) {
-    if (!baseFont) {
-        if (out) *out = TEXTMETRICW{};
-        return nullptr;
-    }
-    FontKey key{};
-    key.bold = bold;
-    key.italic = italic;
-    key.japanese = japanese;
-    key.extraPx = extraPx;
-    if (fontFaceOverride && !fontFaceOverride->empty()) {
-        key.fontFace = *fontFaceOverride;
-    }
-    for (auto& entry : cache) {
-        if (entry.key.bold == key.bold &&
-            entry.key.italic == key.italic &&
-            entry.key.japanese == key.japanese &&
-            entry.key.extraPx == key.extraPx &&
-            entry.key.fontFace == key.fontFace) {
-            if (out) *out = entry.metrics;
-            return entry.font;
-        }
-    }
-    if (!hasBaseLf || (japanese && !hasJpLf)) {
-        if (out) *out = baseMetrics;
-        return baseFont;
-    }
-    LOGFONTW lf = japanese ? jpLf : baseLf;
-    if (!key.fontFace.empty()) {
-        wcsncpy_s(lf.lfFaceName, key.fontFace.c_str(), _TRUNCATE);
-    }
-    if (bold) lf.lfWeight = FW_BOLD;
-    if (italic) lf.lfItalic = TRUE;
-    if (extraPx != 0) {
-        if (lf.lfHeight < 0) {
-            int h = lf.lfHeight - extraPx;
-            if (h >= -1) h = -1;
-            lf.lfHeight = h;
-        } else if (lf.lfHeight > 0) {
-            int h = lf.lfHeight + extraPx;
-            if (h <= 1) h = 1;
-            lf.lfHeight = h;
-        }
-    }
-    HFONT font = CreateFontIndirectW(&lf);
-    if (!font) {
-        if (out) *out = baseMetrics;
-        return baseFont;
-    }
-    HFONT old = static_cast<HFONT>(SelectObject(hdc, font));
-    TEXTMETRICW metrics{};
-    if (!GetTextMetricsW(hdc, &metrics)) metrics = baseMetrics;
-    SelectObject(hdc, old);
-    cache.push_back(FontEntry{ key, font, metrics });
-    if (out) *out = metrics;
-    return font;
-}
-
-MarkupFontProvider::~MarkupFontProvider() {
-    for (auto& entry : cache) {
-        if (entry.font && entry.font != baseFont) {
-            DeleteObject(entry.font);
-        }
-    }
-}
-
-static bool IsJapaneseRenderChar(wchar_t ch) {
-    return IsJapaneseRenderCharForNoteFont(ch);
-}
-
-static std::wstring MarkupFontProviderBaseFace(const MarkupFontProvider& fonts) {
-    if (fonts.hasBaseLf && fonts.baseLf.lfFaceName[0] != L'\0') {
-        return fonts.baseLf.lfFaceName;
-    }
-    return ResolveNoteRenderBaseFace();
-}
-
-static std::wstring MarkupFontProviderJpFace(const MarkupFontProvider& fonts) {
-    if (fonts.hasJpLf && fonts.jpLf.lfFaceName[0] != L'\0') {
-        return fonts.jpLf.lfFaceName;
-    }
-    return ResolveNoteRenderJpFace();
-}
-
-static bool SegmentMeasureCacheMatches(const SegmentMeasureCache& c,
-                                       const MarkupFontProvider& fonts,
+static bool SegmentMeasureCacheMatches(const note_view::SegmentMeasureCache& c,
+                                       const note_view::MarkupFontProvider& fonts,
                                        int baseFontHeight) {
     return c.valid &&
            c.baseFontHeight == baseFontHeight &&
@@ -3354,12 +2601,12 @@ static bool SegmentMeasureCacheMatches(const SegmentMeasureCache& c,
            c.baseAveCharWidth == fonts.baseMetrics.tmAveCharWidth &&
            c.baseMaxCharWidth == fonts.baseMetrics.tmMaxCharWidth &&
            c.baseOverhang == fonts.baseMetrics.tmOverhang &&
-           c.baseFace == MarkupFontProviderBaseFace(fonts) &&
-           c.jpFace == MarkupFontProviderJpFace(fonts);
+           c.baseFace == fonts.BaseFace() &&
+           c.jpFace == fonts.JapaneseFace();
 }
 
-static void StoreSegmentMeasureCacheKey(SegmentMeasureCache* c,
-                                        const MarkupFontProvider& fonts,
+static void StoreSegmentMeasureCacheKey(note_view::SegmentMeasureCache* c,
+                                        const note_view::MarkupFontProvider& fonts,
                                         int baseFontHeight) {
     if (!c) return;
     c->valid = true;
@@ -3369,133 +2616,8 @@ static void StoreSegmentMeasureCacheKey(SegmentMeasureCache* c,
     c->baseAveCharWidth = fonts.baseMetrics.tmAveCharWidth;
     c->baseMaxCharWidth = fonts.baseMetrics.tmMaxCharWidth;
     c->baseOverhang = fonts.baseMetrics.tmOverhang;
-    c->baseFace = MarkupFontProviderBaseFace(fonts);
-    c->jpFace = MarkupFontProviderJpFace(fonts);
-}
-
-static std::wstring ExpandNoteTabsForDisplay(std::wstring_view text) {
-    std::wstring display;
-    display.reserve(text.size() + kNoteTabDisplaySpaces);
-    for (const wchar_t ch : text) {
-        if (ch == L'\t') display.append(kNoteTabDisplaySpaces, L' ');
-        else display.push_back(ch);
-    }
-    return display;
-}
-
-static int MeasureStyledSegmentTextWidth(HDC hdc,
-                                         MarkupFontProvider& fonts,
-                                         const std::wstring& text,
-                                         bool bold,
-                                         bool italic,
-                                         int extraPx,
-                                         const std::wstring* fontFaceOverride,
-                                         std::vector<int>* prefix) {
-    if (prefix) {
-        prefix->assign(text.size(), 0);
-    }
-    if (!hdc || text.empty()) return 0;
-
-    int total = 0;
-    size_t runStart = 0;
-    while (runStart < text.size()) {
-        bool jp = IsJapaneseRenderChar(text[runStart]);
-        size_t runEnd = runStart + 1;
-        while (runEnd < text.size() && IsJapaneseRenderChar(text[runEnd]) == jp) {
-            ++runEnd;
-        }
-
-        HFONT runFont = fonts.Acquire(hdc, bold, italic, extraPx, nullptr, jp, fontFaceOverride);
-        HFONT oldFont = runFont ? static_cast<HFONT>(SelectObject(hdc, runFont)) : nullptr;
-        const int runLen = static_cast<int>(runEnd - runStart);
-        const std::wstring_view sourceRun(text.data() + runStart, static_cast<size_t>(runLen));
-        const bool hasTab = sourceRun.find(L'\t') != std::wstring_view::npos;
-        std::wstring expandedRun;
-        const std::wstring_view displayRun = hasTab
-            ? std::wstring_view(expandedRun = ExpandNoteTabsForDisplay(sourceRun))
-            : sourceRun;
-        int runWidth = 0;
-        if (prefix) {
-            SIZE runSize{};
-            std::vector<int> dx(displayRun.size(), 0);
-            int fit = 0;
-            bool ok = GetTextExtentExPointW(hdc, displayRun.data(), static_cast<int>(displayRun.size()), 0x7FFFFFFF,
-                                            &fit, dx.data(), &runSize) != 0;
-            if (!ok || fit <= 0) {
-                for (size_t i = 0; i < displayRun.size(); ++i) {
-                    SIZE sz{};
-                    if (GetTextExtentPoint32W(hdc, displayRun.data(), static_cast<int>(i + 1), &sz)) {
-                        dx[i] = sz.cx;
-                    } else if (i > 0) {
-                        dx[i] = dx[i - 1];
-                    }
-                }
-            } else if (fit < static_cast<int>(displayRun.size())) {
-                for (size_t i = static_cast<size_t>(fit); i < displayRun.size(); ++i) {
-                    dx[i] = runSize.cx;
-                }
-            }
-            runWidth = dx.empty() ? 0 : dx.back();
-            size_t displayEnd = 0;
-            for (int i = 0; i < runLen; ++i) {
-                displayEnd += (text[runStart + static_cast<size_t>(i)] == L'\t')
-                    ? kNoteTabDisplaySpaces
-                    : 1;
-                (*prefix)[runStart + static_cast<size_t>(i)] = total + dx[displayEnd - 1];
-            }
-        } else {
-            SIZE runSize{};
-            if (GetTextExtentPoint32W(hdc, displayRun.data(), static_cast<int>(displayRun.size()), &runSize)) {
-                runWidth = runSize.cx;
-            }
-        }
-        total += runWidth;
-        if (oldFont) SelectObject(hdc, oldFont);
-        runStart = runEnd;
-    }
-    return total;
-}
-
-
-// The logical x origin is shared by every rendered line, but the first glyph's
-// left side bearing can differ between regular and bold fonts.  Without
-// compensating for that difference, a line beginning with **2.** can look a
-// pixel left or right of a neighbouring unstyled line despite the same layout
-// origin.  Align its inked left edge to the regular-font equivalent instead.
-static int FirstGlyphLeftBearingAlignmentPx(HDC hdc,
-                                            MarkupFontProvider& fonts,
-                                            const std::wstring& text,
-                                            bool bold,
-                                            bool italic,
-                                            int extraPx,
-                                            const std::wstring* fontFaceOverride) {
-    if (!hdc || !bold || text.empty()) return 0;
-
-    const wchar_t first = text.front();
-    if (first >= 0xD800 && first <= 0xDFFF) return 0;
-
-    const bool japanese = IsJapaneseRenderChar(first);
-    HFONT regularFont = fonts.Acquire(hdc, false, italic, extraPx, nullptr, japanese, fontFaceOverride);
-    HFONT boldFont = fonts.Acquire(hdc, true, italic, extraPx, nullptr, japanese, fontFaceOverride);
-    if (!regularFont || !boldFont) return 0;
-
-    ABC regular{};
-    ABC boldMetrics{};
-    HFONT original = static_cast<HFONT>(GetCurrentObject(hdc, OBJ_FONT));
-    SelectObject(hdc, regularFont);
-    const bool hasRegular = GetCharABCWidthsW(hdc, first, first, &regular) != 0;
-    SelectObject(hdc, boldFont);
-    const bool hasBold = GetCharABCWidthsW(hdc, first, first, &boldMetrics) != 0;
-    if (original) SelectObject(hdc, original);
-    if (!hasRegular || !hasBold) return 0;
-
-    // A positive bold side bearing means that the bold ink begins to the right;
-    // this subtraction is then negative and shifts it left.  The opposite
-    // font-metric difference is handled symmetrically.
-    const int alignment = static_cast<int>(regular.abcA - boldMetrics.abcA);
-    // A large difference indicates an unusual fallback font rather than the
-    // small optical shift this correction is intended to address.
-    return std::clamp(alignment, -2, 2);
+    c->baseFace = fonts.BaseFace();
+    c->jpFace = fonts.JapaneseFace();
 }
 
 static bool QueryNativeEditScrollPos(HWND hWnd, POINT* out) {
@@ -3519,7 +2641,7 @@ static bool QueryEditScrollPos(HWND hWnd, POINT* out) {
     return true;
 }
 
-static int MeasureRenderedLineVisualWidth(HDC hdc, MarkupFontProvider& fonts, const LineCache& cache) {
+static int MeasureRenderedLineVisualWidth(HDC hdc, note_view::MarkupFontProvider& fonts, const LineCache& cache) {
     if (!hdc || !fonts.baseFont) return 0;
 
     int spaceW = fonts.spaceWidth;
@@ -3530,10 +2652,10 @@ static int MeasureRenderedLineVisualWidth(HDC hdc, MarkupFontProvider& fonts, co
     int width = spaceW * ResolveLineIndent(cache);
     for (const auto& seg : cache.segments) {
         if (seg.text.empty()) continue;
-        if (SegmentUsesAnchoredLayout(seg)) continue;
+        if (note_view::SegmentUsesAnchoredLayout(seg)) continue;
         const int contentWidth = MeasureRenderedSegmentWidth(
             hdc, fonts, cache, seg, baseFontHeight, nullptr, nullptr);
-        const int flowWidth = SegmentFlowAdvanceWidth(cache, seg, baseFontHeight, contentWidth);
+        const int flowWidth = note_view::SegmentFlowAdvanceWidth(cache, seg, baseFontHeight, contentWidth);
         if (width > std::numeric_limits<int>::max() - flowWidth) {
             return std::numeric_limits<int>::max();
         }
@@ -3542,45 +2664,8 @@ static int MeasureRenderedLineVisualWidth(HDC hdc, MarkupFontProvider& fonts, co
     return width;
 }
 
-static bool SegmentUsesAnchoredLayout(const Segment& seg) {
-    return seg.style.anchor != HorizontalAnchor::None;
-}
-
-static bool SameAnchoredLayout(const Segment& a, const Segment& b) {
-    return a.style.anchor == b.style.anchor &&
-           a.style.anchorOffsetChars == b.style.anchorOffsetChars;
-}
-
-static int GetNoteRenderRightEdgeInkPadPx(HWND hWnd) {
-    const int scaled = hWnd ? ScaleY(hWnd, 6) : 6;
-    return std::max(4, scaled);
-}
-
-static int ComputeAnchoredRunStartX(HWND hWnd,
-                                    int clientW,
-                                    int scrollX,
-                                    HorizontalAnchor anchor,
-                                    int offsetPx,
-                                    int runWidth) {
-    (void)hWnd;
-    int baseX = -scrollX;
-    switch (anchor) {
-    case HorizontalAnchor::Left:
-        return baseX + offsetPx;
-    case HorizontalAnchor::Center:
-        return baseX + (std::max(0, clientW) - runWidth) / 2 + offsetPx;
-    case HorizontalAnchor::Right:
-        // GDI advance width can be slightly smaller than the inked glyph bounds.
-        // Keep right-anchored render runs inside the viewport so the final glyph is not clipped.
-        return baseX + std::max(0, clientW) - runWidth + offsetPx - GetNoteRenderRightEdgeInkPadPx(hWnd);
-    case HorizontalAnchor::None:
-    default:
-        return baseX + offsetPx;
-    }
-}
-
 static int MeasureRenderedSegmentWidth(HDC hdc,
-                                       MarkupFontProvider& fonts,
+                                       note_view::MarkupFontProvider& fonts,
                                        const LineCache& cache,
                                        const Segment& seg,
                                        int baseFontHeight,
@@ -3590,7 +2675,7 @@ static int MeasureRenderedSegmentWidth(HDC hdc,
     if (outMeasureAsMath) *outMeasureAsMath = false;
     if (seg.text.empty()) return 0;
 
-    SegmentMeasureCache& measureCache = seg.measureCache;
+    note_view::SegmentMeasureCache& measureCache = seg.measureCache;
     if (SegmentMeasureCacheMatches(measureCache, fonts, baseFontHeight)) {
         if (outMeasureAsMath) *outMeasureAsMath = measureCache.measureAsMath;
         if (outPrefixWidths && !measureCache.measureAsMath) {
@@ -3602,7 +2687,7 @@ static int MeasureRenderedSegmentWidth(HDC hdc,
             return measureCache.width;
         }
     } else {
-        measureCache = SegmentMeasureCache{};
+        measureCache = note_view::SegmentMeasureCache{};
         StoreSegmentMeasureCacheKey(&measureCache, fonts, baseFontHeight);
     }
 
@@ -3616,7 +2701,7 @@ static int MeasureRenderedSegmentWidth(HDC hdc,
     HFONT oldSeg = nullptr;
     if (segFont) oldSeg = static_cast<HFONT>(SelectObject(hdc, segFont));
 
-    int segWidth = MeasureStyledSegmentTextWidth(hdc, fonts, seg.text,
+    int segWidth = note_view::MeasureStyledSegmentTextWidth(hdc, fonts, seg.text,
                                                  effectiveBold, seg.style.italic, extraPx,
                                                  fontFaceOverride,
                                                  outPrefixWidths);
@@ -3651,153 +2736,31 @@ static int MeasureRenderedSegmentWidth(HDC hdc,
     return segWidth;
 }
 
-static const TableRenderLayoutEntry* FindTableRenderLayout(uint64_t ownerLineId) {
-    const auto found = g_tableRenderLayoutCache.entryIndices.find(ownerLineId);
-    if (found == g_tableRenderLayoutCache.entryIndices.end() ||
-        found->second >= g_tableRenderLayoutCache.entries.size()) {
-        return nullptr;
-    }
-    return &g_tableRenderLayoutCache.entries[found->second];
+static int MeasureTableSegmentAdvance(const void* rawContext, const LineCache& line, const Segment& segment) {
+    const auto& context = *static_cast<const RenderedSegmentMeasureContext*>(rawContext);
+    return note_view::SegmentFlowAdvanceWidth(line, segment, context.baseFontHeight,
+                                              MeasureSegmentContent(rawContext, line, segment));
 }
 
-static bool RebuildTableRenderLayouts(HWND hWnd,
-                                      HDC hdc,
-                                      MarkupFontProvider& fonts,
-                                      int dpi) {
+static note_view::TableRenderMetrics CurrentTableRenderMetrics(
+    const note_view::MarkupFontProvider& fonts, int dpi) {
+    const int spaceWidth = fonts.spaceWidth > 0
+        ? fonts.spaceWidth : std::max(1, static_cast<int>(fonts.baseMetrics.tmAveCharWidth));
+    return {g_noteRenderSnapshot.sourceIdentity, fonts.baseFont,
+            std::max(1, static_cast<int>(fonts.baseMetrics.tmHeight)), spaceWidth, std::max(1, dpi)};
+}
+
+static bool RebuildTableRenderLayouts(HWND hWnd, HDC hdc, note_view::MarkupFontProvider& fonts, int dpi) {
     if (!hWnd || !hdc || !fonts.baseFont || !CanReadStableRenderDerivedState()) return false;
-
-    const note::NoteDerivedSnapshotIdentity sourceIdentity = g_noteRenderSnapshot.sourceIdentity;
-    const int baseFontHeight = std::max(1, static_cast<int>(fonts.baseMetrics.tmHeight));
-    int spaceWidth = fonts.spaceWidth;
-    if (spaceWidth <= 0) spaceWidth = fonts.baseMetrics.tmAveCharWidth;
-    if (spaceWidth <= 0) spaceWidth = 1;
-    dpi = std::max(1, dpi);
-    if (g_tableRenderLayoutCache.Matches(sourceIdentity, fonts.baseFont, baseFontHeight,
-                                         spaceWidth, dpi)) {
-        return g_tableRenderLayoutCache.layoutsValid;
-    }
-
-    struct PendingTable {
-        uint64_t ownerLineId = 0;
-        size_t columnCount = 0;
-        int leftIndentPx = 0;
-        bool hasContentRowIndent = false;
-        bool invalid = false;
-        std::vector<note::NoteTableColumnMeasure> cellMeasures;
-    };
-    std::vector<PendingTable> pending;
-    std::unordered_map<uint64_t, size_t> pendingIndices;
-    auto findOrCreate = [&pending, &pendingIndices](const TableRenderLineInfo& table) -> PendingTable* {
-        const auto found = pendingIndices.find(table.ownerLineId);
-        if (found != pendingIndices.end()) {
-            if (found->second >= pending.size()) return nullptr;
-            PendingTable& candidate = pending[found->second];
-            if (candidate.columnCount != table.columnCount) candidate.invalid = true;
-            return &candidate;
-        }
-        const size_t nextIndex = pending.size();
-        pending.push_back(PendingTable{table.ownerLineId, table.columnCount});
-        if (!pendingIndices.emplace(table.ownerLineId, nextIndex).second) {
-            pending.back().invalid = true;
-        }
-        return &pending.back();
-    };
-
-    const std::optional<std::vector<RenderLineStore::SnapshotEntry>> renderEntries =
-        g_lineCache.SnapshotEntries();
-    if (!renderEntries.has_value()) return false;
-    for (const RenderLineStore::SnapshotEntry& entry : *renderEntries) {
-        if (!entry.cache) return false;
-        const LineCache& cache = *entry.cache;
-        if (!cache.table.active()) continue;
-        PendingTable* table = findOrCreate(cache.table);
-        if (!table || table->columnCount == 0 || table->columnCount > 256) {
-            if (table) table->invalid = true;
-            continue;
-        }
-        // A table's visual origin belongs to its first content row, not to
-        // the Markdown delimiter. Publishing it alongside the column layout
-        // avoids per-row remeasurement in WM_PAINT and makes every border and
-        // cell share the exact same X coordinate.
-        if (!table->hasContentRowIndent && cache.table.role != TableRenderLineRole::Divider) {
-            const int indentChars = ResolveLineIndent(cache);
-            if (indentChars < 0 || indentChars > std::numeric_limits<int>::max() / spaceWidth) {
-                table->invalid = true;
-                continue;
-            }
-            table->leftIndentPx = indentChars * spaceWidth;
-            table->hasContentRowIndent = true;
-        }
-
-        std::vector<int64_t> cellWidths(table->columnCount, 0);
-        for (const Segment& seg : cache.segments) {
-            if (seg.tableColumn < 0) continue;
-            const size_t column = static_cast<size_t>(seg.tableColumn);
-            if (column >= table->columnCount) {
-                table->invalid = true;
-                break;
-            }
-            const int contentWidth = MeasureRenderedSegmentWidth(
-                hdc, fonts, cache, seg, baseFontHeight, nullptr, nullptr);
-            const int width = SegmentFlowAdvanceWidth(cache, seg, baseFontHeight, contentWidth);
-            if (width < 0 || cellWidths[column] > std::numeric_limits<int>::max() - width) {
-                table->invalid = true;
-                break;
-            }
-            cellWidths[column] += width;
-        }
-        if (table->invalid) continue;
-        for (size_t column = 0; column < cellWidths.size(); ++column) {
-            table->cellMeasures.push_back(note::NoteTableColumnMeasure{
-                column, static_cast<int>(cellWidths[column])});
-        }
-    }
-
-    TableRenderLayoutCache next;
-    next.sourceIdentity = sourceIdentity;
-    next.baseFont = fonts.baseFont;
-    next.baseFontHeight = baseFontHeight;
-    next.spaceWidth = spaceWidth;
-    next.dpi = dpi;
-    next.entries.reserve(pending.size());
-    next.entryIndices.reserve(pending.size());
-    const int cappedSpaceWidth = std::min(
-        std::numeric_limits<int>::max() / 4, std::max(1, spaceWidth));
-    const int minimumCellWidth = cappedSpaceWidth * 4;
-    const int cellPadding = std::clamp((spaceWidth + 1) / 2, 3, 24);
-    next.layoutsValid = true;
-    for (const PendingTable& table : pending) {
-        note::NoteTableLayout layout;
-        if (!table.invalid && table.hasContentRowIndent) {
-            note::NoteTableLayoutInput input;
-            input.column_count = table.columnCount;
-            input.minimum_content_width_px = minimumCellWidth;
-            input.cell_horizontal_padding_px = cellPadding;
-            input.border_width_px = 1;
-            input.cell_measures = table.cellMeasures;
-            layout = note::ResolveNoteTableLayout(input);
-        }
-        const size_t entryIndex = next.entries.size();
-        const bool inserted = next.entryIndices.emplace(table.ownerLineId, entryIndex).second;
-        if (!inserted || !layout.valid) next.layoutsValid = false;
-        next.entries.push_back(TableRenderLayoutEntry{
-            table.ownerLineId, std::move(layout), table.leftIndentPx});
-    }
-    if (!next.entries.empty() && next.layoutsValid) {
-        // Verify all entries once before publish. WM_PAINT only reads this
-        // cached result and never walks the table collection.
-        next.layoutsValid = std::all_of(next.entries.begin(), next.entries.end(),
-                                        [](const TableRenderLayoutEntry& entry) {
-                                            return entry.layout.valid;
-                                        });
-    }
-    g_tableRenderLayoutCache = std::move(next);
-    return g_tableRenderLayoutCache.layoutsValid;
+    const auto metrics = CurrentTableRenderMetrics(fonts, dpi);
+    const RenderedSegmentMeasureContext context{hdc, fonts, metrics.baseFontHeight};
+    return g_tableRenderLayoutCache.Rebuild(
+        metrics, g_lineCache, {&context, MeasureTableSegmentAdvance}, ResolveLineIndent);
 }
 
 static bool EnsureTableRenderLayouts(HWND hWnd,
                                      HDC hdc,
-                                     MarkupFontProvider& fonts,
+                                     note_view::MarkupFontProvider& fonts,
                                      int dpi,
                                      TableRenderLayoutReadPolicy policy) {
     if (!hWnd || !hdc || !fonts.baseFont) return false;
@@ -3807,116 +2770,17 @@ static bool EnsureTableRenderLayouts(HWND hWnd,
         policy != TableRenderLayoutReadPolicy::ReuseCommittedSnapshotForUnrelatedPendingEdit) {
         return false;
     }
-    int spaceWidth = fonts.spaceWidth;
-    if (spaceWidth <= 0) spaceWidth = fonts.baseMetrics.tmAveCharWidth;
-    if (spaceWidth <= 0) spaceWidth = 1;
-    return g_tableRenderLayoutCache.Matches(
-               g_noteRenderSnapshot.sourceIdentity,
-               fonts.baseFont,
-               std::max(1, static_cast<int>(fonts.baseMetrics.tmHeight)),
-               spaceWidth,
-               std::max(1, dpi)) &&
-        g_tableRenderLayoutCache.layoutsValid;
-}
-
-static note::NoteTableCellAlignment ResolveTableCellAlignment(
-    note::TableCellAlign alignment) noexcept {
-    switch (alignment) {
-    case note::TableCellAlign::Center:
-        return note::NoteTableCellAlignment::Center;
-    case note::TableCellAlign::Right:
-        return note::NoteTableCellAlignment::Right;
-    case note::TableCellAlign::Left:
-    case note::TableCellAlign::Default:
-    default:
-        return note::NoteTableCellAlignment::Left;
-    }
+    return g_tableRenderLayoutCache.ReadyFor(CurrentTableRenderMetrics(fonts, dpi));
 }
 
 static bool BuildTableRenderRowGeometry(HDC hdc,
-                                        MarkupFontProvider& fonts,
+                                        note_view::MarkupFontProvider& fonts,
                                         const LineCache& cache,
                                         int baseFontHeight,
                                         TableRenderRowGeometry* out) {
-    if (!hdc || !out || !cache.table.active()) {
-        return false;
-    }
-    const TableRenderLayoutEntry* table = FindTableRenderLayout(cache.table.ownerLineId);
-    if (!table || !table->layout.valid) return false;
-
-    TableRenderRowGeometry next;
-    next.table = table;
-    next.prior_content_widths_px.assign(cache.segments.size(), 0);
-    next.content_widths_px.assign(table->layout.columns.size(), 0);
-    for (size_t index = 0; index < cache.segments.size(); ++index) {
-        const Segment& candidate = cache.segments[index];
-        if (candidate.text.empty()) continue;
-        if (candidate.tableColumn < 0) return false;
-        const size_t columnIndex = static_cast<size_t>(candidate.tableColumn);
-        if (columnIndex >= next.content_widths_px.size()) return false;
-        const int contentWidth = MeasureRenderedSegmentWidth(
-            hdc, fonts, cache, candidate, baseFontHeight, nullptr, nullptr);
-        const int width = SegmentFlowAdvanceWidth(cache, candidate, baseFontHeight, contentWidth);
-        if (width < 0 ||
-            next.content_widths_px[columnIndex] > std::numeric_limits<int>::max() - width) {
-            return false;
-        }
-        next.prior_content_widths_px[index] = next.content_widths_px[columnIndex];
-        next.content_widths_px[columnIndex] += width;
-    }
-    *out = std::move(next);
-    return true;
-}
-
-static bool ResolveTableSegmentX(const TableRenderRowGeometry& geometry,
-                                 const LineCache& cache,
-                                 size_t segmentIndex,
-                                 int tableLeftX,
-                                 int* outX) {
-    if (!outX || !geometry.table || segmentIndex >= cache.segments.size() ||
-        segmentIndex >= geometry.prior_content_widths_px.size() ||
-        !cache.table.active()) {
-        return false;
-    }
-    const Segment& segment = cache.segments[segmentIndex];
-    if (segment.tableColumn < 0) return false;
-    const size_t columnIndex = static_cast<size_t>(segment.tableColumn);
-    if (!geometry.table->layout.valid || columnIndex >= geometry.table->layout.columns.size() ||
-        columnIndex >= geometry.content_widths_px.size()) {
-        return false;
-    }
-    const note::NoteTableColumnLayout& column = geometry.table->layout.columns[columnIndex];
-    const int contentOffset = note::ResolveNoteTableCellContentOffset(
-        column, geometry.content_widths_px[columnIndex],
-        ResolveTableCellAlignment(segment.tableCellAlign));
-    const int64_t x = static_cast<int64_t>(tableLeftX) + column.content_x_px +
-        contentOffset + geometry.prior_content_widths_px[segmentIndex];
-    if (x < std::numeric_limits<int>::min() || x > std::numeric_limits<int>::max()) return false;
-    *outX = static_cast<int>(x);
-    return true;
-}
-
-static int MeasureAnchoredRunWidth(HDC hdc,
-                                   MarkupFontProvider& fonts,
-                                   const LineCache& cache,
-                                   size_t startIndex,
-                                   int baseFontHeight) {
-    if (startIndex >= cache.segments.size()) return 0;
-    const Segment& first = cache.segments[startIndex];
-    if (!SegmentUsesAnchoredLayout(first)) return 0;
-    int width = 0;
-    for (size_t i = startIndex; i < cache.segments.size(); ++i) {
-        const Segment& seg = cache.segments[i];
-        if (!SameAnchoredLayout(first, seg)) break;
-        const int contentWidth = MeasureRenderedSegmentWidth(
-            hdc, fonts, cache, seg, baseFontHeight, nullptr, nullptr);
-        const int flowWidth = SegmentFlowAdvanceWidth(cache, seg, baseFontHeight, contentWidth);
-        if (width > std::numeric_limits<int>::max() - flowWidth) {
-            return std::numeric_limits<int>::max();
-        }
-        width += flowWidth;
-    }
-    return width;
+    if (!hdc) return false;
+    const RenderedSegmentMeasureContext context{hdc, fonts, baseFontHeight};
+    return g_tableRenderLayoutCache.BuildRowGeometry(cache, {&context, MeasureTableSegmentAdvance}, out);
 }
 
 static int MeasureRenderedContentRightPx(HWND hWnd, HDC hdc) {
@@ -3926,7 +2790,7 @@ static int MeasureRenderedContentRightPx(HWND hWnd, HDC hdc) {
     if (!NoteLayoutFrameMatchesRenderSnapshot(layoutFrame)) return 0;
     const int anchorScrollX = NoteLayoutFrameAnchorScrollX(layoutFrame, hWnd);
 
-    MarkupFontProvider fonts;
+    note_view::MarkupFontProvider fonts;
     fonts.Initialize(hdc, GetActiveNoteFont());
     if (!fonts.baseFont) return 0;
     // Table columns are measured while the committed canvas extent is being
@@ -3934,7 +2798,7 @@ static int MeasureRenderedContentRightPx(HWND hWnd, HDC hdc) {
     // this snapshot-local cache; it never scans all logical lines for tables.
     if (!RebuildTableRenderLayouts(hWnd, hdc, fonts, layoutFrame.dpi)) return 0;
 
-    int maxRight = 0;
+    std::int64_t maxRight = 0;
     const int clientW = layoutFrame.clientWidthPx;
     const bool renderActive = layoutFrame.renderActive;
     int lineCount = renderActive ? static_cast<int>(g_lineCache.size()) : NoteLineCount();
@@ -3953,10 +2817,10 @@ static int MeasureRenderedContentRightPx(HWND hWnd, HDC hdc) {
             RenderedLinePlacement linePlacement;
             if (BuildRenderedSegmentPlacements(hWnd, hdc, line,
                                                &linePlacement, &placementScratch, &fonts)) {
-                int lineRight = linePlacement.flow_end_x;
+                std::int64_t lineRight = linePlacement.flow_end_x;
                 for (const RenderedSegmentPlacement& placement : placementScratch) {
-                    lineRight = std::max(lineRight,
-                                         placement.x + std::max(0, placement.width));
+                    lineRight = std::max(lineRight, static_cast<std::int64_t>(placement.x) +
+                                                   std::max(0, placement.width));
                 }
                 // Placement X is a client coordinate. Convert once to the
                 // canvas coordinate expected by g_noteRenderedContentRightPx.
@@ -3975,7 +2839,7 @@ static int MeasureRenderedContentRightPx(HWND hWnd, HDC hdc) {
             LRESULT lineStartRes = SendMessageW(hWnd, EM_LINEINDEX, static_cast<WPARAM>(line), 0);
             if (lineStartRes < 0) continue;
             POINT linePos{};
-            if (!GetCharPos(hWnd, static_cast<size_t>(lineStartRes), &linePos)) continue;
+            if (!note_view::GetCharPos(hWnd, static_cast<size_t>(lineStartRes), &linePos)) continue;
             lineBaseX = anchorScrollX + linePos.x;
         }
         // In render mode the active editing/selection line can switch to its raw
@@ -3983,36 +2847,27 @@ static int MeasureRenderedContentRightPx(HWND hWnd, HDC hdc) {
         // (for example, due to markup tokens), so the canvas must use the width
         // of the representation that is actually on screen.
         const int lineWidth = rawLineVisible
-            ? MeasureStyledSegmentTextWidth(hdc, fonts, cache.rawLine, false, false, 0, nullptr, nullptr)
+            ? note_view::MeasureStyledSegmentTextWidth(hdc, fonts, cache.rawLine, false, false, 0, nullptr, nullptr)
             // In render mode the cache is the source of truth for hard lines. Depending on when
             // RichEdit has recomputed its format rectangle, EM_LINEINDEX/GetCharPos can still reflect
             // a stale soft-wrapped layout; measuring from g_lineCache avoids a too-small first width.
             : MeasureRenderedLineVisualWidth(hdc, fonts, cache);
-        int flowRight = lineBaseX + lineWidth;
+        const auto flowRight = static_cast<std::int64_t>(lineBaseX) + lineWidth;
         maxRight = std::max(maxRight, flowRight);
 
         if (rawLineVisible) continue;
         const int baseFontHeight = std::max<int>(1, static_cast<int>(fonts.baseMetrics.tmHeight));
+        const RenderedSegmentMeasureContext context{hdc, fonts, baseFontHeight};
+        const note_view::SegmentLayoutMeasurement measure{&context, MeasureSegmentContent, AlignSegmentFirstGlyph};
+        const note_view::SegmentLayoutMetrics metrics{baseFontHeight, fonts.spaceWidth, clientW, anchorScrollX,
+                                                      std::max(4, MulDiv(6, layoutFrame.dpi, 96))};
         for (size_t segIndex = 0; segIndex < cache.segments.size(); ++segIndex) {
             const auto& seg = cache.segments[segIndex];
-            if (!SegmentUsesAnchoredLayout(seg) || seg.text.empty()) continue;
-            int anchoredRunWidth = MeasureAnchoredRunWidth(hdc, fonts, cache, segIndex, baseFontHeight);
-            int segBaseX = ComputeAnchoredRunStartX(hWnd, clientW, anchorScrollX, seg.style.anchor,
-                                                    seg.style.anchorOffsetChars * fonts.spaceWidth, anchoredRunWidth);
-            int prefix = 0;
-            for (size_t prev = segIndex; prev > 0; --prev) {
-                const auto& prevSeg = cache.segments[prev - 1];
-                if (!SameAnchoredLayout(prevSeg, seg)) break;
-                if (prevSeg.text.empty()) continue;
-                const int previousContentWidth = MeasureRenderedSegmentWidth(
-                    hdc, fonts, cache, prevSeg, baseFontHeight, nullptr, nullptr);
-                prefix += SegmentFlowAdvanceWidth(
-                    cache, prevSeg, baseFontHeight, previousContentWidth);
-            }
-            const int contentWidth = MeasureRenderedSegmentWidth(
-                hdc, fonts, cache, seg, baseFontHeight, nullptr, nullptr);
-            const int flowWidth = SegmentFlowAdvanceWidth(cache, seg, baseFontHeight, contentWidth);
-            int anchoredRight = anchorScrollX + segBaseX + prefix + flowWidth;
+            if (!note_view::SegmentUsesAnchoredLayout(seg) || seg.text.empty()) continue;
+            const int segBaseX = note_view::ResolveAnchoredSegmentX(cache, segIndex, metrics, measure);
+            const int contentWidth = MeasureSegmentContent(&context, cache, seg);
+            const int flowWidth = note_view::SegmentFlowAdvanceWidth(cache, seg, baseFontHeight, contentWidth);
+            const auto anchoredRight = static_cast<std::int64_t>(anchorScrollX) + segBaseX + flowWidth;
             maxRight = std::max(maxRight, anchoredRight);
         }
     }
@@ -4021,10 +2876,8 @@ static int MeasureRenderedContentRightPx(HWND hWnd, HDC hdc) {
         const int visualSafetyPad = std::max(4, baseFontHeight / 4);
         maxRight += visualSafetyPad;
     }
-    return maxRight;
+    return static_cast<int>(std::min<std::int64_t>(maxRight, std::numeric_limits<int>::max()));
 }
-
-static std::wstring ExpandNoteTabsForDisplay(std::wstring_view text);
 
 // This is deliberately a single RichEdit line read. During ordinary input the
 // editor-to-TextCore binding has already proven the current root; measuring a
@@ -4091,7 +2944,7 @@ void ExpandNoteRenderCanvasForPendingEdit(HWND hWnd) {
     }
 
     POINT linePos{};
-    if (!GetCharPos(hWnd, lineStart, &linePos)) return;
+    if (!note_view::GetCharPos(hWnd, lineStart, &linePos)) return;
 
     HDC hdc = GetDC(hWnd);
     if (!hdc) return;
@@ -4104,7 +2957,7 @@ void ExpandNoteRenderCanvasForPendingEdit(HWND hWnd) {
         std::wstring expandedTabs;
         std::wstring_view displayLine = rawLineView;
         if (rawLineView.find(L'\t') != std::wstring_view::npos) {
-            expandedTabs = ExpandNoteTabsForDisplay(rawLineView);
+            expandedTabs = note_view::ExpandNoteTabsForDisplay(rawLineView);
             displayLine = expandedTabs;
         }
         GetTextExtentPoint32W(hdc, displayLine.data(), static_cast<int>(displayLine.size()), &rawSize);
@@ -4148,7 +3001,7 @@ static int MeasureRenderedContentBottomPx(HWND hWnd, HDC hdc) {
     POINT scroll{};
     QueryEditScrollPos(hWnd, &scroll);
 
-    MarkupFontProvider fonts;
+    note_view::MarkupFontProvider fonts;
     fonts.Initialize(hdc, GetActiveNoteFont());
     if (!fonts.baseFont) return 0;
 
@@ -4180,14 +3033,14 @@ static int MeasureRenderedContentBottomPx(HWND hWnd, HDC hdc) {
         } else {
             LRESULT lineStartRes = SendMessageW(hWnd, EM_LINEINDEX, static_cast<WPARAM>(line), 0);
             if (lineStartRes < 0) continue;
-            if (!GetCharPos(hWnd, static_cast<size_t>(lineStartRes), &linePos)) continue;
+            if (!note_view::GetCharPos(hWnd, static_cast<size_t>(lineStartRes), &linePos)) continue;
 
             lineY = linePos.y;
             if (line + 1 < lineCount) {
                 LRESULT nextIdxRes = SendMessageW(hWnd, EM_LINEINDEX, static_cast<WPARAM>(line + 1), 0);
                 if (nextIdxRes >= 0) {
                     POINT nextPos{};
-                    if (GetCharPos(hWnd, static_cast<size_t>(nextIdxRes), &nextPos) && nextPos.y > lineY) {
+                    if (note_view::GetCharPos(hWnd, static_cast<size_t>(nextIdxRes), &nextPos) && nextPos.y > lineY) {
                         lineHeight = nextPos.y - lineY;
                     }
                 }
@@ -4383,7 +3236,7 @@ static std::optional<std::wstring> LinkIdAtCharIndex(HWND hWnd, size_t idx) {
 
 static std::optional<size_t> HitTestNativeNoteRawPosition(HWND hWnd, int clientX, int clientY) {
     if (!hWnd) return std::nullopt;
-    if (IsRichEditControl(hWnd)) {
+    if (note_view::IsRichEditControl(hWnd)) {
         POINTL point{clientX, clientY};
         const LRESULT result = SendMessageW(
             hWnd, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&point));

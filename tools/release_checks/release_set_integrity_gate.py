@@ -232,7 +232,11 @@ def parse_build_info(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         parts = line.split("\t")
-        if len(parts) >= 2:
+        if parts[0] == "ui_automation":
+            # A release must carry exactly one explicit profile. Treat an
+            # ambiguous or malformed declaration as an unsupported profile.
+            values["ui_automation"] = parts[1] if len(parts) == 2 and "ui_automation" not in values else ""
+        elif len(parts) >= 2:
             values[parts[0] if parts[0] != "artifact" else f"artifact:{parts[1]}"] = parts[-1]
     return values
 
@@ -299,6 +303,8 @@ def validate_release_metadata(release_set: Path, components: dict[str, object], 
             errors.append(f"{label}: application build-info version does not match release-set app_version")
         if fields.get("edition") != expected_edition:
             errors.append(f"{label}: application build-info edition is not {expected_edition}")
+        if fields.get("ui_automation") != "0":
+            errors.append(f"{label}: release requires an application build with UI automation explicitly disabled")
         if fields.get("locale") != locale:
             errors.append(f"{label}: application build-info locale does not match release-set locale")
         executable = release_dir / "pdf_note_workspace.exe"

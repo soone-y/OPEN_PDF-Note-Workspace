@@ -78,3 +78,7 @@ SilentDialogResult ShowSilentDialog(HWND owner, const SilentDialogOptions& optio
 void ShowSilentMessageDialog(HWND owner, const std::wstring& title, const std::wstring& message,
                              SoftNoticeKind kind = SoftNoticeKind::Info,
                              const std::vector<SilentDialogPath>& paths = {});
+
+// Startup and configuration warnings remain observable during UI automation.
+void ShowConfigurationMessage(HWND owner, const std::wstring& title, const std::wstring& message,
+                              SoftNoticeKind kind);

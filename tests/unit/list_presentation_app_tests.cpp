@@ -8,6 +8,7 @@
 #include "ui/core/main_window_api.h"
 #include "ui/layout.h"
 #include "workspace/list_label_batch.h"
+#include "workspace/temp_external_lectures.h"
 #include "workspace/workspace_tree.h"
 #include "workspace/workspace_actions.h"
 #include <algorithm>
@@ -84,12 +85,14 @@ static void CheckLabels(const std::filesystem::path& lecture, const std::filesys
     assert(lectureLabels == std::vector<std::wstring>({L"lecture [workspace]", L"LECTURE [other]", L"lecture [third]"}));
     for (size_t i = 0; i < lectures.size(); ++i)
         assert(lectureLabels[i] == LectureDisplayLabelForPath(lectures[i], lectures));
-    const auto savedExternal = g_tempExternalLectures;
-    g_tempExternalLectures.push_back({lectures.front()});
+    const auto savedExternal = temp_external_lectures::Current();
+    auto external = savedExternal;
+    external.push_back({lectures.front()});
+    temp_external_lectures::Publish(std::move(external));
     const auto externalLabels = LectureDisplayLabelsForPaths(lectures);
     for (size_t i = 0; i < lectures.size(); ++i)
         assert(externalLabels[i] == LectureDisplayLabelForPath(lectures[i], lectures));
-    g_tempExternalLectures = savedExternal;
+    temp_external_lectures::Publish(savedExternal);
     const std::vector<SessionEntry> sessions{{L"資料", session.wstring()},
         {L"資料", (root / L"other/session").wstring()}, {L"", lecture.wstring()}};
     const auto sessionLabels = SessionDisplayLabelsForEntries(sessions, lecture.wstring());
@@ -195,8 +198,7 @@ static void CheckPaint(HWND list, int openIndex) {
         std::chrono::steady_clock::now() - begin).count() << '\n';
 }
 
-static void CheckEmptyListPixels(const std::filesystem::path& session) {
-    const HWND list = g_hPdfList;
+static void CheckEmptyListPixels(HWND list) {
     RECT before{}; assert(GetWindowRect(list, &before));
     MapWindowPoints(nullptr, GetParent(list), reinterpret_cast<POINT*>(&before), 2);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
@@ -256,10 +258,6 @@ static void CheckEmptyListPixels(const std::filesystem::path& session) {
     }
     assert(SetWindowPos(list, nullptr, before.left, before.top, before.right - before.left, before.bottom - before.top,
         SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW));
-    std::wstring pdf, note;
-    LoadFiles({L"session0", session.wstring()}, pdf, note);
-    SyncLeftPaneSelection();
-    std::cout << "List blank-area PASS: native print-client background and buffered paint at 3 heights; selected row and text preserved.\n";
 }
 
 static void CheckListScroll() {
@@ -709,7 +707,12 @@ static void CALLBACK CheckApp(HWND, UINT, UINT_PTR, DWORD) {
         std::chrono::steady_clock::now() - start).count() << '\n';
     CheckLabelCost();
     CheckLayout();
-    CheckEmptyListPixels(session);
+    CheckEmptyListPixels(g_hPdfList);
+    CheckEmptyListPixels(g_hAnnotList);
+    LoadFiles({L"session0", session.wstring()}, pdf, note);
+    SyncLeftPaneSelection();
+    RefreshAnnotPanel();
+    std::cout << "List blank-area PASS: PDF and annotation lists at 3 heights; blank background, selected row and text preserved.\n";
     CheckListScroll();
 
     g_pdf.path = g_pdfFiles.back().path;

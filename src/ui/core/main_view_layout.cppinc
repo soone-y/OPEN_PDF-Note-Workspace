@@ -59,6 +59,24 @@ static void InstallAnnotOptionCycleCombo(HWND combo) {
     SetWindowSubclass(combo, AnnotOptionCycleComboProc, 2, 0);
 }
 
+static LRESULT CALLBACK AnnotListPaintProc(HWND list, UINT msg, WPARAM wParam, LPARAM lParam,
+                                         UINT_PTR subclassId, DWORD_PTR) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PRINTCLIENT:
+        ui::EraseListBoxPrintBackground(list, reinterpret_cast<HDC>(wParam), lParam, g_theme.panelBg);
+        break;
+    case WM_PAINT:
+        if (ui::PaintBufferedListBox(list, g_theme.panelBg)) return 0;
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(list, AnnotListPaintProc, subclassId);
+        break;
+    }
+    return DefSubclassProc(list, msg, wParam, lParam);
+}
+
 static BOOL CALLBACK ApplyToolbarChildUIFont(HWND child, LPARAM) {
     // The toolbar may grow new controls as annotation tools evolve.  Keep this
     // centralized pass as the safe fallback when an individual creation site
@@ -193,6 +211,9 @@ static void CreateChildren(HWND hWnd) {
                       reinterpret_cast<DWORD_PTR>(&s_sessionListDblClick));
     SetWindowSubclass(g_hPdfList, PdfNoteListProc, 3, reinterpret_cast<DWORD_PTR>(&s_pdfListClick));
     SetWindowSubclass(g_hNoteList, PdfNoteListProc, 4, reinterpret_cast<DWORD_PTR>(&s_noteListClick));
+    if (g_hAnnotList && !SetWindowSubclass(g_hAnnotList, AnnotListPaintProc, 1, 0)) {
+        preview_trace::Append(L"AnnotListPaint", L"subclass installation failed; native paint retained");
+    }
     for (const HWND list : {g_hLectureList, g_hSessionList, g_hPdfList, g_hNoteList, g_hAnnotList}) {
         if (!ui::InstallListBoxScroll(list))
             preview_trace::Append(L"ListBoxScroll", L"subclass installation failed; native scrolling retained");
@@ -449,204 +470,10 @@ static void CreateChildren(HWND hWnd) {
                  g_config.panMouseWheelZoom ? BST_CHECKED : BST_UNCHECKED, 0);
     SyncToolbarFontSizeCombo();
 
-    // Single "width" option; values are tool-specific, but the UI control is shared.
-    g_hComboWidth = CreateWindowExW(0, L"COMBOBOX", L"",
-                                   WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                   0, 0, 130, 200, g_hPdfToolbar,
-                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_WIDTH)),
-                                   g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboWidth, g_hPdfView);
-    if (g_hComboWidth) {
-        auto add = [&](const wchar_t* label, int pt10) {
-            double pt = static_cast<double>(pt10) / 10.0;
-            std::wstring s = std::wstring(label) + L" (" + FormatSig2(pt) + L"pt)";
-            int idx = static_cast<int>(SendMessageW(g_hComboWidth, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str())));
-            if (idx >= 0) SendMessageW(g_hComboWidth, CB_SETITEMDATA, idx, static_cast<LPARAM>(pt10));
-        };
-        // Default set (line/freehand). Marker-free will swap options when selected.
-        add(localization::Text(L"ui.layout.pen_width_thin").c_str(), 15);
-        add(localization::Text(L"ui.layout.pen_width_medium").c_str(), 25);
-        add(localization::Text(L"ui.layout.pen_width_thick").c_str(), 40);
-        SendMessageW(g_hComboWidth, CB_SETCURSEL, 1, 0);
-    }
-
-    g_hComboMarkerAlpha = CreateWindowExW(0, L"COMBOBOX", L"",
-                                          WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                          0, 0, 120, 200, g_hPdfToolbar,
-                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_MARKER_ALPHA)),
-                                          g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboMarkerAlpha, g_hPdfView);
-    if (g_hComboMarkerAlpha) {
-        auto add = [&](const wchar_t* label, double alpha) {
-            int permille = static_cast<int>(std::llround(alpha * 1000.0));
-            int pct = static_cast<int>(std::llround(alpha * 100.0));
-            std::wstring s = std::wstring(label) + L" (" + std::to_wstring(pct) + L"%)";
-            int idx = static_cast<int>(SendMessageW(g_hComboMarkerAlpha, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str())));
-            if (idx >= 0) SendMessageW(g_hComboMarkerAlpha, CB_SETITEMDATA, idx, static_cast<LPARAM>(permille));
-        };
-        const std::array<std::wstring, 4> labels = {
-            localization::Text(L"ui.layout.opacity_light"), localization::Text(L"ui.layout.opacity_normal"),
-            localization::Text(L"ui.layout.opacity_dark"), localization::Text(L"ui.layout.opacity_maximum")
-        };
-        const int count = ToolAlphaOptionCountForMode(ToolMode::MarkerText);
-        for (int i = 0; i < count; ++i) {
-            add(labels[std::min(i, 3)].c_str(), ToolAlphaOptionValueForMode(ToolMode::MarkerText, i));
-        }
-        SendMessageW(g_hComboMarkerAlpha, CB_SETCURSEL, 1, 0);
-    }
-
-    g_hComboAnnotMethod = CreateWindowExW(0, L"COMBOBOX", L"",
-                                          WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                          0, 0, 140, 220, g_hPdfToolbar,
-                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_ANNOT_METHOD)),
-                                          g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboAnnotMethod, g_hPdfView);
-
-    g_hComboShapeGeometry = CreateWindowExW(0, L"COMBOBOX", L"",
-                                             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                             0, 0, 140, 220, g_hPdfToolbar,
-                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_SHAPE_GEOMETRY)),
-                                             g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboShapeGeometry, g_hPdfView);
-
-    g_hComboFreehandCorrection = CreateWindowExW(0, L"COMBOBOX", L"",
-                                                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                                 0, 0, 140, 180, g_hPdfToolbar,
-                                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_FREEHAND_CORRECTION)),
-                                                 g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboFreehandCorrection, g_hPdfView);
-
-    g_hComboMarkerTextStyle = CreateWindowExW(0, L"COMBOBOX", L"",
-                                              WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                              0, 0, 140, 160, g_hPdfToolbar,
-                                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_MARKER_TEXT_STYLE)),
-                                              g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboMarkerTextStyle, g_hPdfView);
-    if (g_hComboMarkerTextStyle) {
-        auto add = [&](const wchar_t* label, int value) {
-            int idx = static_cast<int>(SendMessageW(g_hComboMarkerTextStyle, CB_ADDSTRING, 0,
-                                                    reinterpret_cast<LPARAM>(label)));
-            if (idx >= 0) {
-                SendMessageW(g_hComboMarkerTextStyle, CB_SETITEMDATA, idx, static_cast<LPARAM>(value));
-            }
-        };
-        add(localization::Text(L"ui.layout.016c62381789").c_str(), 0);
-        add(localization::Text(L"ui.layout.e01dcc32ec8c").c_str(), 1);
-        SendMessageW(g_hComboMarkerTextStyle, CB_SETCURSEL, g_markerTextUnderline ? 1 : 0, 0);
-    }
-
-    g_hComboLineDashStyle = CreateWindowExW(0, L"COMBOBOX", L"",
-                                            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                            0, 0, 120, 160, g_hPdfToolbar,
-                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_LINE_DASH_STYLE)),
-                                            g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboLineDashStyle, g_hPdfView);
-    ui::PopulateLineStyleOptions(g_hComboLineDashStyle,false);
-    (void)ui::SyncLineStyleOption(g_hComboLineDashStyle,
-        g_lineDashStyle==L"dash" ? ShapeLineStyle::Dashed : ShapeLineStyle::Solid,false);
-
-    g_hComboShapeKind = CreateWindowExW(0, L"COMBOBOX", L"",
-                                        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                        0, 0, 140, 220, g_hPdfToolbar,
-                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_SHAPE_KIND)),
-                                        g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboShapeKind, g_hPdfView);
-    if (g_hComboShapeKind) {
-        auto add = [&](const wchar_t* label, ShapeKind kind) {
-            int idx = static_cast<int>(SendMessageW(g_hComboShapeKind, CB_ADDSTRING, 0,
-                                                    reinterpret_cast<LPARAM>(label)));
-            if (idx >= 0) {
-                SendMessageW(g_hComboShapeKind, CB_SETITEMDATA, idx, static_cast<LPARAM>(kind));
-            }
-        };
-        add(localization::Text(L"ui.layout.60bceaee61a7").c_str(), ShapeKind::Circle);
-        add(localization::Text(L"ui.layout.3526a0625382").c_str(), ShapeKind::Ellipse);
-        add(localization::Text(L"shape.arc.label").c_str(), ShapeKind::Arc);
-        add(localization::Text(L"shape.star.label").c_str(), ShapeKind::Star);
-        add(localization::Text(L"ui.layout.06b65b92aa7f").c_str(), ShapeKind::Square);
-        add(localization::Text(L"ui.layout.9117e6d6ff5f").c_str(), ShapeKind::Rectangle);
-        add(localization::Text(L"ui.layout.55914cda2140").c_str(), ShapeKind::Diamond);
-        add(localization::Text(L"ui.layout.b6ccd52bc893").c_str(), ShapeKind::Triangle);
-        add(localization::Text(L"ui.layout.99317e85b5db").c_str(), ShapeKind::EquilateralTriangle);
-        int want = static_cast<int>(g_shapeKind);
-        int count = static_cast<int>(SendMessageW(g_hComboShapeKind, CB_GETCOUNT, 0, 0));
-        for (int i = 0; i < count; ++i) {
-            int data = static_cast<int>(SendMessageW(g_hComboShapeKind, CB_GETITEMDATA, i, 0));
-            if (data == want) {
-                SendMessageW(g_hComboShapeKind, CB_SETCURSEL, i, 0);
-                break;
-            }
-        }
-    }
-
-    g_hComboShapeDrawMode = CreateWindowExW(0, L"COMBOBOX", L"",
-                                            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                            0, 0, 140, 160, g_hPdfToolbar,
-                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_SHAPE_DRAW_MODE)),
-                                            g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboShapeDrawMode, g_hPdfView);
-    if (g_hComboShapeDrawMode) {
-        auto add = [&](const wchar_t* label, ShapeDrawMode mode) {
-            int idx = static_cast<int>(SendMessageW(g_hComboShapeDrawMode, CB_ADDSTRING, 0,
-                                                    reinterpret_cast<LPARAM>(label)));
-            if (idx >= 0) {
-                SendMessageW(g_hComboShapeDrawMode, CB_SETITEMDATA, idx, static_cast<LPARAM>(mode));
-            }
-        };
-        add(localization::Text(L"ui.layout.9d960f334669").c_str(), ShapeDrawMode::Fill);
-        add(localization::Text(L"ui.layout.645bb2dffd79").c_str(), ShapeDrawMode::Outline);
-        add(localization::Text(L"shape.star.line").c_str(), ShapeDrawMode::Line);
-        int want = static_cast<int>(g_shapeDrawMode);
-        int count = static_cast<int>(SendMessageW(g_hComboShapeDrawMode, CB_GETCOUNT, 0, 0));
-        for (int i = 0; i < count; ++i) {
-            int data = static_cast<int>(SendMessageW(g_hComboShapeDrawMode, CB_GETITEMDATA, i, 0));
-            if (data == want) {
-                SendMessageW(g_hComboShapeDrawMode, CB_SETCURSEL, i, 0);
-                break;
-            }
-        }
-    }
-
-    g_hRadioBlendNormal = CreateWindowExW(0, L"BUTTON", localization::Text(L"annotation.blend.normal").c_str(),
-        WS_CHILD | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 0,0,100,24,g_hPdfToolbar,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_BLEND_NORMAL)),g_hInst,nullptr);
-    g_hRadioBlendMultiply = CreateWindowExW(0, L"BUTTON", localization::Text(L"annotation.blend.multiply").c_str(),
-        WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON, 0,0,80,24,g_hPdfToolbar,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_BLEND_MULTIPLY)),g_hInst,nullptr);
-    SetUIFont(g_hRadioBlendNormal);SetUIFont(g_hRadioBlendMultiply);
-
-    g_hComboMagnifierShape = CreateWindowExW(0, L"COMBOBOX", L"",
-                                             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                             0, 0, 120, 200, g_hPdfToolbar,
-                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TOOL_MAGNIFIER_SHAPE)),
-                                             g_hInst, nullptr);
-    ui::GuardComboAgainstAccidentalChange(g_hComboMagnifierShape, g_hPdfView);
-    if (g_hComboMagnifierShape) {
-        const std::wstring circle = localization::Text(L"ui.layout.60bceaee61a7");
-        int idx = static_cast<int>(SendMessageW(g_hComboMagnifierShape, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(circle.c_str())));
-        if (idx >= 0) {
-            SendMessageW(g_hComboMagnifierShape, CB_SETITEMDATA, idx, static_cast<LPARAM>(MagnifierShape::Circle));
-        }
-        const std::wstring square = localization::Text(L"ui.layout.06b65b92aa7f");
-        idx = static_cast<int>(SendMessageW(g_hComboMagnifierShape, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(square.c_str())));
-        if (idx >= 0) {
-            SendMessageW(g_hComboMagnifierShape, CB_SETITEMDATA, idx, static_cast<LPARAM>(MagnifierShape::Square));
-        }
-        const std::wstring horizontal = localization::Text(L"settings.annot.magnifier_shape.horizontal");
-        idx = static_cast<int>(SendMessageW(g_hComboMagnifierShape, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(horizontal.c_str())));
-        if (idx >= 0) {
-            SendMessageW(g_hComboMagnifierShape, CB_SETITEMDATA, idx, static_cast<LPARAM>(MagnifierShape::Horizontal));
-        }
-        int want = static_cast<int>(g_magnifierShape);
-        int count = static_cast<int>(SendMessageW(g_hComboMagnifierShape, CB_GETCOUNT, 0, 0));
-        for (int i = 0; i < count; ++i) {
-            int data = static_cast<int>(SendMessageW(g_hComboMagnifierShape, CB_GETITEMDATA, i, 0));
-            if (data == want) {
-                SendMessageW(g_hComboMagnifierShape, CB_SETCURSEL, i, 0);
-                break;
-            }
-        }
-    }
+    ui::CreateAnnotationOptionControls(
+        g_hPdfToolbar, g_hPdfView, g_hInst,
+        {g_markerTextUnderline, g_lineDashStyle, g_shapeKind, g_shapeDrawMode, g_magnifierShape},
+        FormatSig2);
 
     InstallAnnotOptionCycleCombo(g_hComboFont);
     InstallAnnotOptionCycleCombo(g_hComboFontSize);
@@ -662,145 +489,8 @@ static void CreateChildren(HWND hWnd) {
     InstallAnnotOptionCycleCombo(g_hComboShapeDrawMode);
     InstallAnnotOptionCycleCombo(g_hComboMagnifierShape);
 
-    g_hChkShortcutHeading1 = CreateWindowExW(0, L"BUTTON",
-                                             localization::Text(L"ui.layout.d75e3e23e49d").c_str(),
-                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                             0, 0, 80, 24, hWnd,
-                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_HEADING1)),
-                                             g_hInst, nullptr);
-    g_hChkShortcutHeading2 = CreateWindowExW(0, L"BUTTON", L"▼",
-                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                             0, 0, 28, 24, hWnd,
-                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_HEADING2)),
-                                             g_hInst, nullptr);
-    g_hShortcutHeadingLevelLabel = CreateWindowExW(0, L"STATIC",
-                                                   std::to_wstring(std::clamp(g_noteShortcutHeadingLevel, 1, 6)).c_str(),
-                                                   WS_CHILD | WS_VISIBLE | SS_CENTER,
-                                                   0, 0, 28, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hBtnShortcutHeadingLevelUp = CreateWindowExW(0, L"BUTTON", L"▲",
-                                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                                   0, 0, 28, 24, hWnd,
-                                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_HEADING_LEVEL_UP)),
-                                                   g_hInst, nullptr);
-    g_hChkShortcutBack = CreateWindowExW(0, L"BUTTON", localization::Text(L"note.input_assist.background").c_str(),
-                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                         0, 0, 120, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hChkShortcutChar = CreateWindowExW(0, L"BUTTON", localization::Text(L"note.input_assist.text_color").c_str(),
-                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                         0, 0, 120, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hChkShortcutBold = CreateWindowExW(0, L"BUTTON", localization::Text(L"note.input_assist.bold").c_str(),
-                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                         0, 0, 60, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hChkShortcutItalic = CreateWindowExW(0, L"BUTTON", localization::Text(L"note.input_assist.italic").c_str(),
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                           0, 0, 60, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hChkShortcutStrike = CreateWindowExW(0, L"BUTTON", localization::Text(L"note.input_assist.strike").c_str(),
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                           0, 0, 60, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hChkShortcutUnderline = CreateWindowExW(0, L"BUTTON", localization::Text(L"note.input_assist.underline").c_str(),
-                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                              0, 0, 60, 24, hWnd, nullptr, g_hInst, nullptr);
-    {
-        const std::wstring label = localization::Text(L"ui.layout.de2c999771ea").c_str();
-        g_hChkShortcutLinkDecor = CreateWindowExW(0, L"BUTTON", label.c_str(),
-                                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                                  0, 0, 80, 24, hWnd, nullptr, g_hInst, nullptr);
-        if (g_hChkShortcutLinkDecor) {
-            SendMessageW(g_hChkShortcutLinkDecor, BM_SETCHECK, BST_CHECKED, 0);
-        }
-    }
-    g_hBtnShortcutBackPreview = CreateWindowExW(0, L"BUTTON", L"",
-                                                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                                 0, 0, 20, 20, hWnd,
-                                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_BACK_PREVIEW)),
-                                                 g_hInst, nullptr);
-    g_hBtnShortcutCharPreview = CreateWindowExW(0, L"BUTTON", L"",
-                                                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                                 0, 0, 20, 20, hWnd,
-                                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_CHAR_PREVIEW)),
-                                                 g_hInst, nullptr);
-    g_hBtnShortcutBackPalette = CreateWindowExW(0, L"BUTTON", L"...",
-                                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                                 0, 0, 32, 24, hWnd,
-                                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_BACK_PICKER)),
-                                                 g_hInst, nullptr);
-    g_hBtnShortcutCharPalette = CreateWindowExW(0, L"BUTTON", L"...",
-                                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                                 0, 0, 32, 24, hWnd,
-                                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_CHAR_PICKER)),
-                                                 g_hInst, nullptr);
-    g_hShortcutIndentLabel = CreateWindowExW(0, L"STATIC", localization::Text(L"ui.layout.d7555ac93b73").c_str(),
-                                             WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                             0, 0, 30, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hShortcutIndentEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER,
-                                              0, 0, 60, 24, hWnd, nullptr, g_hInst, nullptr);
-    if (g_hShortcutIndentEdit) {
-        const std::wstring cue = localization::Text(L"ui.layout.f34c91a92daf").c_str();
-        SendMessageW(g_hShortcutIndentEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
-    }
-    g_hShortcutMarginLabel = CreateWindowExW(0, L"STATIC", localization::Text(L"ui.layout.3b77684645ca").c_str(),
-                                             WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                             0, 0, 30, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hShortcutMarginEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_CENTER,
-                                            0, 0, 60, 24, hWnd, nullptr, g_hInst, nullptr);
-    if (g_hShortcutMarginEdit) {
-        const std::wstring cue = localization::Text(L"ui.layout.57399b8fbb3a").c_str();
-        SendMessageW(g_hShortcutMarginEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
-    }
-    g_hShortcutFontSizeLabel = CreateWindowExW(0, L"STATIC", localization::Text(L"ui.layout.010acbca7c8a").c_str(),
-                                               WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                               0, 0, 30, 24, hWnd, nullptr, g_hInst, nullptr);
-    g_hShortcutFontSizeEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER,
-                                              0, 0, 60, 24, hWnd, nullptr, g_hInst, nullptr);
-    if (g_hShortcutFontSizeEdit) {
-        const std::wstring cue = localization::Text(L"ui.layout.08e3a2cd01fd").c_str();
-        SendMessageW(g_hShortcutFontSizeEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
-    }
-    g_hShortcutTagEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                           0, 0, 120, 24, hWnd, nullptr, g_hInst, nullptr);
-    if (g_hShortcutTagEdit) {
-        SetWindowSubclass(g_hShortcutTagEdit, ShortcutBodySubclassProc, 1, 0);
-        const std::wstring cue = localization::Text(L"ui.layout.ebc7e0973ac6").c_str();
-        SendMessageW(g_hShortcutTagEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
-    }
-    g_hBtnShortcutInput = CreateWindowExW(0, L"BUTTON", localization::Text(L"ui.layout.shortcut_input").c_str(),
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                           0, 0, 90, 26, hWnd,
-                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_INPUT)),
-                                           g_hInst, nullptr);
-    g_hBtnShortcutPdfLink = CreateWindowExW(0, L"BUTTON", localization::Text(L"ui.layout.shortcut_pdf_link").c_str(),
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                            0, 0, 90, 26, hWnd,
-                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_SHORTCUT_PDF_LINK)),
-                                            g_hInst, nullptr);
-    g_hBtnNoteWritingGuide = CreateWindowExW(0, L"BUTTON", localization::Text(L"note.input_assist.guide").c_str(),
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                            0, 0, 130, 26, hWnd,
-                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_ASSIST_GUIDE)),
-                                            g_hInst, nullptr);
-    SetUIFont(g_hBtnNoteWritingGuide);
-    g_hBtnNoteAssistBullet = CreateWindowExW(0, L"BUTTON", localization::Text(L"ui.layout.fb696da9fda6").c_str(),
-                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                             0, 0, 70, 26, hWnd,
-                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_ASSIST_BULLET)),
-                                             g_hInst, nullptr);
-    g_hBtnNoteAssistQuote = CreateWindowExW(0, L"BUTTON", localization::Text(L"ui.layout.f9d1ad286381").c_str(),
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                            0, 0, 70, 26, hWnd,
-                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_ASSIST_QUOTE)),
-                                            g_hInst, nullptr);
-    g_hBtnNoteAssistPageRef = CreateWindowExW(0, L"BUTTON", localization::Text(L"ui.layout.93919450645b").c_str(),
-                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                              0, 0, 70, 26, hWnd,
-                                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_NOTE_ASSIST_PAGE_REF)),
-                                              g_hInst, nullptr);
-    SetUIFont(g_hBtnNoteAssistBullet);
-    SetUIFont(g_hBtnNoteAssistQuote);
-    SetUIFont(g_hBtnNoteAssistPageRef);
+    ui::CreateNoteInputAssistControls(hWnd, g_hInst, g_noteShortcutHeadingLevel,
+                                      ShortcutBodySubclassProc);
 
     SetUIFont(g_hBtnToggleAnn);
     SetUIFont(g_hBtnNewSession);
@@ -883,93 +573,6 @@ int CurrentNoteIndex() {
     return -1;
 }
 
-struct SessionOrganizeStats {
-    int candidates = 0;
-    int moved = 0;
-    int renamedOnConflict = 0;
-    int failed = 0;
-    bool failureReported = false;
-    std::vector<std::wstring> failures;
-    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> movedPaths;
-};
-
-static SessionOrganizeStats NormalizeCacheSession(const std::filesystem::path& sessionRoot) {
-    SessionOrganizeStats stats;
-    const bool rootLayout = SessionFilesUseRootDirectory();
-    const auto pdfDir = PdfDirectoryForSession(sessionRoot);
-    const auto noteDir = NoteDirectoryForSession(sessionRoot);
-    std::error_code ec;
-    for (const auto& dir : {pdfDir, noteDir}) {
-        bool reparse = false;
-        if (!IsPathUnderRoot(dir, sessionRoot) ||
-            (TryIsReparsePointNoFollow(dir, reparse) && reparse)) {
-            stats.failed++;
-            stats.failures.push_back(dir.wstring());
-            return stats;
-        }
-        std::filesystem::create_directories(dir, ec);
-        if (ec) { stats.failed++; stats.failures.push_back(dir.wstring()); return stats; }
-    }
-    const std::vector<std::filesystem::path> sourceDirs = rootLayout
-        ? std::vector<std::filesystem::path>{sessionRoot / L"pdf", sessionRoot / L"note"}
-        : std::vector<std::filesystem::path>{sessionRoot};
-    std::vector<std::filesystem::path> files;
-    for (const auto& dir : sourceDirs) {
-        bool reparse = false;
-        if (TryIsReparsePointNoFollow(dir, reparse) && reparse) {
-            stats.failed++; stats.failures.push_back(dir.wstring()); return stats;
-        }
-        ec.clear();
-        const bool present = std::filesystem::exists(dir, ec);
-        if (ec) { stats.failed++; stats.failures.push_back(dir.wstring()); return stats; }
-        if (!present) continue;
-        std::filesystem::directory_iterator it(dir, ec), last;
-        while (!ec && it != last) {
-            const auto path = it->path();
-            bool fileReparse = false;
-            if (TryIsReparsePointNoFollow(path, fileReparse) && fileReparse) {
-                stats.failed++; stats.failures.push_back(path.wstring()); return stats;
-            }
-            if (it->is_regular_file(ec) && !ec) files.push_back(path);
-            if (!ec) it.increment(ec);
-        }
-        if (ec) { stats.failed++; stats.failures.push_back(dir.wstring()); return stats; }
-    }
-    // Move notes first: rewrite links at the PDFs' original locations before
-    // moving each PDF + clrop + history bundle. Never move a paired clrop twice.
-    std::stable_sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
-        return IsNoteFile(a) && !IsNoteFile(b);
-    });
-    for (const auto& src : files) {
-        const bool bundle = IsPdfFile(src) || IsImageFile(src);
-        const bool note = IsNoteFile(src);
-        const bool clrop = ToLowerAscii(src.extension().wstring()) == L".clrop";
-        if (!bundle && !note && !clrop) continue;
-        if (clrop) {
-            const bool paired = std::any_of(files.begin(), files.end(), [&](const auto& path) {
-                return (IsPdfFile(path) || IsImageFile(path)) &&
-                    CanonicalOrSelf(path.parent_path()) == CanonicalOrSelf(src.parent_path()) &&
-                    ToLowerAscii(path.stem().wstring()) == ToLowerAscii(src.stem().wstring());
-            });
-            if (paired) continue;
-        }
-        const auto destDir = note ? noteDir : pdfDir;
-        if (CanonicalOrSelf(src.parent_path()) == CanonicalOrSelf(destDir)) continue;
-        stats.candidates++;
-        std::filesystem::path dest;
-        if (!OrganizeSessionFile(g_hMainWnd, src, destDir, &dest)) {
-            stats.failed++;
-            stats.failures.push_back(src.wstring());
-            stats.failureReported = true;
-            break; // A recovery-required transaction must stop the batch.
-        }
-        stats.moved++;
-        if (dest.filename() != src.filename()) stats.renamedOnConflict++;
-        stats.movedPaths.emplace_back(src, dest);
-    }
-    return stats;
-}
-
 static void OrganizeCurrentSessionFiles(HWND hWnd) {
     const auto& ui = GetUiText();
     if (g_currentSessionPath.empty()) {
@@ -988,7 +591,11 @@ static void OrganizeCurrentSessionFiles(HWND hWnd) {
     // Flush editing/IME state before any transaction. In particular, do not
     // ClearPdfState before annotations have been safely staged and integrated.
     if (!SaveNoteIfDirty(hWnd) || !file_output::SaveAnnotationsIfDirty(hWnd)) return;
-    SessionOrganizeStats organizeStats = NormalizeCacheSession(sessionRoot);
+    const auto organizeStats = session_files::Organize(
+        sessionRoot, SessionFilesUseRootDirectory(), IsNoteFile, IsPdfOrImageFile,
+        [](const auto& source, const auto& destinationDirectory, auto* destination) {
+            return OrganizeSessionFile(g_hMainWnd, source, destinationDirectory, destination);
+        });
     RefreshCurrentSessionFiles();
     SyncLeftPaneSelection();
     RefreshMainWindowUiState(hWnd);
@@ -1046,28 +653,13 @@ static bool CommitActiveEditsForAppExit(HWND hWnd) {
     return true;
 }
 
-static void FinalizeAppExitState(HWND hWnd, const std::wstring& previewTempPath) {
+static void FinalizeAppExitState(HWND hWnd) {
     UpdateWindowTitle(hWnd);
     RefreshStatusDisplay(hWnd);
-    if (g_pdfPreviewActive) {
-        EndIntegratedPdfPreviewMode(hWnd, /*restoreOriginalPdf=*/false);
-    }
-    if (!previewTempPath.empty()) {
-        std::filesystem::path previewTemp(previewTempPath);
-        std::error_code ec;
-        std::filesystem::remove(previewTemp, ec);
-        const std::filesystem::path siblingA = previewTemp.parent_path() / L"note_preview.pdf";
-        const std::filesystem::path siblingB = previewTemp.parent_path() / L"note_preview_alt.pdf";
-        if (previewTemp.filename() == L"note_preview.pdf") {
-            std::filesystem::remove(siblingB, ec);
-        } else if (previewTemp.filename() == L"note_preview_alt.pdf") {
-            std::filesystem::remove(siblingA, ec);
-        }
-    }
     SaveLastPdfViewInfo();
     PersistTempExternalLecturesToSetup(); // best-effort: keep external lecture paths across restarts
     ClearPdfState();
-    g_tempExternalLectures.clear();
+    temp_external_lectures::Publish({});
 }
 
 static bool HandleManagedAbnormalExit(HWND hWnd) {
@@ -1093,7 +685,6 @@ static bool HandleManagedAbnormalExit(HWND hWnd) {
 
     const bool noteHadDirty = g_noteDirty;
     const bool annotHadDirty = g_annotsDirty;
-    const std::wstring previewTempPath = g_pdfPreviewTempPath;
     const bool noteStageOk = SaveNoteIfDirty(hWnd);
     const bool annotStageOk = SaveAnnotationsIfDirty(hWnd);
     if (!noteStageOk || !annotStageOk) {
@@ -1122,7 +713,7 @@ static bool HandleManagedAbnormalExit(HWND hWnd) {
     s_managedAbnormalExit.completed = true;
     s_managedAbnormalExit.requested = false;
     AppendCrashLogWide(L"ManagedAbnormalExitReport", s_managedAbnormalExit.reportText);
-    FinalizeAppExitState(hWnd, previewTempPath);
+    FinalizeAppExitState(hWnd);
     preview_trace::Append(
         L"ManagedAbnormalExit",
         L"end elapsed_ms=" + preview_trace::ElapsedMs(startTick));
@@ -1256,7 +847,6 @@ static bool HandleAppExit(HWND hWnd) {
         L"HandleAppExit",
         L"begin notePath=" + g_currentNotePath +
         L" pdfPath=" + g_pdf.path +
-        L" previewActive=" + preview_trace::Bool(g_pdfPreviewActive) +
         L" noteDirty=" + preview_trace::Bool(g_noteDirty) +
         L" noteNeedsIntegrate=" + preview_trace::Bool(g_noteNeedsIntegrate) +
         L" annotsDirty=" + preview_trace::Bool(g_annotsDirty) +
@@ -1286,7 +876,6 @@ static bool HandleAppExit(HWND hWnd) {
         return false;
     }
     RememberCurrentSessionFiles();
-    const std::wstring previewTempPath = g_pdfPreviewTempPath;
     if (!recoveryHandOffStage.empty()) {
         // Hand-off exit: keep every edit as a checkpoint, never integrate, and
         // start the standalone tool, which waits for this process to exit.
@@ -1302,7 +891,7 @@ static bool HandleAppExit(HWND hWnd) {
         }
         if (!SaveStartupLastOpenTarget())
             preview_trace::Append(L"HandleAppExit", L"startup_last_open_save_failed continue_exit=1");
-        FinalizeAppExitState(hWnd, previewTempPath);
+        FinalizeAppExitState(hWnd);
         preview_trace::Append(L"HandleAppExit", L"end recovery_handoff=1");
         return true;
     }
@@ -1342,11 +931,10 @@ static bool HandleAppExit(HWND hWnd) {
     if (!SaveStartupLastOpenTarget()) {
         preview_trace::Append(L"HandleAppExit", L"startup_last_open_save_failed continue_exit=1");
     }
-    FinalizeAppExitState(hWnd, previewTempPath);
+    FinalizeAppExitState(hWnd);
     preview_trace::Append(
         L"HandleAppExit",
-        L"end elapsed_ms=" + preview_trace::ElapsedMs(startTick) +
-        L" previewTempPath=" + previewTempPath);
+        L"end elapsed_ms=" + preview_trace::ElapsedMs(startTick));
     return true;
 }
 

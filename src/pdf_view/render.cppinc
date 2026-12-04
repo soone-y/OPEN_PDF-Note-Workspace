@@ -1,6 +1,6 @@
 // file: pdf_view/render.cpp
-// NOTE: This file is intentionally included by `src/pdf_view/pdf_view.cpp` to keep the build as a
-// single translation unit while physically splitting responsibilities.
+// NOTE: Built as its own translation unit by `src/pdf_view/render.cpp`; shared
+// declarations live in `src/pdf_view/pdf_view_internal.h`.
 
 // Off-screen buffer reused across paints of the PDF view. Creating a
 // client-sized bitmap on every scroll/zoom frame was the largest per-paint
@@ -53,7 +53,7 @@ private:
 
 static PdfPaintBackBuffer g_pdfPaintBackBuffer;
 
-static void ReleasePdfPaintBackBuffer() { g_pdfPaintBackBuffer.Release(); }
+void ReleasePdfPaintBackBuffer() { g_pdfPaintBackBuffer.Release(); }
 
 // Paints the whole PDF view scene into `memDC` in client coordinates. Drawing
 // is clipped to `paint`; pixels outside it are never shown by the caller.
@@ -174,7 +174,7 @@ static void PaintPdfScene(HWND hwnd, HDC memDC, const RECT& client, const RECT& 
     DrawTextBoxHoverCaret(memDC, paint);
 }
 
-static void RenderPdf(HWND hwnd, HDC hdc, const RECT& client, const RECT& paintRequest) {
+void RenderPdf(HWND hwnd, HDC hdc, const RECT& client, const RECT& paintRequest) {
     RECT paint{};
     if (!IntersectRect(&paint, &client, &paintRequest)) return;
     const int cw = paint.right - paint.left;
@@ -201,15 +201,11 @@ static void RenderPdf(HWND hwnd, HDC hdc, const RECT& client, const RECT& paintR
     BitBlt(hdc, paint.left, paint.top, cw, ch, memDC, paint.left, paint.top, SRCCOPY);
 }
 
-struct PdfScrollbarTrackState {
-    bool active = false;
-    int bar = SB_VERT;
-};
 
-static PdfScrollbarTrackState g_pdfScrollbarTrack;
+PdfScrollbarTrackState g_pdfScrollbarTrack;
 static constexpr UINT kPdfScrollbarTrackIntervalMs = 24;
 
-static bool TryGetPdfScrollbarPointTarget(HWND hwnd, int bar, double minPos, double maxPos, double* outTarget) {
+bool TryGetPdfScrollbarPointTarget(HWND hwnd, int bar, double minPos, double maxPos, double* outTarget) {
     if (!hwnd || !outTarget) return false;
     *outTarget = minPos;
     if (maxPos <= minPos) return true;
@@ -238,7 +234,7 @@ static bool TryGetPdfScrollbarPointTarget(HWND hwnd, int bar, double minPos, dou
     return true;
 }
 
-static void CancelPdfScrollbarTrack(HWND hwnd) {
+void CancelPdfScrollbarTrack(HWND hwnd) {
     if (!g_pdfScrollbarTrack.active) return;
     g_pdfScrollbarTrack = {};
     if (hwnd && std::abs(g_scrollVelocity) < 0.5) {
@@ -270,7 +266,7 @@ static void ApplyPdfScrollbarTrackPosition(HWND hwnd, int bar, double target) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-static void StartPdfScrollbarTrack(HWND hwnd, int bar, double target) {
+void StartPdfScrollbarTrack(HWND hwnd, int bar, double target) {
     if (!hwnd) return;
     g_pdfScrollbarTrack.active = true;
     g_pdfScrollbarTrack.bar = bar;

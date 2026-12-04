@@ -9,6 +9,7 @@ $executable = Join-Path $output 'annot_tool_definition_tests.exe'
 & g++ -std=c++17 -O2 -Wall -Wextra -Werror -I (Join-Path $repoRoot 'src') `
     (Join-Path $repoRoot 'tests/unit/annot_tool_definition_tests.cpp') `
     (Join-Path $repoRoot 'src/core/annot_tool_definition.cpp') `
+    (Join-Path $repoRoot 'src/core/annot_tool_shortcuts.cpp') `
     -static-libgcc -static-libstdc++ -o $executable *> (Join-Path $output 'compile.log')
 if ($LASTEXITCODE -ne 0) {
     Get-Content -LiteralPath (Join-Path $output 'compile.log') -Tail 40

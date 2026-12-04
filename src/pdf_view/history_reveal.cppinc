@@ -83,7 +83,7 @@ static void RevealAnnotationHistoryBounds(HWND hwnd, const AnnotationHistoryBoun
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-static void RevealAnnotationHistoryCommand(HWND hwnd, const AnnotCommand& command, bool undo) {
+void RevealAnnotationHistoryCommand(HWND hwnd, const AnnotCommand& command, bool undo) {
     // Navigation must never turn an already successful document replay into a
     // reported failure, even if allocating a disposable projection fails.
     try {
@@ -113,7 +113,7 @@ static void RevealAnnotationHistoryCommand(HWND hwnd, const AnnotCommand& comman
     }
 }
 
-static void RevealEditingTextHistory(HWND hwnd) {
+void RevealEditingTextHistory(HWND hwnd) {
     if (!g_pdf.editingText) return;
     try {
         Annotation box;

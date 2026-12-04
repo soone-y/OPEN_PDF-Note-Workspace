@@ -3,6 +3,7 @@
 #include <string_view>
 
 #include "note/note_presentation.h"
+#include "note/note_visible_text.h"
 
 namespace {
 
@@ -20,6 +21,36 @@ void Expect(bool condition, std::string_view message) {
 } // namespace
 
 int main() {
+    const std::wstring_view escaped = L"A!/*\\!Z";
+    Expect(note::DecodeLiteralEscapes(escaped) == L"A*\\!Z" &&
+               note::DecodeLiteralEscapes(L"!/") == L"!/",
+           "only complete literal escapes decode");
+    Expect(note::VisibleCharsBeforeRawOffset(escaped, 3, true) == 1 &&
+               note::VisibleCharsBeforeRawOffset(escaped, 4, true) == 2 &&
+               note::VisibleCharsBeforeRawOffset(escaped, 5, true) == 2 &&
+               note::VisibleCharsBeforeRawOffset(escaped, 6, true) == 3,
+           "offsets inside escaped units belong before the displayed unit");
+    Expect(note::RawOffsetForVisibleCharCount(escaped, 0, true) == 0 &&
+               note::RawOffsetForVisibleCharCount(escaped, 2, true) == 4 &&
+               note::RawOffsetForVisibleCharCount(escaped, 3, true) == 6 &&
+               note::RawOffsetForVisibleCharCount(escaped, 99, true) == escaped.size(),
+           "visible counts map to complete escape spans and clamp past the segment");
+    Expect(note::VisibleCharsBeforeRawOffset(escaped, 5, false) == 3 &&
+               note::RawOffsetForVisibleCharCount(escaped, 3, false) == 5,
+           "code and math may keep native Markdown backslashes");
+
+    const std::wstring_view link = L"[日本](id)";
+    Expect(note::VisibleCharsBeforeRawOffset(link, 1, true) == 0 &&
+               note::VisibleCharsBeforeRawOffset(link, 2, true) == 1 &&
+               note::VisibleCharsBeforeRawOffset(link, link.size(), true) == 2,
+           "link punctuation and destination do not increase the visible count");
+    Expect(note::RawOffsetForVisibleCharCount(link, 99, true) == 3 &&
+               note::RawOffsetForVisibleCharCount(L"[]()", 1, true) == 1,
+           "link hit testing stops at the end of the label, including an empty label");
+    Expect(note::RawOffsetForVisibleCharCount(L"[未完]", 99, true) == 4 &&
+               note::VisibleCharsBeforeRawOffset(L"[未完]", 99, true) == 4,
+           "incomplete link syntax stays visible");
+
     for (const bool rendering : {false, true}) {
         for (const bool vim : {false, true}) {
             const auto available = note::ResolveNoteInteractionControlAvailability(rendering, vim);
@@ -224,6 +255,20 @@ int main() {
 
     Expect(note::RichEditWindowTextLengthForIndexedText(L"# title\nbody") == 13,
            "RichEdit length accounts for CRLF expansion");
+    const std::wstring_view windowText = L"日\r\n本\r語\n";
+    Expect(note::NormalizeNoteIndexingText(windowText) == L"日\n本\n語\n" &&
+               note::NormalizeNoteIndexingText(L"\r\r\n") == L"\n\n",
+           "CRLF and isolated CR each become one indexed line break");
+    Expect(note::RichEditOffsetForRawTextOffset(windowText, 1) == 1 &&
+               note::RichEditOffsetForRawTextOffset(windowText, 2) == 2 &&
+               note::RichEditOffsetForRawTextOffset(windowText, 3) == 2 &&
+               note::RichEditOffsetForRawTextOffset(windowText, 99) == 6,
+           "raw positions before, inside and after a CRLF pair keep their transport positions");
+    Expect(note::RawTextOffsetForRichEditOffset(windowText, 0) == 0 &&
+               note::RawTextOffsetForRichEditOffset(windowText, 1) == 1 &&
+               note::RawTextOffsetForRichEditOffset(windowText, 2) == 3 &&
+               note::RawTextOffsetForRichEditOffset(windowText, 99) == windowText.size(),
+           "transport positions cross both CRLF units and clamp after the text");
 
     Expect(note::ResolveNoteDerivedRefreshPlan({false, false, false}).lightweight(),
            "inactive derived presentation takes the lightweight path");

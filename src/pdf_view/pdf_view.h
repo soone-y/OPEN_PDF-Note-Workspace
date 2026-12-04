@@ -2,6 +2,7 @@
 #pragma once
 #include "core/annot_commands.h"
 #include "core/app_core.h"
+#include "core/ui_automation_build.h"
 #include "ui/empty_view_guide.h"
 
 struct PreEditToolbarState {
@@ -29,6 +30,7 @@ bool LoadPdfDocument(HWND pdfWnd, const std::wstring& path);
 // UI-thread only, after a successful open with stable client geometry.
 // False means deferred/not pending; the existing posted fit remains available.
 [[nodiscard]] bool StartPendingPdfInitialRender(HWND pdfWnd);
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 // Test-only entry, called with the isolated multi-page automation fixture.
 [[nodiscard]] bool RunPdfInitialViewportWorkProbe(HWND pdfWnd, std::wstring* outError);
 [[nodiscard]] bool RunPdfScrollStabilityProbe(HWND pdfWnd, std::wstring* trace, std::wstring* outError);
@@ -39,6 +41,7 @@ bool LoadPdfDocument(HWND pdfWnd, const std::wstring& path);
 [[nodiscard]] bool RunPdfLinePlacementProbe(HWND owner, std::wstring* trace, std::wstring* outError);
 [[nodiscard]] bool RunPdfPageRotationProbe(HWND owner, const std::wstring& outputDirectory,
                                          std::wstring* trace, std::wstring* outError);
+#endif
 void SetPdfScale(HWND pdfWnd, double newScale, POINT focusInClient);
 // UI-thread view-only action. Keeps the current page/rotation; refuses active
 // editing/dragging and invalid viewport geometry without changing the view.
@@ -49,6 +52,10 @@ void ApplyPdfDisplayMode(HWND pdfWnd);
 void TickScroll(HWND hwnd);
 void JumpToPage(HWND pdfWnd, int index);
 void JumpToPdfPoint(HWND pdfWnd, int pageIndex, double xPt, double yPt);
+// Build placement for the recovery candidate without entering the normal
+// editor, updating history, or staging an annotation.
+[[nodiscard]] bool BuildRecoveryPdfTextBox(POINT clientPoint, Annotation *box);
+void FinalizeTextBoxAnnotationLayout(Annotation& annotation);
 void SetPdfSearchTextMarker(int pageIndex, size_t charStart, size_t charEnd);
 void SetPdfSearchPointMarker(int pageIndex, double xPt, double yPt);
 void ClearPdfSearchResultMarker();
@@ -73,8 +80,10 @@ bool DeleteAnnotationAtIndex(HWND owner, int index);
 bool DuplicateAnnotationAtIndex(HWND owner, int index);
 bool ReorderAnnotationAtIndex(HWND owner, int index, bool bringToFront);
 bool UpdateAnnotationAtIndex(HWND owner, int index, const Annotation& after);
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 [[nodiscard]] bool RunAnnotationPageTargetProbe(HWND owner, const std::wstring& outputDirectory,
                                                std::wstring* trace, std::wstring* outError);
+#endif
 // Converts a recognized freehand stroke to a shape/line using the active
 // correction policy. Returns false when the stroke should remain freehand.
 bool TryCorrectFreehandAnnotation(const Annotation& source, Annotation* corrected);

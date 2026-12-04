@@ -514,6 +514,9 @@ class SiteValidationRegressionTests(unittest.TestCase):
                 self.introduction_errors(expected)
 
     def test_about_page_is_linked_both_ways_and_listed_in_sitemap(self) -> None:
+        home = (self.site / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r'<a\b[^>]*\bhref="about/"', home)), 2)
+        self.assertNotIn(':root a[href="about/"]', home, "page colors must not need per-destination exceptions")
         self.replace("index.html", '<a href="about/">立ち位置</a>', "")
         self.replace("index.html", '<a href="about/">このソフトの立ち位置</a>', "このソフトの立ち位置")
         self.introduction_errors("must link to the introduction page: about/index.html")

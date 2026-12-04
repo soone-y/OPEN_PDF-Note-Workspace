@@ -1,4 +1,5 @@
 #include "core/annotation_rotation.h"
+#include "pdf_view/embedded_pdf_link.h"
 #include "pdf_view/view_rotation_record.h"
 #include "clrop/rotation.h"
 #include "core/shape_outline.h"
@@ -9,6 +10,7 @@
 #include "ui/vertical_text_gdi.h"
 #include "ui/annotation_text_raster.h"
 #include "readonly_viewer/annotation_text.h"
+#include "fpdf_annot.h"
 #include "fpdf_edit.h"
 #include "fpdf_transformpage.h"
 #include <cstdlib>
@@ -311,6 +313,16 @@ int main() {
     Expect(rectangle && FPDFPageObj_SetFillColor(rectangle,255,0,0,255) &&
            FPDFPath_SetDrawMode(rectangle,FPDF_FILLMODE_ALTERNATE,0),"native rotation coloured rectangle");
     FPDFPage_InsertObject(page,rectangle);Expect(FPDFPage_GenerateContent(page),"native rotation fixture content");
+    const auto addLink = [&](const FS_RECTF& bounds, const char* uri) {
+        FPDF_ANNOTATION link = FPDFPage_CreateAnnot(page, FPDF_ANNOT_LINK);
+        Expect(link && FPDFAnnot_SetRect(link, &bounds) && (!uri || FPDFAnnot_SetURI(link, uri)),
+               "create embedded link annotation");
+        FPDFPage_CloseAnnot(link);
+    };
+    constexpr char uri[] = "urn:example:embedded%20link?a=1&b=2#part";
+    addLink({80, 680, 100, 650}, uri);
+    addLink({100, 680, 120, 650}, uri);
+    addLink({120, 680, 140, 650}, nullptr);
     FS_RECTF crop{};
     Expect(FPDF_GetPageBoundingBox(page,&crop) && crop.left==20 && crop.bottom==30 && crop.right==520 && crop.top==730,
            "PDF engine exposes original crop coordinates");
@@ -332,6 +344,47 @@ int main() {
         Expect(count>500 && std::abs(sumX/count-point.x)<1 && std::abs(sumY/count-(h-point.y))<1,
                "PDF engine native rotation and view rotation match projected crop coordinates");
         FPDFBitmap_Destroy(bitmap);
+
+        const embedded_pdf_link::PageView linkView{0, -16, 27, w, h, view};
+        const auto clientPoint = [&](double x, double y) {
+            const auto projected = page_rotation::FromCanonical({x - 20, y - 30}, 500, 700, turn);
+            return POINT{linkView.left + std::lround(projected.x),
+                         linkView.top + std::lround(h - projected.y)};
+        };
+        const POINT linked = clientPoint(90, 665);
+        const POINT noAction = clientPoint(130, 665);
+        const POINT same[] = {linked, clientPoint(91, 665)};
+        const POINT mixed[] = {linked, clientPoint(110, 665)};
+        Expect(embedded_pdf_link::ReadUri(document, linkView, same, 2) ==
+                   L"urn:example:embedded%20link?a=1&b=2#part",
+               "points on the same linked graphic preserve the URI with crop and both rotations");
+        Expect(embedded_pdf_link::ReadUri(document, linkView, mixed, 2).empty(),
+               "different links with the same URI do not form one gesture");
+        Expect(embedded_pdf_link::ReadUri(document, linkView, &noAction, 1).empty(),
+               "link without a URI action has no preview or copy text");
+    }
+    {
+        const embedded_pdf_link::PageView view{0, 0, 0, 500, 700, 0};
+        const POINT hit{100, 100};
+        embedded_pdf_link::ClickSequence clicks;
+        for (DWORD tick : {100, 200, 300}) {
+            clicks.Begin(view, hit, tick, 500);
+            Expect(clicks.End(view, hit, tick + 20, 500) == (tick == 300),
+                   "only the third completed click triggers copy");
+        }
+        clicks.Begin(view, hit, 500, 500);
+        clicks.Drag({400, 600});
+        Expect(!clicks.End(view, hit, 510, 500) && clicks.count == 0, "drag cancels the gesture");
+        clicks.Begin(view, hit, 600, 500);
+        Expect(!clicks.End(view, hit, 1200, 500) && clicks.count == 0, "held click is not counted");
+        clicks.Begin(view, hit, 1300, 500);
+        auto scrolled = view;
+        --scrolled.top;
+        Expect(!clicks.End(scrolled, hit, 1350, 500) && clicks.count == 0, "viewport change cancels the gesture");
+        clicks.Begin(view, hit, 1400, 500);
+        Expect(!clicks.End(view, hit, 1410, 500), "first click starts a new sequence");
+        clicks.Begin(view, hit, 2000, 500);
+        Expect(!clicks.End(view, hit, 2010, 500) && clicks.count == 2, "timeout starts a new sequence");
     }
     FPDF_ClosePage(page);FPDF_CloseDocument(document);FPDF_DestroyLibrary();
     path.coordinateRotation = 1;

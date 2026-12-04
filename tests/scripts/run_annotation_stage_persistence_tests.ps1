@@ -370,7 +370,7 @@ try {
         $signal = Join-Path $workspace 'paused_after_write.txt'
         $child = Start-Host 'crash-write' $workspace $signal
         try {
-            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
             while (-not (Test-Path -LiteralPath $signal) -and -not $child.process.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
             if (-not (Test-Path -LiteralPath $signal) -or $child.process.HasExited) { throw 'Real partial-write boundary was not observed.' }
             $receipt = [System.IO.File]::ReadAllText($signal)

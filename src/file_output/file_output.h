@@ -1,6 +1,8 @@
 // file: file_output.h
 #pragma once
 #include "file_output/pdf_annotation_export.h"
+#include "file_output/staged_note_restore_view_state.h"
+#include "file_output/pdf_page_spec.h"
 
 #include "core/app_core.h"
 #include "recovery/recovery_model.h"
@@ -80,20 +82,6 @@ struct NoteExportApplicability {
 
 [[nodiscard]] NoteExportApplicability GetNoteExportApplicability(const std::wstring& notePath);
 
-struct PdfCropRectPt {
-    double left = 0.0;
-    double bottom = 0.0;
-    double right = 0.0;
-    double top = 0.0;
-};
-
-struct PdfPageSpec {
-    int pageIndex = -1;     // 0-based
-    bool withAnnotations = false;
-    std::optional<PdfCropRectPt> cropPt;
-    int rotation = 0; // Additional clockwise quarter turns on the output copy only.
-};
-
 enum class PdfPngStyle {
     PdfLike,
     ViewerLike
@@ -107,17 +95,6 @@ inline constexpr uint64_t kPdfPngMaxPixels = 32'000'000;
 enum class StagedDiffKind {
     Note,
     Clrop
-};
-
-struct StagedNoteRestoreViewState {
-    uint64_t contentRevision = 0;
-    uint64_t selectionStart = 0;
-    uint64_t selectionEnd = 0;
-    int scrollX = 0;
-    int scrollY = 0;
-    int firstVisibleLine = 0;
-
-    bool hasSelection() const { return selectionStart != selectionEnd; }
 };
 
 struct StagedDiffEntry {
@@ -271,9 +248,6 @@ bool ExportPdfPages(HWND owner, const std::vector<PdfPageSpec>& pages, bool stan
 bool ExportPdfPages(HWND owner, const std::vector<PdfPageSpec>& pages, const std::wstring& outPath,
                     bool standardTextAnnots, double exportScale, bool matchPdfPaneTextLayout,
                               const pdf_annotation_export::TextColorOptions& textColor = {}, bool embedEditableData = true);
-// Validate source bounds before expanding a range; failure returns no partial selection.
-[[nodiscard]] std::vector<PdfPageSpec> ParsePdfPageSpec(const std::wstring& spec, int pageCount,
-                                                     bool defaultAnnot, std::wstring* err);
 
 // PNG export (single page).
 bool ExportPdfPagePng(HWND owner, int pageIndex, PdfPngStyle style, bool includeAnnotations);

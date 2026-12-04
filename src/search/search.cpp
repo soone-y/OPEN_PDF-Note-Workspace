@@ -8,6 +8,7 @@
 #include "search/search_groups.h"
 #include "diagnostics/write_checks.h"
 #include "ui/core/main_window_api.h"
+#include "workspace/temp_external_lectures.h"
 #include "core/ui_prompts.h"
 #include "ui/dialogs/dialogs.h"
 #include "ui/noop_nav_guard.h"
@@ -15,6 +16,7 @@
 
 #include "resources/app_resource.h"
 #include "core/app_core.h"
+#include "app/readonly_viewer_launch.h"
 #include "workspace/workspace_memo.h"
 #include "core/localization.h"
 #include "core/fault_injection.h"
@@ -2756,7 +2758,7 @@ static void OpenSearchResult(HWND hWnd, SearchCtx* ctx, int listIndex, bool navi
     HWND owner = ctx->owner ? ctx->owner : hWnd;
     ClearOpenedSearchResultMarkers();
     const bool currentlyManaged = IsSearchPathUnderRoot(item.path, std::filesystem::path(g_workspaceRoot)) ||
-        std::any_of(g_tempExternalLectures.begin(), g_tempExternalLectures.end(), [&](const auto& root) {
+        std::any_of(temp_external_lectures::Current().begin(), temp_external_lectures::Current().end(), [&](const auto& root) {
             return IsSearchPathUnderRoot(item.path, std::filesystem::path(root.path));
         });
     if (item.externalReadOnly || !currentlyManaged) {

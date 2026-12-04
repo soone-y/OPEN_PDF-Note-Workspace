@@ -7,9 +7,10 @@ $ErrorActionPreference = 'Stop'
 if (Invoke-AppTestDesktop -ScriptPath $PSCommandPath -Parameters $PSBoundParameters) { return }
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-try {
-    $buildLock = [IO.File]::Open((Join-Path $repoRoot 'out/build.lock'), 'OpenOrCreate', 'Write', 'None')
-} catch { throw 'A build or linked-app test is active. Wait for it to finish.' }
+. (Join-Path $repoRoot 'scripts/build/out_lock.ps1')
+# The isolation parent may already hold a shared lease. Linking a test fixture
+# only reads the build objects and writes a private output directory.
+$buildLock = Enter-OutLock -OutRoot (Join-Path $repoRoot 'out') -Mode Shared -Label 'list presentation linked app test'
 try {
     $suffix = if ($Locale -eq 'en') { '_en' } else { '' }
     $objectDir = Join-Path $repoRoot $(if ($ArtifactName) { "out/obj_${ArtifactName}${suffix}" } else { "out/obj${suffix}" })
@@ -37,7 +38,7 @@ try {
     $process = Start-Process -FilePath $testExe -WorkingDirectory $outputDir -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $outputDir 'stdout.log') -RedirectStandardError (Join-Path $outputDir 'stderr.log')
     $ownedHandle = $process.Handle
-    if (-not $process.WaitForExit(60000)) {
+    if (-not $process.WaitForExit(120000)) {
         $process.Kill(); $process.WaitForExit()
         throw "List test timed out; only the owned fixture was stopped. Evidence: $outputDir"
     }
@@ -57,4 +58,4 @@ try {
     Write-Output $testOutput.TrimEnd()
     Write-Host "Retained fixture and logs: $outputDir"
     Write-Host 'Real control/data/owner-draw paths were checked; physical scrolling, DPI changes and audio were not observed.'
-} finally { $buildLock.Dispose() }
+} finally { Exit-OutLock $buildLock }

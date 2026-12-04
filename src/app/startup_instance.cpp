@@ -23,7 +23,9 @@ constexpr wchar_t kSingleInstanceReadyEventNameBase[] = L"PdfWorkspaceSingleInst
 constexpr wchar_t kSingleInstanceShutdownRequestEventNameBase[] =
     L"PdfWorkspaceSingleInstanceShutdownRequest";
 
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 int g_uiAutomationExitCode = 0;
+#endif
 std::wstring g_pendingStartupOpenDocumentPath;
 std::atomic<HWND> g_selfMainWindow{nullptr};
 
@@ -227,12 +229,17 @@ bool ReadMainEnvVar(const wchar_t* name, std::wstring* out) {
 }
 
 bool IsUiAutomationEnabled() {
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     std::wstring value;
     if (!ReadMainEnvVar(L"PDF_NOTE_SMALL_UI_AUTOMATION", &value)) return false;
     return value == L"1" || value == L"true" || value == L"TRUE" || value == L"on";
+#else
+    return false;
+#endif
 }
 
 bool IsBackgroundUiAutomationEnabled() {
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     if (!IsUiAutomationEnabled()) return false;
     // Match RunUiAutomationScenarios' mode flags. Mixed modes must never opt
     // out of UI behavior: the scenario validator reports that input as failure.
@@ -260,20 +267,35 @@ bool IsBackgroundUiAutomationEnabled() {
         }
     }
     return selected == 1 && background;
+#else
+    return false;
+#endif
 }
 
 bool TryGetUiAutomationWorkspaceRoot(std::wstring* out) {
     if (!out) return false;
     out->clear();
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     return ReadMainEnvVar(L"PDF_NOTE_SMALL_AUTOMATION_WORKSPACE_ROOT", out) && !out->empty();
+#else
+    return false;
+#endif
 }
 
 int UiAutomationExitCode() {
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     return g_uiAutomationExitCode;
+#else
+    return 0;
+#endif
 }
 
 void SetUiAutomationExitCode(int code) {
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     g_uiAutomationExitCode = code;
+#else
+    (void)code;
+#endif
 }
 
 std::wstring AbsoluteOrOriginalPath(const std::wstring& path) {

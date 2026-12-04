@@ -82,8 +82,40 @@ static bool HitTestAdjustedPagePoint(const POINT& adjusted, int& pageIndex,
     return true;
 }
 
-static bool HitTestPagePoint(const POINT& pt, int& pageIndex, double& pdfX, double& pdfY, double& pageTopOut) {
+bool HitTestPagePoint(const POINT& pt, int& pageIndex, double& pdfX, double& pdfY, double& pageTopOut) {
     return HitTestAdjustedPagePoint(ApplyPdfPointerOffset(pt), pageIndex, pdfX, pdfY, pageTopOut);
+}
+
+bool BuildRecoveryPdfTextBox(POINT clientPoint, Annotation *box) {
+    int index = -1;
+    double x = 0.0, y = 0.0, top = 0.0;
+    if (!box || g_pdf.kind != DocKind::Pdf ||
+        !HitTestAdjustedPagePoint(clientPoint, index, x, y, top) ||
+        !EnsurePdfPageCoordinates(index)) return false;
+    const auto& rect = g_pdf.pageRects[static_cast<size_t>(index)];
+    const double docX = ClientToDocX(clientPoint.x), docY = ClientToDocY(clientPoint.y);
+    if (docX < rect.left || docX >= rect.right ||
+        docY < rect.top || docY >= rect.bottom) return false;
+    const auto& page = g_pdf.pages[static_cast<size_t>(index)];
+    if (page.widthPt <= 0.0 || page.heightPt <= 0.0) return false;
+    Annotation annotation;
+    annotation.type = Annotation::Type::TextBox;
+    annotation.pageIndex = index;
+    annotation.fontName = GetDefaultFontFaceName();
+    const auto preset = ComputeAdaptiveTextPresetForPage(index, annotation.fontPt);
+    annotation.fontPt = preset.fontPt;
+    annotation.color = RGB(0, 0, 0);
+    annotation.alpha = 1.0;
+    const double width = std::min(page.widthPt, std::max(preset.widthPt, page.widthPt * 0.4));
+    const double height = std::min(page.heightPt, preset.heightPt);
+    const double left = std::clamp(x, 0.0, page.widthPt - width);
+    const double upper = std::clamp(y, height, page.heightPt);
+    annotation_rotation::SetContentBounds(annotation, {left, upper}, width, height);
+    SetAnnotationInputBasis(annotation);
+    if (!CanonicalizeAnnotation(annotation)) return false;
+    EnsureAnnotationId(annotation, g_annots);
+    *box = std::move(annotation);
+    return true;
 }
 
 static bool ClientToPdfOnPage(int pageIndex, const POINT& pt, double& pdfX, double& pdfY) {
@@ -283,7 +315,7 @@ static void DrawReadablePathOverlayForPage(HDC hdc, int pageIndex, double pageLe
     }
 }
 
-static void DrawReadableTextOverlay(HDC hdc, const RECT& client) {
+void DrawReadableTextOverlay(HDC hdc, const RECT& client) {
     if (!g_readableTextOverlay || !hdc || g_pdf.kind == DocKind::None) return;
     std::map<std::pair<int, std::wstring>, HFONT> fonts;
     int oldBk = SetBkMode(hdc, TRANSPARENT);
@@ -385,7 +417,7 @@ static void DrawReadableTextOverlay(HDC hdc, const RECT& client) {
     }
 }
 
-static void DrawPdfSearchResultMarker(HDC hdc, const RECT& client) {
+void DrawPdfSearchResultMarker(HDC hdc, const RECT& client) {
     if (!hdc || g_pdfSearchResultMarker.kind == PdfSearchResultMarker::Kind::None) return;
     const int pageIndex = g_pdfSearchResultMarker.pageIndex;
     if (pageIndex < 0 || pageIndex >= static_cast<int>(g_pdf.pages.size())) return;
@@ -498,7 +530,7 @@ static bool UpdatePdfTextSelectionFocusAtClientPoint(const POINT& pt) {
     return true;
 }
 
-static bool PtRectToClientRect(int pageIndex, double x1, double y1, double x2, double y2, RECT& out) {
+bool PtRectToClientRect(int pageIndex, double x1, double y1, double x2, double y2, RECT& out) {
     if (pageIndex < 0 || pageIndex >= static_cast<int>(g_pdf.pages.size())) return false;
     double docX1 = PdfPtToDocX(pageIndex, x1);
     double docX2 = PdfPtToDocX(pageIndex, x2);
@@ -763,8 +795,6 @@ static void DrawDashedWaveLinePx(HDC hdc,
     }
 }
 
-static void DrawAnnotations(HDC hdc, const RECT& client, const pdf_magnifier::Transform& paint = {});
-static void DrawTextSelection(HDC hdc);
 
 // Painting only records display failures. The notice is shown after EndPaint,
 // once per failure episode, so WM_PAINT never creates or moves windows and a
@@ -865,7 +895,7 @@ static void PaintMagnifierPageRegion(HDC dc, const pdf_magnifier::Region& region
                   0, 0, width, height, region.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
 }
 
-static void DrawMagnifierLens(HDC hdc, const RECT& client) {
+void DrawMagnifierLens(HDC hdc, const RECT& client) {
     if (g_toolMode != ToolMode::Magnifier || !g_pdf.magnifierActive) {
         g_pdfMagnifierRenderCache.entries.clear();
         return;
@@ -996,7 +1026,7 @@ static bool HitTestEraserTargetAtPoint(const POINT& pt, int& outIndex, int& outP
     int pageIndex = -1;
     double px = 0.0, py = 0.0, pageTop = 0.0;
     if (!HitTestPagePoint(pt, pageIndex, px, py, pageTop)) return false;
-    const double tolPt = std::clamp(g_eraserWidthPt, 1.0, 80.0);
+    const double tolPt = std::clamp(annot_tool_styles::Current().eraserWidthPt, 1.0, 80.0);
     const double tol2 = tolPt * tolPt;
 
     for (int i = static_cast<int>(g_annots.size()) - 1; i >= 0; --i) {
@@ -1087,11 +1117,11 @@ static bool HitTestEraserTargetAtPoint(const POINT& pt, int& outIndex, int& outP
     return false;
 }
 
-static void DrawEraserHitVisualization(HDC hdc, const RECT& client) {
+void DrawEraserHitVisualization(HDC hdc, const RECT& client) {
     if (g_toolMode != ToolMode::Eraser) return;
     if (!g_pdf.eraserCursorValid) return;
 
-    const double tolPt = std::clamp(g_eraserWidthPt, 1.0, 80.0);
+    const double tolPt = std::clamp(annot_tool_styles::Current().eraserWidthPt, 1.0, 80.0);
     const int tolPx = std::max(1, static_cast<int>(std::lround(tolPt * kDpi / 72.0 * g_pdf.scale)));
 
     HPEN cursorPen = CreatePen(PS_SOLID, 2, RGB(240, 60, 60));
@@ -1287,49 +1317,19 @@ static bool TryJumpToLinkMarkerAtPoint(const POINT& pt) {
                 return true;
             }
 
-            std::wstring targetPdf;
-            Annotation hit{};
+            std::optional<pdf_link_targets::StoredTarget> target;
             if (!g_pdf.path.empty()) {
-                // Search other PDFs (exclude current) for a matching LinkMarker id.
-                for (const auto& f : g_pdfFiles) {
-                    if (f.path.empty() || !f.isPdf) continue;
-                    if (f.path == g_pdf.path) continue;
-                    std::wstring err;
-                    std::vector<Annotation> annots;
-                    const auto staged = file_output::FindLatestStagedClropPathForPdf(f.path);
-                    bool loaded = false;
-                    if (!staged.empty()) {
-                        loaded = file_output::LoadResolvedStagedAnnotations(f.path, staged, &annots, &err);
-                        if (!loaded) {
-                            annots.clear();
-                        }
-                    }
-                    if (!loaded) {
-                        std::wstring clropPath = clrop_bridge::ClropPathForPdf(f.path);
-                        if (clropPath.empty()) continue;
+                target = pdf_link_targets::FindInOtherPdfs(
+                    g_pdfFiles, g_pdf.path, ann.linkId, [](const std::filesystem::path& path) {
                         std::error_code ec;
-                        if (!std::filesystem::exists(clropPath, ec) || ec) continue;
-                        bool mismatch = false;
-                        loaded = clrop_bridge::LoadAnnotations(clropPath, f.path, annots, mismatch, nullptr, err,
-                                                               clrop_bridge::LoadAnnotationsValidation::None);
-                        if (!loaded) {
-                            continue;
-                        }
-                    }
-                    for (const auto& a : annots) {
-                        if (a.type != Annotation::Type::LinkMarker) continue;
-                        if (a.linkId != ann.linkId) continue;
-                        targetPdf = f.path;
-                        hit = a;
-                        break;
-                    }
-                    if (!targetPdf.empty()) break;
-                }
+                        return std::filesystem::exists(path, ec) && !ec;
+                    });
             }
-            if (!targetPdf.empty()) {
+            if (target) {
                 HWND owner = g_hPdfView ? GetParent(g_hPdfView) : nullptr;
                 if (!owner) owner = g_hMainWnd;
-                if (OpenPdfWithAnnotations(owner, targetPdf)) {
+                if (OpenPdfWithAnnotations(owner, target->path)) {
+                    const Annotation& hit = target->annotation;
                     if (g_hPdfView) {
                         JumpToPdfPoint(g_hPdfView, hit.pageIndex, hit.x1, hit.y1);
                         SetFocus(g_hPdfView);
@@ -1347,7 +1347,7 @@ static bool TryJumpToLinkMarkerAtPoint(const POINT& pt) {
     return false;
 }
 
-static bool HitTestAnnotationForMove(const POINT& pt, Annotation::Type preferred, int& outIndex) {
+bool HitTestAnnotationForMove(const POINT& pt, Annotation::Type preferred, int& outIndex) {
     int pageIndex = -1;
     double px = 0.0, py = 0.0, pageTop = 0.0;
     if (!HitTestPagePoint(pt, pageIndex, px, py, pageTop)) return false;
@@ -1525,7 +1525,7 @@ static void CommitPendingTextBoxEdit(HWND hwnd) {
     g_preEditToolbarState.toolMode = g_toolMode;
     g_preEditToolbarState.textFontName = g_textFontName;
     g_preEditToolbarState.textFontPt = g_textFontPt;
-    g_preEditToolbarState.textColor = g_textColor;
+    g_preEditToolbarState.textColor = annot_tool_styles::Current().textColor;
     g_preEditToolbarState.readableBackground = g_textBoxReadableBackground;
     g_preEditToolbarState.readableBackgroundInverted = g_textBoxReadableBackgroundInverted;
 
@@ -1534,7 +1534,7 @@ static void CommitPendingTextBoxEdit(HWND hwnd) {
     g_textFontName = ann.fontName.empty() ? g_textFontName : ann.fontName;
     // fontPt is already a page-resolved PDF point size, not a tool base size.
     // Keep the toolbar base/slots intact when opening an existing annotation.
-    g_textColor = ann.color;
+    StoreToolColorForMode(ToolMode::TextBox, ann.color);
     g_activeColor = ann.color;
     if (ann.backgroundAssistMode == TextBackgroundAssistMode::Off) {
         g_textBoxReadableBackground = false;
@@ -1563,6 +1563,7 @@ static void CommitPendingTextBoxEdit(HWND hwnd) {
     UpdateImeWindowPosition(hwnd, true);
 }
 
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 #include "pdf_view/textbox_geometry_tests.cppinc"
 
 // Compare read-only hover geometry with the real editor after its viewport is settled.
@@ -1924,7 +1925,7 @@ bool RunPdfTextboxReeditFontProbe(HWND owner, std::wstring* trace, std::wstring*
             fixture.text = L"サイズを維持";
             fixture.fontName = L"Arial";
             fixture.fontPt = 19.25;
-            fixture.color = g_textColor;
+            fixture.color = annot_tool_styles::Current().textColor;
             g_annots = originalAnnots;
             g_annots.push_back(fixture);
             const int index = static_cast<int>(g_annots.size()) - 1;
@@ -2178,6 +2179,8 @@ bool RunPdfLinePlacementProbe(HWND owner, std::wstring* trace, std::wstring* out
     if (trace) *trace += L"pdf_line:chained_style_ok cases=24 segments=72\n";
     return true;
 }
+
+#endif
 
 static bool EraseAnnotationAtPoint(const POINT& pt) {
     int pageIndex = -1;
@@ -3253,7 +3256,7 @@ static int FindNearestCharIndex(const PageCache& page, double xPt, double yPt) {
     return best;
 }
 
-static void DrawTextSelection(HDC hdc) {
+void DrawTextSelection(HDC hdc) {
     if (!g_pdf.hasSelection || g_pdf.selectionStartPage < 0 || g_pdf.selectionEndPage < 0) return;
     int startPage = g_pdf.selectionStartPage;
     int endPage = g_pdf.selectionEndPage;
@@ -3275,7 +3278,7 @@ static void DrawTextSelection(HDC hdc) {
     bool textColorMarkerPreview = false;
     if (g_pdf.selectingText && IsMarkerTextMode(g_toolMode)) {
         textColorMarkerPreview = MarkerTextModeUsesTextColor(g_toolMode);
-        padPt = textColorMarkerPreview ? 0.0 : MarkerTextPadPtFromWidthPt(g_markerTextWidthPt);
+        padPt = textColorMarkerPreview ? 0.0 : MarkerTextPadPtFromWidthPt(annot_tool_styles::Current().markerTextWidthPt);
         underlineMarkerPreview = MarkerTextModeUsesUnderline(g_toolMode);
     }
 
@@ -3405,10 +3408,10 @@ static void DrawTextBoxHoverCaretSegment(HDC hdc, const RECT& client, const RECT
     RestoreDC(hdc, saved);
 }
 
-static void DrawTextBoxHoverCaret(HDC hdc, const RECT& client) {
+void DrawTextBoxHoverCaret(HDC hdc, const RECT& client) {
     if (!g_pdf.textBoxHoverValid) return;
     if (g_toolMode != ToolMode::TextBox) return;
-    if (g_pdf.kind != DocKind::Pdf || IsPdfPreviewReadOnlyActive() || g_linkPending.active ||
+    if (g_pdf.kind != DocKind::Pdf || g_linkPending.active ||
         (GetKeyState(VK_CONTROL) & 0x8000) != 0) return;
     if (g_pdf.editingText || g_pdf.drawingAnnot || g_pdf.movingAnnot || g_pdf.pendingTextBoxHit ||
         g_pdf.selectingText || g_pdf.panning || g_pdf.erasing) {
@@ -3517,7 +3520,7 @@ static void DrawVerticalEditMarkers(HDC dc, const RECT& outer, const TextLayoutR
     RestoreDC(dc, saved);
 }
 
-static void DrawInProgress(HDC hdc, const RECT& client) {
+void DrawInProgress(HDC hdc, const RECT& client) {
     if (g_pdf.editingText && g_pdf.editContentRotation != 0 && !g_pdfEditDrawLocal) {
         RECT actual{};
         if (EditingBoxClientRect(actual)) {
@@ -3699,17 +3702,17 @@ static void DrawInProgress(HDC hdc, const RECT& client) {
     }
 
     auto color = (g_toolMode == ToolMode::Shape) ? g_activeColor : DarkenColor(g_activeColor, 0.85);
-    BYTE alpha = static_cast<BYTE>(std::clamp(g_markerAlpha, 0.0, 1.0) * 255.0);
+    BYTE alpha = static_cast<BYTE>(std::clamp(annot_tool_styles::Current().markerAlpha, 0.0, 1.0) * 255.0);
     int penW = 2;
     if (IsLineLikeAnnotToolMode(g_toolMode)) {
         double wPt = ToolWidthPtForMode(g_toolMode);
         penW = static_cast<int>(std::round(std::max(1.0, wPt * kDpi / 72.0 * g_pdf.scale)));
         alpha = static_cast<BYTE>(std::clamp(ToolAlphaForMode(g_toolMode), 0.0, 1.0) * 255.0);
     } else if (g_toolMode == ToolMode::MarkerFree) {
-        penW = static_cast<int>(std::round(std::max(1.0, g_markerFreeWidthPt * kDpi / 72.0 * g_pdf.scale)));
-        alpha = static_cast<BYTE>(std::clamp(g_markerAlpha, 0.0, 1.0) * 255.0);
+        penW = static_cast<int>(std::round(std::max(1.0, annot_tool_styles::Current().markerFreeWidthPt * kDpi / 72.0 * g_pdf.scale)));
+        alpha = static_cast<BYTE>(std::clamp(annot_tool_styles::Current().markerAlpha, 0.0, 1.0) * 255.0);
     } else if (g_toolMode == ToolMode::Freehand) {
-        penW = static_cast<int>(std::round(std::max(1.0, g_freehandWidthPt * kDpi / 72.0 * g_pdf.scale)));
+        penW = static_cast<int>(std::round(std::max(1.0, annot_tool_styles::Current().freehandWidthPt * kDpi / 72.0 * g_pdf.scale)));
         alpha = 255;
     } else if (g_toolMode == ToolMode::Shape) {
         alpha = static_cast<BYTE>(std::clamp(ToolAlphaForMode(g_toolMode), 0.0, 1.0) * 255.0);
@@ -3760,7 +3763,8 @@ static void DrawInProgress(HDC hdc, const RECT& client) {
             r.right = static_cast<LONG>(std::round(bounds.right));
             r.top = static_cast<LONG>(std::round(bounds.bottom));
             r.bottom = static_cast<LONG>(std::round(bounds.top));
-            const double strokePt = (g_lineWidthPt > 0.0) ? g_lineWidthPt : 2.5;
+            const double lineWidthPt = ToolWidthPtForMode(ToolMode::Line);
+            const double strokePt = (lineWidthPt > 0.0) ? lineWidthPt : 2.5;
             const int penW = static_cast<int>(std::round(std::max(1.0, strokePt * kDpi / 72.0 * g_pdf.scale)));
             if(g_shapeKind == ShapeKind::Star) {
                 const std::vector<double> dash=g_lineDashStyle==L"dash" ? std::vector<double>{std::max(1.0,strokePt*4),std::max(1.0,strokePt*2)} : std::vector<double>{};
@@ -3879,7 +3883,7 @@ static void DrawMathAnnotationPreview(HDC dc, RECT content, const std::wstring& 
     RestoreDC(dc, saved);
 }
 
-static void DrawAnnotations(HDC hdc, const RECT& client, const pdf_magnifier::Transform& paint) {
+void DrawAnnotations(HDC hdc, const RECT& client, const pdf_magnifier::Transform& paint) {
     const double viewScale = g_pdf.scale * paint.zoom;
     if (!g_showAnnots) return;
     std::map<int, pdf_magnifier::Coverage> magnifiedCoverage;

@@ -185,6 +185,8 @@ Annotations are stored in the PDF's same-named `.clrop`, leaving the PDF origina
 
 **Select** drags a text selection in PDF text; Ctrl+C copies it. This creates no annotation. A scanned page needs a free marker for its image-only lettering. Use the annotation list when selecting a saved annotation.
 
+In the main app, use **Select** or **Pan** and hover over a link embedded in the PDF to see its URL. Triple-click the linked area to copy the full URL when the PDF allows copying. This works for links attached to text or images.
+
 **Pan** drags the displayed page without moving its annotations. **Ctrl+drag on an annotation** moves that annotation instead. **Magnifier** enlarges the area you click, with circle, square or horizontal shape, size and zoom settings. PDF content is rendered again from the source at the lens zoom so text and lines show finer detail. Detail in scanned images depends on the source resolution. It is a viewing aid and is not included in saved annotations or output.
 
 ### Text boxes
@@ -350,15 +352,15 @@ Before restoration, review protected work so an old original and a newer draft a
 
 ## Output
 
-Use **Export > Output Dialog...** to choose PDF output, single-page PNG, TXT, Markdown, or HTML. Set the destination folder and file name. **Export current** exports the current document with those settings. **Add to queue** keeps the source, settings, and destination in the list. The queue stays available until the app exits, including when you close the dialog or open a different document.
+Use **Export > Output Dialog...** to choose PDF output, single-page PNG, TXT, Markdown, or HTML. Set the destination folder and file name. **Export now** exports the current document with those settings. **Add to queue** puts the job in the list and keeps the current source, format, and inputs on screen. The queue stays available until the app exits, including when you close the dialog or open a different document.
 
-Below the list, **Export selected** runs one reservation and **Export all queued** creates a separate file for each reservation. Successful jobs leave the queue. Failed or canceled jobs remain available to retry. Select a reservation to load its destination and file name into the fields, then choose **Update destination** after editing them. Use **Remove selected** or **Clear reservations** to cancel jobs. Choose a different destination for each reservation. The app integrates current edits before exporting and asks before replacing an existing output.
+Below the list, **Export all queued** creates a separate file for each reservation. In **Queue actions**, use **Export selected** to run one reservation or **Remove selected** or **Clear reservations** to cancel jobs. Successful jobs leave the queue. Failed or canceled jobs remain available to retry. Select a reservation to load its destination and file name into the fields, then choose **Update destination** after editing them. Choose a different destination for each reservation. The app integrates current edits before exporting and asks before replacing an existing output.
 
 Hover over the destination folder field to see its complete path in a tooltip. Hover over the output file name field to see the complete path including the folder and file name. Select a field and use Ctrl+A, Ctrl+C to copy its contents. TXT markup removal defaults to OFF, including Quick Note; previously saved settings remain in effect.
 
 ### Merge queued PDFs
 
-Open each source PDF in turn, choose its output options, and add it to the queue. Use **Move up** and **Move down** to change the order. **Merge queued PDFs** is available when the queue contains at least two PDF outputs and every reservation is a PDF output. Choose one destination. The app combines the reservations from top to bottom and preserves each one's page order, crop, scale, and annotation options. Annotations and page rotations reflect the state when you added that PDF to the queue.
+Open each source PDF in turn, choose its output options, and add it to the queue. In **Queue actions**, use **Move up** and **Move down** to change the order. **Merge queued PDFs** is available when the queue contains at least two PDF outputs and every reservation is a PDF output. Choose one destination. The app combines the reservations from top to bottom and preserves each one's page order, crop, scale, and annotation options. Annotations and page rotations reflect the state when you added that PDF to the queue.
 
 The results dialog lists the merged file, and the completed reservations leave the queue. Cancellations and failures retain the queue. If a source PDF moves or changes, check the source and add a fresh reservation when needed.
 
@@ -368,7 +370,7 @@ After output, **Show in Explorer** in the results dialog reveals the selected ou
 
 The app's file and folder picker shows folders whose names include terms such as **course** or **lecture** in an upper **Suggestions** pane. When choosing a workspace, the current workspace is also suggested if it appears in the listing. Below a divider, **All entries (name order)** lists every folder followed by every file, including the suggestions. Either pane leads to the same location; selecting the same location in both panes for a multiple selection returns it once. Temporary path registration, opening files and choosing output destinations share this display. Locations without suggestions and the drive list use only the normal listing.
 
-**Quick PDF** uses the PDF output settings saved with **Set as Quick PDF** in the dialog. **Quick Note** always creates TXT; save its text, math, comment-line, and markup choices with **Save as Quick Note**. **View quick output settings** opens a compact, immediately closable summary of both current quick-output configurations. Output always creates a separate result and does not overwrite the open original.
+In the dialog's **Quick output** menu, use **Set as Quick PDF** to save the current PDF options. When TXT is selected, **Set as Quick Note** saves the current math, comment-line, and markup options. **View quick output settings** opens the settings page for the selected source. Output always creates a separate result and preserves the open original.
 
 ### Text color output options
 
@@ -498,7 +500,9 @@ Changes saved or applied in the settings dialog are persistent settings. Items w
 
 Open **Settings → Annotation → Controls and shortcuts → Open shortcut overview and bindings** to review and edit bindings in one panel. Common fixed keys appear beside the editable list. Direct tool bindings are independent of annotation bar visibility, disabled state, and order, including hidden buttons. Image, read-only preview, and save-time editing restrictions remain in effect. Text entry takes priority.
 
-New defaults use `Ctrl+1–9` and `Ctrl+0` for Select, Pan, Magnifier, Text, Marker, Free marker, Pen, Line, Shape, and Eraser. Numpad `1–9` and `0` follow the same order. `Ctrl+Alt+1–8` select the Select, Pan, Magnifier, Text, Marker, Pen, Shape, and Eraser categories, `Ctrl+Alt+9` and `Ctrl+Alt+0` select Marker and Pen, and `Ctrl+Alt+U`, `C`, `A`, and `W` select Underline, Text color, Arrow, and Wave. Existing custom settings are retained. Use **Add unassigned Ctrl+0–9**, review the list, and save to add only unused combinations.
+New defaults use `Ctrl+1–9` and `Ctrl+0` for Select, Pan, Magnifier, Text, Marker, Free marker, Pen, Linear shapes, Rotatable shapes, and Eraser. Numpad `1–9` and `0` follow the same order. `Ctrl+8` recalls the last-used straight line, arrow, or wavy line. `Ctrl+9` recalls the last-used rotatable shape, such as a rectangle or ellipse. The initial selections are a straight line and a rectangle. `Ctrl+Alt+1–8` select the Select, Pan, Magnifier, Text, Marker, Pen, Shape, and Eraser categories, `Ctrl+Alt+9` and `Ctrl+Alt+0` select Marker and Pen, and `Ctrl+Alt+U`, `C`, `A`, and `W` select Underline, Text color, Arrow, and Wave. Existing custom settings are retained. Use **Add unassigned Ctrl+0–9**, review the list, and save to add only unused combinations.
+
+Both **Linear shapes (last used)** and **Rotatable shapes (last used)** are available as custom shortcut targets.
 
 Choose a main key and the Ctrl, Shift, and Alt checkboxes, then choose a tool. Top-row digits and numpad keys are separate choices. The composed chord, duplicate or reserved-key conflicts, and any overridden common action appear immediately. **Press keys to assign** records an actual combination while suppressing its original action. Esc cancels recording only.
 

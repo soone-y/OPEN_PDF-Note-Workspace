@@ -1,7 +1,6 @@
 // file: settings/settings_general_controls.cppinc
 // Included by settings_general.cppinc; contains control helpers and apply logic.
 
-
 static const wchar_t* kSelectionStyleValues[] = {
     L"windows",
     L"theme"
@@ -16,19 +15,8 @@ static std::wstring SelectionStyleLabel(const std::wstring& value) {
     return localization::Text(L"settings.general.selection_style.windows");
 }
 
-static std::wstring NormalizeToneVariantValue(const std::wstring& value) {
-    std::wstring v = value;
-    std::transform(v.begin(), v.end(), v.begin(), ::towlower);
-    if (v == L"pure") return L"pure";
-    if (v == L"guard" || v == L"tone_guard" || v == L"toneguard") return L"guard";
-    if (v == L"emphasis" || v == L"accent" || v == L"tone_emphasis" || v == L"toneemphasis") return L"emphasis";
-    if (v == L"white") return L"white";
-    if (v == L"black") return L"black";
-    return L"pure";
-}
-
 static std::wstring ToneVariantLabel(const std::wstring& value) {
-    std::wstring v = NormalizeToneVariantValue(value);
+    std::wstring v = theme::NormalizeToneVariant(value);
     if (v == L"guard") return localization::Text(L"settings.general.tone_variant.guard");
     if (v == L"emphasis") return localization::Text(L"settings.general.tone_variant.emphasis");
     if (v == L"white") return localization::Text(L"settings.general.tone_variant.white");
@@ -43,7 +31,7 @@ static constexpr std::array<const wchar_t*, 5> kToneVariantValues{{
 static void FillToneVariantCombo(HWND cb, const std::wstring& currentValue) {
     if (!cb) return;
     SendMessageW(cb, CB_RESETCONTENT, 0, 0);
-    const std::wstring current = NormalizeToneVariantValue(currentValue);
+    const std::wstring current = theme::NormalizeToneVariant(currentValue);
     int selected = 0;
     for (size_t i = 0; i < kToneVariantValues.size(); ++i) {
         const std::wstring label = ToneVariantLabel(kToneVariantValues[i]);
@@ -496,7 +484,7 @@ static bool ApplyGeneralSettings(GeneralSettingsCtx* ctx) {
     bool prevPdfPageOverlay = g_config.showPdfPageOverlay;
     bool prevPdfZoomOverlay = g_config.showPdfZoomOverlay;
     std::wstring prevThemeName = g_themeName;
-    std::wstring prevToneVariant = NormalizeToneVariantValue(g_config.toneVariant);
+    std::wstring prevToneVariant = theme::NormalizeToneVariant(g_config.toneVariant);
     const int prevNoteRenderMode = CurrentNoteRenderModeValue(g_noteRenderEnabled, g_noteRenderMath);
     std::wstring themeName = prevThemeName.empty() ? L"default" : prevThemeName;
 
@@ -531,7 +519,7 @@ static bool ApplyGeneralSettings(GeneralSettingsCtx* ctx) {
         int selected = static_cast<int>(SendMessageW(ctx->cbToneVariant, CB_GETCURSEL, 0, 0));
         selected = std::clamp(selected, 0, static_cast<int>(kToneVariantValues.size()) - 1);
         g_config.toneVariant = kToneVariantValues[static_cast<size_t>(selected)];
-        toneVariantChanged = (NormalizeToneVariantValue(g_config.toneVariant) != prevToneVariant);
+        toneVariantChanged = (theme::NormalizeToneVariant(g_config.toneVariant) != prevToneVariant);
     }
 
     bool pinChanged = false;

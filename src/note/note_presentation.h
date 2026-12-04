@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -228,6 +229,9 @@ enum class NoteTableCellAlignment {
 // GetWindowTextW exposes RichEdit hard line breaks as CRLF, while edit
 // positions and the renderer use one indexed character per hard line break.
 size_t RichEditWindowTextLengthForIndexedText(std::wstring_view indexed_text);
+[[nodiscard]] std::wstring NormalizeNoteIndexingText(std::wstring_view text);
+[[nodiscard]] size_t RichEditOffsetForRawTextOffset(std::wstring_view text, size_t raw_offset) noexcept;
+[[nodiscard]] size_t RawTextOffsetForRichEditOffset(std::wstring_view text, size_t edit_offset) noexcept;
 
 struct NoteDerivedRefreshRequest {
     bool render_active = false;

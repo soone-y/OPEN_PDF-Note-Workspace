@@ -44,6 +44,11 @@ struct ViewIdentity {
     bool valid() const { return view_id.valid() && note_id.valid(); }
 };
 
+[[nodiscard]] inline bool SameViewBinding(ViewIdentity lhs, ViewIdentity rhs) {
+    return lhs.valid() && lhs.view_id == rhs.view_id && lhs.note_id == rhs.note_id &&
+           lhs.binding_revision == rhs.binding_revision;
+}
+
 struct SnapshotIdentity {
     NoteId note_id{};
     uint64_t content_revision = 0;

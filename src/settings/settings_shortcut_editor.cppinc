@@ -1,6 +1,7 @@
 // file: settings/settings_shortcut_editor.cppinc
 // Editable direct bindings and a read-only overview of common fixed shortcuts.
 
+#include "core/annot_tool_shortcuts.h"
 #include "core/localization.h"
 #include "ui/shortcut_help.h"
 #include "settings/shortcut_key_model.h"
@@ -44,41 +45,7 @@ struct AnnotShortcutEditorCtx {
 
 static std::wstring ShortcutEditorTargetLabel(AnnotToolShortcutTargetKind kind,
                                               AnnotToolFamily family, ToolMode mode) {
-    if (kind == AnnotToolShortcutTargetKind::Category) {
-        switch (family) {
-        case AnnotToolFamily::Select: return localization::Text(L"settings.shortcut.target.category_select");
-        case AnnotToolFamily::Pan: return localization::Text(L"settings.shortcut.target.category_pan");
-        case AnnotToolFamily::Magnifier: return localization::Text(L"settings.shortcut.target.category_magnifier");
-        case AnnotToolFamily::Text: return localization::Text(L"settings.shortcut.target.category_text");
-        case AnnotToolFamily::Marker: return localization::Text(L"settings.shortcut.target.category_marker");
-        case AnnotToolFamily::Pen: return localization::Text(L"settings.shortcut.target.category_pen");
-        case AnnotToolFamily::Shape: return localization::Text(L"settings.shortcut.target.category_shape");
-        case AnnotToolFamily::Eraser: return localization::Text(L"settings.shortcut.target.category_eraser");
-        default: return localization::Text(L"settings.shortcut.target.category");
-        }
-    }
-    if (family == AnnotToolFamily::Shape) {
-        if (AnnotToolUsesGeometry(mode, AnnotToolGeometry::Shape)) {
-            return localization::Text(L"settings.shortcut.target.detail_shape");
-        }
-        const bool emphasis = IsEmphasisAnnotToolMode(mode, g_shapeDrawMode);
-        if (IsArrowAnnotToolMode(mode)) return localization::Text(emphasis ? L"settings.shortcut.target.emphasis_arrow" : L"settings.shortcut.target.stroke_arrow");
-        if (IsWaveAnnotToolMode(mode)) return localization::Text(emphasis ? L"settings.shortcut.target.emphasis_wave" : L"settings.shortcut.target.stroke_wave");
-        return localization::Text(emphasis ? L"settings.shortcut.target.emphasis_line" : L"settings.shortcut.target.stroke_line");
-    }
-    switch (mode) {
-    case ToolMode::MarkerText: return localization::Text(L"settings.shortcut.target.detail_marker");
-    case ToolMode::MarkerTextUnderline: return localization::Text(L"settings.shortcut.target.detail_marker_underline");
-    case ToolMode::MarkerTextColor: return localization::Text(L"settings.shortcut.target.detail_marker_text_color");
-    case ToolMode::MarkerFree: return localization::Text(L"settings.shortcut.target.detail_free_marker");
-    case ToolMode::TextBox: return localization::Text(L"settings.shortcut.target.detail_text");
-    case ToolMode::Freehand: return localization::Text(L"settings.shortcut.target.detail_pen");
-    case ToolMode::Select: return localization::Text(L"settings.shortcut.target.detail_select");
-    case ToolMode::Pan: return localization::Text(L"settings.shortcut.target.detail_pan");
-    case ToolMode::Magnifier: return localization::Text(L"settings.shortcut.target.detail_magnifier");
-    case ToolMode::Eraser: return localization::Text(L"settings.shortcut.target.detail_eraser");
-    default: return localization::Text(L"settings.shortcut.target.detail");
-    }
+    return shortcut_help::TargetLabel(kind, family, mode, g_shapeDrawMode);
 }
 
 static bool ShortcutEditorChecked(HWND window, int id) {
@@ -122,8 +89,8 @@ static void SetShortcutEditorChord(AnnotShortcutEditorCtx* ctx, UINT vk, bool ct
     }
     for (size_t i = 0; i < ctx->bindings.size(); ++i) {
         const auto& other = ctx->bindings[i];
-        if (static_cast<int>(i) != ctx->currentIndex && other.vk == parsed.vk &&
-            other.ctrl == parsed.ctrl && other.alt == parsed.alt && other.shift == parsed.shift) {
+        if (static_cast<int>(i) != ctx->currentIndex &&
+            AnnotToolShortcutChordId(other) == AnnotToolShortcutChordId(parsed)) {
             status = localization::Text(L"settings.shortcut.duplicate") + L"\r\n" +
                 ShortcutEditorTargetLabel(other.targetKind, other.family, other.mode);
             return false;
@@ -187,6 +154,9 @@ static void LoadShortcutEditorRow(AnnotShortcutEditorCtx* ctx, int index) {
     DWORD_PTR target = (binding.targetKind == AnnotToolShortcutTargetKind::Category)
         ? (0x100000u + static_cast<DWORD_PTR>(binding.family))
         : (0x200000u + static_cast<DWORD_PTR>(binding.mode));
+    if (binding.targetKind == AnnotToolShortcutTargetKind::ShapeGroup) {
+        target = 0x300000u + static_cast<DWORD_PTR>(binding.mode);
+    }
     int count = static_cast<int>(SendMessageW(ctx->target, CB_GETCOUNT, 0, 0));
     for (int i = 0; i < count; ++i) {
         if (static_cast<DWORD_PTR>(SendMessageW(ctx->target, CB_GETITEMDATA, i, 0)) == target) {
@@ -223,6 +193,10 @@ static void LoadShortcutEditorRow(AnnotShortcutEditorCtx* ctx, int index) {
         binding.targetKind = AnnotToolShortcutTargetKind::Detail;
         binding.mode = static_cast<ToolMode>(data - 0x200000u);
         binding.family = AnnotToolFamilyForMode(binding.mode);
+    } else if ((data & 0xF00000u) == 0x300000u) {
+        binding.targetKind = AnnotToolShortcutTargetKind::ShapeGroup;
+        binding.mode = static_cast<ToolMode>(data - 0x300000u);
+        binding.family = AnnotToolFamily::Shape;
     } else {
         return false;
     }
@@ -328,6 +302,12 @@ static LRESULT CALLBACK AnnotShortcutEditorProc(HWND hWnd, UINT msg, WPARAM wPar
                 reinterpret_cast<LPARAM>(ShortcutEditorTargetLabel(AnnotToolShortcutTargetKind::Category, family, ToolMode::Select).c_str())));
             SendMessageW(ctx->target, CB_SETITEMDATA, item, 0x100000u + static_cast<DWORD_PTR>(family));
         }
+        for (ToolMode mode : {ToolMode::Line, ToolMode::Shape}) {
+            const auto label = ShortcutEditorTargetLabel(
+                AnnotToolShortcutTargetKind::ShapeGroup, AnnotToolFamily::Shape, mode);
+            const auto item = SendMessageW(ctx->target, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            SendMessageW(ctx->target, CB_SETITEMDATA, item, 0x300000u + static_cast<DWORD_PTR>(mode));
+        }
         control(0, L"BUTTON", localization::Text(L"settings.shortcut.add"), WS_TABSTOP, kShortcutEditorAdd);
         control(0, L"BUTTON", localization::Text(L"settings.shortcut.delete"), WS_TABSTOP, kShortcutEditorDelete);
         control(0, L"BUTTON", localization::Text(L"settings.shortcut.update"), WS_TABSTOP, kShortcutEditorUpdate);
@@ -389,7 +369,7 @@ static LRESULT CALLBACK AnnotShortcutEditorProc(HWND hWnd, UINT msg, WPARAM wPar
             for (const auto& binding : DefaultAnnotToolShortcuts()) {
                 if (!binding.ctrl || binding.alt || binding.shift || binding.vk < '0' || binding.vk > '9') continue;
                 const bool taken = std::any_of(ctx->bindings.begin(), ctx->bindings.end(), [&](const auto& other) {
-                    return other.vk == binding.vk && other.ctrl && !other.alt && !other.shift;
+                    return AnnotToolShortcutChordId(other) == AnnotToolShortcutChordId(binding);
                 });
                 if (!taken) ctx->bindings.push_back(binding);
             }
@@ -406,7 +386,7 @@ static LRESULT CALLBACK AnnotShortcutEditorProc(HWND hWnd, UINT msg, WPARAM wPar
                 if (!((key.vk >= '1' && key.vk <= '9') || (key.vk >= VK_F1 && key.vk <= VK_F24))) continue;
                 if (!ParseAnnotToolShortcutKeyForUser(shortcut_key_model::Format(key.vk, true, false, false), binding)) continue;
                 if (std::none_of(ctx->bindings.begin(), ctx->bindings.end(), [&](const auto& other) {
-                    return other.vk == binding.vk && other.ctrl && !other.alt && !other.shift;
+                    return AnnotToolShortcutChordId(other) == AnnotToolShortcutChordId(binding);
                 })) { found = true; break; }
             }
             if (!found) {

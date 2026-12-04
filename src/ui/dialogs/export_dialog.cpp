@@ -1,3 +1,5 @@
+#include "ui/listbox_presentation.h"
+#include "app/readonly_viewer_launch.h"
 #include "settings/settings.h"
 #include "ui/dialogs/export_dialog.h"
 #include "ui/dialogs/dialogs.h"
@@ -124,8 +126,7 @@ static void ResizeExportClient(HWND window, int width, int height) {
                  height + (outer.bottom - outer.top - client.bottom), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void PlaceExportPopup(HWND window, HWND owner) {
-    PlaceOwnedPopupAtAppTopLeft(window, owner);
+static void ClampExportPopupToWorkArea(HWND window, HWND owner) {
     RECT frame{};
     MONITORINFO monitor{sizeof(monitor)};
     if (!GetWindowRect(window, &frame) ||
@@ -134,6 +135,11 @@ static void PlaceExportPopup(HWND window, HWND owner) {
     const LONG x = std::max(work.left, std::min(frame.left, work.right - (frame.right - frame.left)));
     const LONG y = std::max(work.top, std::min(frame.top, work.bottom - (frame.bottom - frame.top)));
     SetWindowPos(window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void PlaceExportPopup(HWND window, HWND owner) {
+    PlaceOwnedPopupAtAppTopLeft(window, owner);
+    ClampExportPopupToWorkArea(window, owner);
 }
 static bool s_lastNoteMarkupMathPlaceholder = false;
 static std::wstring s_lastNoteMarkupMathPlaceholderText = L"[math]";
@@ -322,7 +328,7 @@ static LRESULT CALLBACK ExportResultsDialogProc(HWND hWnd, UINT msg, WPARAM wPar
         const int rowY = listY + listHeight + gap;
         MoveWindow(heading, margin, margin, width, headingHeight, FALSE);
         MoveWindow(ctx->list, margin, listY, width, listHeight, FALSE);
-        SetListWide(ctx->list);
+        ui::UpdateListBoxHorizontalExtent(ctx->list);
         MoveWindow(open, margin, rowY, openWidth, height, FALSE);
         MoveWindow(folder, margin + openWidth + gap, rowY, folderSize.cx, height, FALSE);
         MoveWindow(close, margin + width - closeSize.cx, rowY, closeSize.cx, height, FALSE);
@@ -544,6 +550,7 @@ struct ExportDialogState {
     std::wstring exportingMergedPath;
     ExportDialogKind preset = ExportDialogKind::PdfAll;
     ExportDialogKind outputTargetKind = ExportDialogKind::PdfAll;
+    std::optional<ExportDialogKind> actionLayoutKind;
     std::wstring suggestedOutputName;
     HWND outputFolderTooltip{};
     std::wstring outputFolderTooltipText;
@@ -608,20 +615,13 @@ struct ExportDialogState {
     HWND btnSaveClroNormalizationDefault{};
     HWND btnSet{};
     HWND btnUpdateReservation{};
-    HWND btnSaveQuickPdf{};
-    HWND btnSaveQuickNote{};
-    HWND btnShowQuickSettings{};
-    HWND btnClearReservations{};
-    HWND btnExecuteReservation{};
+    HWND btnQuickActions{};
+    HWND btnQueueActions{};
     HWND btnExecuteAll{};
     HWND btnMergeReservations{};
-    HWND btnMoveReservationUp{};
-    HWND btnMoveReservationDown{};
-    HWND btnRemoveReservation{};
     HWND labelInlineError{};
     HWND labelReservationTitle{};
     HWND labelReservationList{};
-    HWND labelReservationOrder{};
     HWND reservationDivider{};
     HWND inlineErrorTarget{};
 };
@@ -679,6 +679,8 @@ constexpr int kExportDlgIdReservationList = 4210;
 constexpr int kExportDlgIdShowQuickSettings = 4211;
 constexpr int kExportDlgIdMergeReservations = 4212;
 constexpr int kExportDlgIdExecuteAll = 4213;
+constexpr int kExportDlgIdQuickActions = 4214;
+constexpr int kExportDlgIdQueueActions = 4215;
 
 static bool IsExportDlgChecked(HWND hWnd) {
     return hWnd && SendMessageW(hWnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -695,11 +697,12 @@ static std::wstring ReadDialogText(HWND hWnd) {
     return text;
 }
 
-static ExportDialogKind GetExportDialogKind(ExportDialogState* ctx);
+static ExportDialogKind GetExportDialogKind(const ExportDialogState* ctx);
 static bool BuildExportDialogResult(ExportDialogState* ctx, ExportDialogResult& outResult);
 static void UpdateReservationSummaryUi(ExportDialogState* ctx);
 static void UpdateReservationButtonsUi(ExportDialogState* ctx);
 static void LoadSelectedReservationOutputTarget(ExportDialogState* ctx);
+static void LayoutExportActions(const ExportDialogState& ctx, ExportDialogKind kind);
 
 static void UpdateOutputPathTooltips(ExportDialogState* ctx) {
     if (!ctx || !ctx->outputFolderTooltip || !ctx->editOutputFolder) return;
@@ -1161,7 +1164,7 @@ static void UpdateExportDialogSizeUi(ExportDialogState* ctx, int changedId) {
     }
 }
 
-static ExportDialogKind GetExportDialogKind(ExportDialogState* ctx) {
+static ExportDialogKind GetExportDialogKind(const ExportDialogState* ctx) {
     if (!ctx) return ExportDialogKind::PdfAll;
     if (IsExportDlgChecked(ctx->topPdf)) {
         if (IsExportDlgChecked(ctx->pdfPng)) return ExportDialogKind::PdfPng;
@@ -1228,6 +1231,8 @@ static std::wstring ReservationLabelForResult(const ExportDialogResult& result) 
 
 static void UpdateReservationSummaryUi(ExportDialogState* ctx) {
     if (!ctx || !ctx->labelReservationList) return;
+    SetWindowTextW(ctx->labelReservationTitle, localization::Format(L"export.reservation_list_title",
+        {{L"COUNT", std::to_wstring(ctx->reservedResults.size())}}).c_str());
     int selected = static_cast<int>(SendMessageW(ctx->labelReservationList, LB_GETCURSEL, 0, 0));
     SendMessageW(ctx->labelReservationList, LB_RESETCONTENT, 0, 0);
     if (ctx->reservedResults.empty()) {
@@ -1245,7 +1250,7 @@ static void UpdateReservationSummaryUi(ExportDialogState* ctx) {
     if (selected < 0) selected = 0;
     selected = std::min(selected, static_cast<int>(ctx->reservedResults.size()) - 1);
     SendMessageW(ctx->labelReservationList, LB_SETCURSEL, selected, 0);
-    SetListWide(ctx->labelReservationList);
+    ui::UpdateListBoxHorizontalExtent(ctx->labelReservationList);
     UpdateReservationButtonsUi(ctx);
 }
 
@@ -1367,13 +1372,9 @@ static void UpdateReservationButtonsUi(ExportDialogState* ctx) {
                              ? static_cast<int>(SendMessageW(ctx->labelReservationList, LB_GETCURSEL, 0, 0))
                              : LB_ERR;
     const int count = static_cast<int>(ctx->reservedResults.size());
-    EnableWindow(ctx->btnMoveReservationUp, selected > 0 && selected < count);
-    EnableWindow(ctx->btnMoveReservationDown, selected >= 0 && selected + 1 < count);
-    EnableWindow(ctx->btnRemoveReservation, selected >= 0 && selected < count);
     EnableWindow(ctx->btnUpdateReservation, selected >= 0 && selected < count);
-    EnableWindow(ctx->btnExecuteReservation, selected >= 0 && selected < count);
+    EnableWindow(ctx->btnQueueActions, count > 0);
     EnableWindow(ctx->btnExecuteAll, count > 0);
-    EnableWindow(ctx->btnClearReservations, count > 0);
     EnableWindow(ctx->btnMergeReservations, CanMergePdfReservations(ctx));
     EnableWindow(GetDlgItem(ctx->hwnd, IDOK), ctx->hasPdf || ctx->hasNote);
     EnableWindow(ctx->btnSet, ctx->hasPdf || ctx->hasNote);
@@ -1558,6 +1559,11 @@ static void UpdateExportDialogUi(ExportDialogState* ctx) {
     }
 
     UpdateExportDialogSizeUi(ctx, /*changedId=*/0);
+    if (ctx->actionLayoutKind != kind) {
+        ctx->actionLayoutKind = kind;
+        LayoutExportActions(*ctx, kind);
+        if (IsWindowVisible(ctx->hwnd)) ClampExportPopupToWorkArea(ctx->hwnd, GetWindow(ctx->hwnd, GW_OWNER));
+    }
 
     InvalidateRect(ctx->hwnd, nullptr, TRUE);
     UpdateWindow(ctx->hwnd);
@@ -1879,21 +1885,6 @@ static bool StoreReservation(ExportDialogState* ctx, ExportDialogResult result) 
     return true;
 }
 
-static void SwitchCategoryAfterSet(ExportDialogState* ctx, ExportDialogKind justStoredKind) {
-    if (!ctx) return;
-    if (IsPdfExportKind(justStoredKind) && ctx->hasNote) {
-        CheckRadioButton(ctx->hwnd, kExportDlgIdTopPdf, kExportDlgIdTopNote, kExportDlgIdTopNote);
-        UpdateExportDialogUi(ctx);
-    } else if (IsNoteExportKind(justStoredKind) && ctx->hasPdf) {
-        CheckRadioButton(ctx->hwnd, kExportDlgIdTopPdf, kExportDlgIdTopNote, kExportDlgIdTopPdf);
-        UpdateExportDialogUi(ctx);
-    }
-    // The destination controls now describe the next output, not the last
-    // reservation. Require an explicit list selection before allowing update.
-    if (ctx->labelReservationList) SendMessageW(ctx->labelReservationList, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
-    UpdateReservationButtonsUi(ctx);
-}
-
 static void DestroyExportDialog(HWND window, ExportDialogState* ctx) {
     if (ctx && ctx->modalOwner) ctx->modalOwner->Restore();
     DestroyWindow(window);
@@ -1907,22 +1898,16 @@ static void ExecuteReservations(ExportDialogState* ctx, const std::vector<Export
     ExecuteUnifiedExports(GetWindow(ctx->hwnd, GW_OWNER), results);
 }
 
-static void LayoutExportActions(ExportDialogState& ctx, int errorY) {
+static void LayoutExportActions(const ExportDialogState& ctx, ExportDialogKind kind) {
     const HWND window = ctx.hwnd;
     const int margin = ExportUiPixels(window, 12);
     const int gap = ExportUiPixels(window, 8);
-    const auto current = {GetDlgItem(window, IDOK), ctx.btnSet};
-    const auto quick = {ctx.btnSaveQuickPdf, ctx.btnSaveQuickNote, ctx.btnShowQuickSettings};
-    const auto edit = {ctx.btnMoveReservationUp, ctx.btnMoveReservationDown, ctx.btnUpdateReservation,
-                       ctx.btnRemoveReservation, ctx.btnClearReservations};
-    const auto execute = {ctx.btnExecuteReservation, ctx.btnExecuteAll, ctx.btnMergeReservations};
+    const auto current = {GetDlgItem(window, IDOK), ctx.btnSet, ctx.btnQuickActions};
+    const auto execute = {ctx.btnUpdateReservation, ctx.btnMergeReservations, ctx.btnExecuteAll};
     const HWND close = GetDlgItem(window, IDCANCEL);
     const auto closeSize = ExportButtonSize(close);
-    const int width = std::max({540, ExportButtonRowWidth(current, gap), ExportButtonRowWidth(quick, gap),
-                               ExportButtonRowWidth(edit, gap),
-                               ExportButtonRowWidth(execute, gap) + static_cast<int>(closeSize.cx) + 2 * gap,
-                               static_cast<int>(ExportTextSize(ctx.labelReservationOrder,
-                                   ReadDialogText(ctx.labelReservationOrder)).cx)});
+    const int width = std::max({540, ExportButtonRowWidth(current, gap),
+                               ExportButtonRowWidth(execute, gap) + static_cast<int>(closeSize.cx) + 2 * gap});
 
     RECT folder{}, name{};
     GetWindowRect(ctx.editOutputFolder, &folder);
@@ -1947,28 +1932,67 @@ static void LayoutExportActions(ExportDialogState& ctx, int errorY) {
     const auto defaultSize = ExportButtonSize(ctx.btnSaveClroNormalizationDefault);
     MoveWindow(ctx.btnSaveClroNormalizationDefault, margin, defaults.top, defaultSize.cx, defaultSize.cy, FALSE);
 
+    HWND lastOption = ctx.editTextColorBackground;
+    if (kind == ExportDialogKind::PdfPng) lastOption = ctx.radioPngStyleViewer;
+    if (kind == ExportDialogKind::NoteText) lastOption = ctx.checkStripMarkup;
+    if (kind == ExportDialogKind::NoteMarkup) lastOption = ctx.btnSaveClroNormalizationDefault;
+    RECT option{};
+    GetWindowRect(lastOption, &option);
+    MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&option), 2);
+    const int errorY = option.bottom + gap;
     const int errorHeight = std::max(28, 2 * static_cast<int>(ExportTextSize(close, L"Ag").cy));
     MoveWindow(ctx.labelInlineError, margin, errorY, width, errorHeight, FALSE);
     int y = errorY + errorHeight + gap;
-    y += PlaceExportButtonRow(current, margin, y, gap) + gap;
-    y += PlaceExportButtonRow(quick, margin, y, gap) + 2 * gap;
+    y += PlaceExportButtonRow(current, margin, y, gap) + 2 * gap;
     MoveWindow(ctx.reservationDivider, margin, y, width, 2, FALSE);
     y += gap + 2;
-    const int titleHeight = std::max(18, static_cast<int>(ExportTextSize(ctx.labelReservationTitle,
-        ReadDialogText(ctx.labelReservationTitle)).cy));
-    MoveWindow(ctx.labelReservationTitle, margin, y, width, titleHeight, FALSE);
-    y += titleHeight;
-    const int hintHeight = std::max(18, static_cast<int>(ExportTextSize(ctx.labelReservationOrder,
-        ReadDialogText(ctx.labelReservationOrder)).cy));
-    MoveWindow(ctx.labelReservationOrder, margin, y, width, hintHeight, FALSE);
-    y += hintHeight + gap / 2;
+    const auto queueActionsSize = ExportButtonSize(ctx.btnQueueActions);
+    const int titleHeight = static_cast<int>(ExportTextSize(ctx.labelReservationTitle, L"Ag").cy);
+    MoveWindow(ctx.labelReservationTitle, margin, y + (queueActionsSize.cy - titleHeight) / 2,
+               width - queueActionsSize.cx - gap, titleHeight, FALSE);
+    MoveWindow(ctx.btnQueueActions, margin + width - queueActionsSize.cx, y,
+               queueActionsSize.cx, queueActionsSize.cy, FALSE);
+    y += queueActionsSize.cy + gap / 2;
     const int listHeight = std::max(54, 3 * static_cast<int>(SendMessageW(ctx.labelReservationList, LB_GETITEMHEIGHT, 0, 0)) + 4);
     MoveWindow(ctx.labelReservationList, margin, y, width, listHeight, FALSE);
     y += listHeight + gap;
-    y += PlaceExportButtonRow(edit, margin, y, gap) + gap;
     const int executionHeight = PlaceExportButtonRow(execute, margin, y, gap);
     MoveWindow(close, margin + width - closeSize.cx, y, closeSize.cx, std::max(executionHeight, static_cast<int>(closeSize.cy)), FALSE);
     ResizeExportClient(window, width + 2 * margin, y + std::max(executionHeight, static_cast<int>(closeSize.cy)) + margin);
+}
+
+static void ShowExportActionsMenu(const ExportDialogState& ctx, bool queue) {
+    const HWND button = queue ? ctx.btnQueueActions : ctx.btnQuickActions;
+    if (!IsWindowEnabled(button)) return;
+    RECT anchor{};
+    if (!GetWindowRect(button, &anchor)) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    auto add = [menu](int command, const wchar_t* textId, bool enabled = true) {
+        AppendMenuW(menu, MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED), command,
+                    localization::Text(textId).c_str());
+    };
+    if (queue) {
+        const int selected = static_cast<int>(SendMessageW(ctx.labelReservationList, LB_GETCURSEL, 0, 0));
+        const int count = static_cast<int>(ctx.reservedResults.size());
+        const bool hasSelection = selected >= 0 && selected < count;
+        add(kExportDlgIdExecuteReservation, L"export.execute_selected", hasSelection);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        add(kExportDlgIdMoveReservationUp, L"export.move_up", hasSelection && selected > 0);
+        add(kExportDlgIdMoveReservationDown, L"export.move_down", hasSelection && selected + 1 < count);
+        add(kExportDlgIdRemoveReservation, L"export.remove_selected", hasSelection);
+        add(kExportDlgIdClearReservations, L"export.clear_list", count > 0);
+    } else {
+        const auto kind = GetExportDialogKind(&ctx);
+        if (kind == ExportDialogKind::PdfAll && ctx.hasPdf) add(kExportDlgIdSaveQuickPdf, L"export.save_quick_pdf");
+        if (kind == ExportDialogKind::NoteText && ctx.hasNote) add(kExportDlgIdSaveQuickNote, L"export.save_quick_note");
+        add(kExportDlgIdShowQuickSettings, L"export.show_quick_settings");
+    }
+    TPMPARAMS placement{sizeof(TPMPARAMS), anchor};
+    const int command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                         anchor.left, anchor.bottom, ctx.hwnd, &placement);
+    DestroyMenu(menu);
+    if (command) SendMessageW(ctx.hwnd, WM_COMMAND, MAKEWPARAM(command, 0), 0);
 }
 
 static LRESULT CALLBACK ExportDialogProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2003,20 +2027,20 @@ static LRESULT CALLBACK ExportDialogProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
                                        cs->hInstance, nullptr);
 
         ctx->pdfAll = CreateWindowExW(0, L"BUTTON", localization::Text(L"export.annotated_pdf").c_str(),
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON,
                                       margin, row2Y, 150, rowH, hWnd, reinterpret_cast<HMENU>(kExportDlgIdPdfAll),
                                       cs->hInstance, nullptr);
         ctx->pdfPng = CreateWindowExW(0, L"BUTTON", localization::Text(L"export.single_page_png").c_str(),
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON,
                                       margin + 160, row2Y, 150, rowH, hWnd, reinterpret_cast<HMENU>(kExportDlgIdPdfPng),
                                       cs->hInstance, nullptr);
 
         ctx->noteText = CreateWindowExW(0, L"BUTTON", L"txt",
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON,
                                         margin, row2Y, 100, rowH, hWnd, reinterpret_cast<HMENU>(kExportDlgIdNoteText),
                                         cs->hInstance, nullptr);
         ctx->noteMarkup = CreateWindowExW(0, L"BUTTON", localization::Text(L"export.markup").c_str(),
-                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON,
                                           margin + 110, row2Y, 150, rowH, hWnd, reinterpret_cast<HMENU>(kExportDlgIdNoteMarkup),
                                           cs->hInstance, nullptr);
 
@@ -2288,31 +2312,22 @@ static LRESULT CALLBACK ExportDialogProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
         ctx->labelInlineError = CreateWindowExW(0, L"STATIC", L"",
                                                 WS_CHILD, 0, 0, 0, 0, hWnd, nullptr,
                                                 cs->hInstance, nullptr);
-        ctx->btnSaveQuickPdf = action(kExportDlgIdSaveQuickPdf, L"export.save_quick_pdf");
-        ctx->btnSaveQuickNote = action(kExportDlgIdSaveQuickNote, L"export.save_quick_note");
-        ctx->btnShowQuickSettings = action(kExportDlgIdShowQuickSettings, L"export.show_quick_settings");
+        ctx->btnQuickActions = action(kExportDlgIdQuickActions, L"export.quick_actions");
         ctx->reservationDivider = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
                                                    0, 0, 0, 0, hWnd, nullptr, cs->hInstance, nullptr);
-        ctx->labelReservationTitle = CreateWindowExW(0, L"STATIC", localization::Text(L"export.reservation_list_title").c_str(),
+        ctx->labelReservationTitle = CreateWindowExW(0, L"STATIC", L"",
                                                      WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hWnd, nullptr,
                                                      cs->hInstance, nullptr);
-        ctx->labelReservationOrder = CreateWindowExW(0, L"STATIC", localization::Text(L"export.reservation_order_hint").c_str(),
-                                                     WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hWnd, nullptr,
-                                                     cs->hInstance, nullptr);
+        ctx->btnQueueActions = action(kExportDlgIdQueueActions, L"export.queue_actions");
         ctx->labelReservationList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY |
                                                         LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL,
                                                     0, 0, 0, 0, hWnd,
                                                     reinterpret_cast<HMENU>(kExportDlgIdReservationList),
                                                     cs->hInstance, nullptr);
-        ctx->btnMoveReservationUp = action(kExportDlgIdMoveReservationUp, L"export.move_up");
-        ctx->btnMoveReservationDown = action(kExportDlgIdMoveReservationDown, L"export.move_down");
         ctx->btnUpdateReservation = action(kExportDlgIdUpdateReservation, L"export.update_reservation");
-        ctx->btnRemoveReservation = action(kExportDlgIdRemoveReservation, L"export.remove_selected");
-        ctx->btnClearReservations = action(kExportDlgIdClearReservations, L"export.clear_list");
-        ctx->btnExecuteReservation = action(kExportDlgIdExecuteReservation, L"export.execute_selected");
-        ctx->btnExecuteAll = action(kExportDlgIdExecuteAll, L"export.execute_all");
         ctx->btnMergeReservations = action(kExportDlgIdMergeReservations, L"export.merge_pdf_queue");
+        ctx->btnExecuteAll = action(kExportDlgIdExecuteAll, L"export.execute_all");
         HWND cancelBtn = action(IDCANCEL, L"common.close");
 
         auto applyFont = [&](HWND h) {
@@ -2375,17 +2390,10 @@ static LRESULT CALLBACK ExportDialogProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
         applyFont(ctx->btnSaveClroNormalizationDefault);
         applyFont(ctx->btnSet);
         applyFont(ctx->btnUpdateReservation);
-        applyFont(ctx->btnSaveQuickPdf);
-        applyFont(ctx->btnSaveQuickNote);
-        applyFont(ctx->btnShowQuickSettings);
-        applyFont(ctx->btnClearReservations);
-        applyFont(ctx->btnExecuteReservation);
+        applyFont(ctx->btnQuickActions);
+        applyFont(ctx->btnQueueActions);
         applyFont(ctx->btnExecuteAll);
-        applyFont(ctx->btnMoveReservationUp);
         applyFont(ctx->btnMergeReservations);
-        applyFont(ctx->labelReservationOrder);
-        applyFont(ctx->btnMoveReservationDown);
-        applyFont(ctx->btnRemoveReservation);
         applyFont(ctx->labelInlineError);
         applyFont(okBtn);
         applyFont(cancelBtn);
@@ -2470,7 +2478,6 @@ static LRESULT CALLBACK ExportDialogProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
             SendMessageW(ctx->checkMatchPdfPaneTextLayout, BM_SETCHECK, BST_CHECKED, 0);
         }
 
-        LayoutExportActions(*ctx, stdTextY + 75);
         UpdateReservationSummaryUi(ctx);
         SendMessageW(ctx->labelReservationList, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
         UpdateReservationButtonsUi(ctx);
@@ -2560,8 +2567,21 @@ static LRESULT CALLBACK ExportDialogProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
             ExportDialogResult current{};
             if (!BuildExportDialogResult(ctx, current)) return 0;
             if (!BuildExportOutputTarget(ctx, current)) return 0;
-            if (!StoreReservation(ctx, current)) return 0;
-            SwitchCategoryAfterSet(ctx, current.kind);
+            if (!StoreReservation(ctx, std::move(current))) return 0;
+            // Keep the current form and require an explicit selection to edit a reservation.
+            const HWND list = ctx->labelReservationList;
+            SendMessageW(list, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+            RECT bounds{};
+            if (GetClientRect(list, &bounds)) {
+                const int itemHeight = std::max(1, static_cast<int>(SendMessageW(list, LB_GETITEMHEIGHT, 0, 0)));
+                const int top = static_cast<int>(ctx->reservedResults.size()) - bounds.bottom / itemHeight;
+                SendMessageW(list, LB_SETTOPINDEX, std::max(0, top), 0);
+            }
+            UpdateReservationButtonsUi(ctx);
+            return 0;
+        }
+        if (id == kExportDlgIdQuickActions || id == kExportDlgIdQueueActions) {
+            if (ctx) ShowExportActionsMenu(*ctx, id == kExportDlgIdQueueActions);
             return 0;
         }
         if (id == kExportDlgIdExecuteAll) {

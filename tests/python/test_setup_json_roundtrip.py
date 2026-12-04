@@ -12,34 +12,25 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def production_sections(source: str) -> str:
+def production_sections(core_source: str, setup_source: str) -> str:
     # Exact function boundaries: fail if production code moves, never test a copy.
     ranges = [
-        ("static std::atomic<long> g_saveOperationCount{0};", "static std::atomic<uint64_t> g_editRevision{0};"),
-        ("void EnterSaveOperation() {", "void NotifyEditRevisionChanged() {"),
-        ("static bool IsSymlinkPath(", "static VerifiedThemeMeta* FindVerifiedMetaByFile("),
-        ("static bool ReadTextFileUtf8Limited(", "static bool ReadThemeFile("),
-        ("std::string WideToUTF8(", "namespace {\nconstexpr std::uint64_t kMaxBuildInfoManifestBytes"),
-        ("static std::string ReadTextFileUtf8(const std::filesystem::path& p) {", "static std::optional<bool> QuerySystemTouchpadInvertVertical("),
-        ("static bool ParseJsonStringToken(", "static bool WorkspaceJsonHasUnknownTopLevelFields("),
+        ("static std::string ReadTextFileUtf8(const std::filesystem::path& p) {", "[[nodiscard]] static std::filesystem::path QuarantineCorruptSetupJson("),
         ("static bool SetupJsonHasUnknownTopLevelFields(", "static std::wstring SetupJsonAutoUpdateBlockedReason("),
-        ("static std::optional<int> ParseJsonIntField(", "static std::optional<int> ParseJsonColor("),
-        ("[[nodiscard]] static std::filesystem::path QuarantineCorruptSetupJson(", "static std::wstring WorkspaceConfigRootKeyForCompare("),
+        ("[[nodiscard]] static std::filesystem::path QuarantineCorruptSetupJson(", "static bool SetupJsonHasUnknownTopLevelFields("),
         ("static setup_json_policy::AutoUpdateDecision ResolveSetupJsonAutoUpdateDecision(", "static bool ReadExistingSetupJsonForAutoUpdate("),
-        ("// Locate only a top-level value,", "static bool ParseShortcutKeyToken("),
         ("static std::filesystem::path ResolveSetupJsonPath(", "static bool WriteSetupJsonFile("),
         ("std::vector<std::wstring> LoadSetupTempExternalLectureDirs() {", "bool PersistSetupTempExternalLectureDirs("),
-        ("static bool ReplaceOrInsertJsonArrayField(std::string& json,", "static bool RemoveJsonScalarOrArrayField("),
-        ("struct VerifiedThemeMeta {", "static std::wstring g_themeCurrentFile;"),
-        ("static bool IsSafeThemeFileId(", "static std::filesystem::path ThemeFilePathFromId("),
-        ("static std::optional<COLORREF> ParseJsonColorField(", "static bool ParseThemeBlock("),
-        ("static void WriteThemeObject(std::ostream& os, const std::string& indent, const ThemeColors& theme) {", "static std::string ReadTextFileUtf8(const std::filesystem::path& p);"),
-        ("static void WorkspaceSafeDirs(", "static void WriteThemeObject(std::ostream& os, const std::string& indent, const ThemeColors& theme) {"),
-        ("static std::vector<VerifiedThemeMeta> g_themeVerified;", "static std::wstring g_themeLastDisplayEn;"),
-        ("[[nodiscard]] static bool WriteThemeConfig(", "void SetPaletteCustomColor("),
+        ("static bool InsertJsonFieldAfterAnchor(", "bool PersistAnnotToolUiConfigToSetupJson("),
     ]
     sections = []
+    for signature in ("std::string WideToUTF8(", "std::wstring UTF8ToWide("):
+        assert core_source.count(signature) == 1, signature
+        start = core_source.index(signature)
+        end = core_source.index("\n}\n", start) + len("\n}\n")
+        sections.append(core_source[start:end])
     for start, end in ranges:
+        source = setup_source
         assert source.count(start) == 1, start
         first = source.index(start)
         last = source.index(end, first)
@@ -78,26 +69,43 @@ class SetupJsonRoundTripTests(unittest.TestCase):
 #include <string>
 #include <vector>
 #include "core/atomic_write.h"
+#include "core/annot_tool_ui_config.h"
+#include "core/config_json_values.h"
+#include "core/json_fields.h"
+#include "core/save_operation_state.h"
 #include "core/workspace_layout.h"
 #include "diagnostics/normal_operations.h"
 #include "core/text_encoding.h"
+#include "core/utf8_file_read.h"
 #include "core/json_string.h"
 #include "core/json_number_token.h"
 #include "core/theme_types.h"
+#include "theme/theme_config_format.h"
+#include "theme/theme_config_store.h"
 #include "core/workspace_config.h"
 #include "core/setup_json_policy.h"
 #include "lecture_order/priority_policy.h"
+#include "workspace/managed_config_write.h"
+#include "workspace/setup_workspace_path.h"
 WorkspaceConfig g_config;
 static constexpr std::uint64_t kMaxSetupJsonBytes = 256ull * 1024ull;
-static std::optional<std::string> ParseJsonStringField(const std::string&, const std::string&);
-static bool ReplaceOrInsertJsonStringField(std::string&, const std::string&, const std::string&);
-void EnterSaveOperation();
-void LeaveSaveOperation();
+using json_fields::CollectTopLevelJsonObjectKeys;
+using json_fields::IsSyntacticallyValidJsonLite;
+using json_fields::FindJsonFieldValueRange;
+using json_fields::ParseJsonArrayElements;
+using json_fields::ParseJsonStringArrayField;
+using json_fields::ParseJsonStringField;
+using json_fields::ParseJsonStringToken;
+using json_fields::ParseJsonValueLite;
+using json_fields::ReplaceOrInsertJsonArrayField;
+using json_fields::SkipJsonWhitespace;
+using config_json_values::ColorToHex;
+using config_json_values::ParseJsonColorField;
+using config_json_values::ParseJsonIntField;
+using json_fields::ReplaceOrInsertJsonStringField;
 '''
             source = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8")
-            header = (REPO_ROOT / "src/core/app_core.h").read_text(encoding="utf-8")
-            guard = header[header.index("struct SaveOperationGuard {"):
-                           header.index("void InstallGlobalBeepFilter();")]
+            setup_source = (REPO_ROOT / "src/workspace/setup_json_store.cpp").read_text(encoding="utf-8")
             importer = (REPO_ROOT / "src/workspace/workspace_config_io.cpp").read_text(encoding="utf-8")
             importer_helpers = importer[importer.index("static std::string TrimAsciiForSettingsBundle("):
                                         importer.index("static bool EquivalentSettingsPathText(")]
@@ -105,12 +113,18 @@ void LeaveSaveOperation();
             viewer_helpers = viewer[viewer.index("std::string EscapeJsonString("):
                                     viewer.index("bool JsonBoolMember(")]
             checks = (REPO_ROOT / "tests/unit/setup_json_tests.cpp").read_text(encoding="utf-8")
-            generated.write_text(preamble + guard + production_sections(source) + importer_helpers + viewer_helpers + checks, encoding="utf-8")
+            generated.write_text(preamble + production_sections(source, setup_source) + importer_helpers + viewer_helpers + checks, encoding="utf-8")
             executable = app / "setup_json_tests.exe"
             subprocess.run([
                 compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-function", "-static-libgcc", "-static-libstdc++",
-                "-Isrc", str(generated), "-o", str(executable),
+                "-Isrc", str(generated), "src/core/json_fields.cpp",
+                "src/core/config_json_values.cpp", "src/core/utf8_file_read.cpp",
+                "src/core/save_operation_state.cpp",
+                "src/workspace/setup_workspace_path.cpp", "src/workspace/managed_config_write.cpp",
+                "src/core/annot_tool_ui_config.cpp", "src/core/annot_tool_definition.cpp", "src/theme/theme_config_format.cpp",
+                "src/theme/theme_config_store.cpp",
+                "-o", str(executable),
             ], cwd=REPO_ROOT, check=True, timeout=90)
             environment = dict(os.environ)
             environment["PATH"] = str(Path(compiler).parent) + os.pathsep + environment["PATH"]

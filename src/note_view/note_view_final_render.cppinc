@@ -49,12 +49,12 @@ constexpr int kFinalNoteHorizontalPaddingPx = 8;
     DWORD selectionEnd = 0;
     SendMessageW(hWnd, EM_GETSEL, reinterpret_cast<WPARAM>(&selectionStart),
                  reinterpret_cast<LPARAM>(&selectionEnd));
-    const auto start = IsRichEditControl(hWnd)
+    const auto start = note_view::IsRichEditControl(hWnd)
         ? note::NoteSourceLineMap::RichEditSelectionEndpointToCanonicalOffset(
               textCore.source_line_map(), static_cast<size_t>(selectionStart))
         : std::optional<note::Utf16CodeUnitOffset>{note::Utf16CodeUnitOffset{
               std::min(static_cast<size_t>(selectionStart), textCore.text_length())}};
-    const auto end = IsRichEditControl(hWnd)
+    const auto end = note_view::IsRichEditControl(hWnd)
         ? note::NoteSourceLineMap::RichEditSelectionEndpointToCanonicalOffset(
               textCore.source_line_map(), static_cast<size_t>(selectionEnd))
         : std::optional<note::Utf16CodeUnitOffset>{note::Utf16CodeUnitOffset{
@@ -95,7 +95,7 @@ constexpr int kFinalNoteHorizontalPaddingPx = 8;
     const note::NoteTextCore& textCore,
     size_t rawOffset) noexcept {
     rawOffset = std::min(rawOffset, textCore.text_length());
-    if (!IsRichEditControl(hWnd)) return std::optional<size_t>{rawOffset};
+    if (!note_view::IsRichEditControl(hWnd)) return std::optional<size_t>{rawOffset};
     return note::NoteSourceLineMap::CanonicalOffsetToRichEditIndex(
         textCore.source_line_map(), {rawOffset});
 }
@@ -180,7 +180,7 @@ constexpr int kFinalNoteHorizontalPaddingPx = 8;
     const note::NoteTextCore* textCore = CurrentNoteTextCore();
     if (!textCore || !textCore->valid()) return std::nullopt;
     const auto mapCommittedOffset = [&](size_t richEditOffset) -> std::optional<size_t> {
-        if (!IsRichEditControl(hWnd)) {
+        if (!note_view::IsRichEditControl(hWnd)) {
             return std::min(richEditOffset, textCore->text_length());
         }
         const auto canonical = note::NoteSourceLineMap::RichEditSelectionEndpointToCanonicalOffset(
@@ -235,7 +235,7 @@ constexpr int kFinalNoteHorizontalPaddingPx = 8;
 // branch afterwards.
 static bool ApplyFinalNoteNativeFallbackFormatRect(HWND hWnd) noexcept {
     if (!FinalRenderRouteEnabled(hWnd)) return false;
-    if (!IsRichEditControl(hWnd)) return true;
+    if (!note_view::IsRichEditControl(hWnd)) return true;
 
     LocalNoteViewContext& context = GetViewContext(hWnd);
     if (context.finalNativeFallbackFormatSyncInProgress) return true;
@@ -300,69 +300,25 @@ static bool ApplyFinalNoteNativeFallbackFormatRect(HWND hWnd) noexcept {
     note::Span selection,
     note::Utf16CodeUnitOffset caret,
     note::NotePresentationOwnerInput* out) noexcept {
-    if (!hWnd || !out || !textCore.valid() || textCore.logical_line_count() == 0) return false;
-    note::NotePresentationOwnerInput input;
-    input.render_active = true;
-    input.editor_text_core_current = true;
-    input.ime_preedit = isImePreedit;
-    input.ime_preedit_can_reuse_committed_layout = isImePreedit;
-    input.visible_lines = {{0}, {textCore.logical_line_count()}};
-
-    std::optional<note::LineIndex> firstLine;
-    std::optional<note::LineIndex> lastLine;
-    if (isImePreedit) {
-        firstLine = imeLine;
-        lastLine = imeLine;
-    } else {
-        firstLine = FinalLineAtOffset(textCore, selection.start);
-        const note::Utf16CodeUnitOffset selectionLast =
-            selection.end > selection.start ? note::Utf16CodeUnitOffset{selection.end.value - 1}
-                                            : caret;
-        lastLine = FinalLineAtOffset(textCore, selectionLast);
-    }
-    // IME caret coordinates include transient text and can exceed the
-    // committed source length at EOF. Its canonical anchor already owns a
-    // logical row; never reinterpret the virtual caret as a source offset.
-    const std::optional<note::LineIndex> caretLine = isImePreedit
-        ? imeLine : FinalLineAtOffset(textCore, caret);
-    if (!firstLine.has_value() || !lastLine.has_value() || !caretLine.has_value()) return false;
-    input.caret_line = caretLine->value;
-
-    bool requestRaw = false;
-    if (isImePreedit) {
-        requestRaw = true;
-    } else {
+    if (!hWnd || !out) return false;
+    note::NotePresentationEditorFacts facts;
+    if (!isImePreedit) {
         const bool vimNormal = g_noteVimModeEnabled && g_noteNormalMode;
         const HWND focus = GetFocus();
         const HWND owner = g_hMainWnd ? g_hMainWnd : GetParent(hWnd);
         // Normal-mode commands are dispatched by the main window, not by
         // RichEdit. It still owns this note's caret; an unrelated pane or
         // dialog does not. Keep the Insert-mode focus rule unchanged.
-        const bool focused = focus == hWnd || (vimNormal && owner && focus == owner);
-        const bool openingStructured = g_noteOpeningFocusVisualHold && !g_notePointerMovedCaretRaw;
-        const bool linkGrace = NoteLinkRenderGraceRemainingMs() > 0 &&
-            !g_notePointerMovedCaretRaw;
-        const bool linkInsertion = g_linkPending.active && !g_linkPending.id.empty();
-        const bool vimVisual = vimNormal && g_noteNormalVisualMode;
-        if (focused && !openingStructured && !linkGrace && !linkInsertion &&
-            !g_ctrlRenderSelecting && !g_ctrlRenderSelected) {
-            if (vimNormal) {
-                requestRaw = !vimVisual && g_noteVimCaretLineRawTextVisible;
-                firstLine = caretLine;
-                lastLine = caretLine;
-            } else {
-                requestRaw = true;
-            }
-        }
+        facts.focused = focus == hWnd || (vimNormal && owner && focus == owner);
+        facts.vim_normal = vimNormal;
+        facts.vim_visual = vimNormal && g_noteNormalVisualMode;
+        facts.vim_caret_line_raw_text_visible = g_noteVimCaretLineRawTextVisible;
+        facts.opening_structured_hold = g_noteOpeningFocusVisualHold && !g_notePointerMovedCaretRaw;
+        facts.link_render_grace = NoteLinkRenderGraceRemainingMs() > 0 && !g_notePointerMovedCaretRaw;
+        facts.link_insertion = g_linkPending.active && !g_linkPending.id.empty();
+        facts.ctrl_render_selection = g_ctrlRenderSelecting || g_ctrlRenderSelected;
     }
-    if (requestRaw) {
-        const size_t first = std::min(firstLine->value, lastLine->value);
-        const size_t last = std::max(firstLine->value, lastLine->value);
-        if (last >= textCore.logical_line_count()) return false;
-        input.requested_editor_lines.push_back({{first}, {last + 1}});
-    }
-    *out = std::move(input);
-    return true;
+    return note::BuildNotePresentationOwnerInput(textCore, isImePreedit, imeLine, selection, caret, facts, out);
 }
 
 [[nodiscard]] bool BuildFinalImePreedit(
@@ -867,39 +823,34 @@ static bool RefreshFinalNoteRenderFrame(
     const std::optional<note::TextEdit>& acceptedEdit = std::nullopt) {
     if (!hWnd) return false;
     LocalNoteViewContext& context = GetViewContext(hWnd);
-    if (context.finalRenderPublicationInProgress) {
-        context.finalRenderPublicationPending = true;
+
+    // Each pass measures and publishes; re-entry, replay and the pass limit
+    // are decided by note::RunNoteRenderFinalPublicationPasses.
+    struct PublicationWork final : note::NoteRenderFinalPublicationWork {
+        HWND hWnd;
+        const std::optional<note::TextEdit>& acceptedEdit;
+        PublicationWork(HWND window, const std::optional<note::TextEdit>& edit)
+            : hWnd(window), acceptedEdit(edit) {}
+        bool RunPass(bool firstPass) override {
+            return RefreshFinalNoteRenderFrameOnce(hWnd, firstPass ? acceptedEdit : std::nullopt);
+        }
+        void OnReplay(int pass, bool published) override {
+            if (!preview_trace::IsEnabled()) return;
+            RECT client{};
+            GetClientRect(hWnd, &client);
+            preview_trace::Append(L"FinalNoteGeometryReplay",
+                L"pass=" + std::to_wstring(pass) + L" published=" + preview_trace::Bool(published) +
+                L" client=" + std::to_wstring(client.right) + L"x" + std::to_wstring(client.bottom));
+        }
+    } work{hWnd, acceptedEdit};
+    const note::NoteRenderFinalPublicationResult result = note::RunNoteRenderFinalPublicationPasses(
+        context.finalRenderPublicationInProgress, context.finalRenderPublicationPending, work);
+
+    switch (result.outcome) {
+    case note::NoteRenderFinalPublicationOutcome::Reentered:
         return context.finalRenderState.has_frame();
-    }
-
-    constexpr int kMaxPublicationPasses = 3;
-    std::optional<note::TextEdit> passEdit = acceptedEdit;
-    bool published = false;
-    for (int pass = 0; pass < kMaxPublicationPasses; ++pass) {
-        bool replayRequested = false;
-        {
-            context.finalRenderPublicationPending = false;
-            context.finalRenderPublicationInProgress = true;
-            struct ScopedFinalPublicationReset {
-                LocalNoteViewContext& context;
-                ~ScopedFinalPublicationReset() { context.finalRenderPublicationInProgress = false; }
-            } publicationReset{context};
-            published = RefreshFinalNoteRenderFrameOnce(hWnd, passEdit);
-            replayRequested = context.finalRenderPublicationPending;
-        }
-
-        if (replayRequested) {
-            if (preview_trace::IsEnabled()) {
-                RECT client{};
-                GetClientRect(hWnd, &client);
-                preview_trace::Append(L"FinalNoteGeometryReplay",
-                    L"pass=" + std::to_wstring(pass) + L" published=" + preview_trace::Bool(published) +
-                    L" client=" + std::to_wstring(client.right) + L"x" + std::to_wstring(client.bottom));
-            }
-            passEdit.reset();
-            continue;
-        }
-        if (!published || !context.finalRenderState.has_frame()) return false;
+    case note::NoteRenderFinalPublicationOutcome::Settled:
+        if (!result.published || !context.finalRenderState.has_frame()) return false;
         // Native dispatch can leave its caret at raw transport coordinates.
         // Publish the final geometry before returning from the event, including
         // IME cursor-only/partial-result events that have no WM_CHAR hook.
@@ -908,9 +859,9 @@ static bool RefreshFinalNoteRenderFrame(
         // IME notification. Predictions also need this final, not raw, origin.
         SyncNoteImeCandidateWindowToCaret(hWnd);
         return context.finalRenderState.has_frame();
+    case note::NoteRenderFinalPublicationOutcome::Exhausted:
+        break;
     }
-
-    context.finalRenderPublicationPending = false;
     preview_trace::Append(L"FinalNoteGeometryReplay", L"exhausted; native fallback");
     // The last replay still caused a synchronous geometry invalidation. Do
     // not expose a frame whose placement may describe an earlier client size.

@@ -9,6 +9,10 @@ param (
     [ValidateSet("ja", "en")]
     [string]$Locale = "ja",
     [string]$ArtifactName = "pdf_note_workspace",
+    # Test-only build: compiles the UI automation scenarios and turns them on
+    # with PDF_NOTE_ENABLE_UI_AUTOMATION=1. It always gets its own executable
+    # name and object directory, so it can never replace the distributed app.
+    [switch]$UiAutomation,
     [int]$FailureTailLines = 80
 )
 
@@ -349,7 +353,8 @@ function Write-BuildInfoManifest {
         [Parameter(Mandatory)][string]$Version,
         [Parameter(Mandatory)][string]$Edition,
         [Parameter(Mandatory)][string]$Locale,
-        [string[]]$ArtifactPaths = @()
+        [string[]]$ArtifactPaths = @(),
+        [bool]$UiAutomation = $false
     )
 
     if (-not (Test-Path -LiteralPath $OutputExePath)) {
@@ -362,6 +367,7 @@ function Write-BuildInfoManifest {
         ("version`t{0}" -f $Version),
         ("edition`t{0}" -f $Edition.ToLowerInvariant()),
         ("locale`t{0}" -f $Locale),
+        ("ui_automation`t{0}" -f $(if ($UiAutomation) { 1 } else { 0 })),
         ("build_timestamp`t{0}" -f $buildTimestamp)
     )
 
@@ -495,6 +501,20 @@ try {
     $cCompiler = "gcc"
     $resourceCompiler = "windres"
     $artifactAliasSpecified = $PSBoundParameters.ContainsKey("ArtifactName")
+    $uiAutomationArtifactSuffix = "_ui_automation"
+    if ($UiAutomation) {
+        if (-not $artifactAliasSpecified) {
+            $ArtifactName = "pdf_note_workspace" + $uiAutomationArtifactSuffix
+        }
+        if (-not $ArtifactName.EndsWith($uiAutomationArtifactSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "A UI automation build must use an executable name ending in '$uiAutomationArtifactSuffix' so it cannot be mistaken for the distributed app."
+        }
+        # Keep its objects apart from the distributed build's.
+        $artifactAliasSpecified = $true
+    }
+    elseif ($ArtifactName.EndsWith($uiAutomationArtifactSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "The executable name '$ArtifactName' is reserved for UI automation builds; pass -UiAutomation."
+    }
     if ($ArtifactName -notmatch '^[A-Za-z0-9._-]+$') {
         throw "ArtifactName must be a file-name-safe alias."
     }
@@ -529,6 +549,14 @@ try {
     $buildSources = $buildSourcesJson | ConvertFrom-Json
 
     $sourceFiles = @($buildSources.BuildSourceFiles)
+    if ($UiAutomation) {
+        $uiAutomationSourceFiles = @($buildSources.UiAutomationSourceFiles)
+        if ($uiAutomationSourceFiles.Count -eq 0) {
+            Write-Host "No UI automation source files are defined in scripts/build/build_sources.json." -ForegroundColor Red
+            exit 1
+        }
+        $sourceFiles += $uiAutomationSourceFiles
+    }
     $TranslationUnitDesign = $buildSources.TranslationUnitDesign
     if ($sourceFiles.Count -eq 0) {
         Write-Host "No build source files are defined in scripts/build/build_sources.json." -ForegroundColor Red
@@ -633,11 +661,13 @@ try {
     }
     $flags += if ($Edition -eq "Lite") { "-DPDF_NOTE_LITE_EDITION=1" } else { "-DPDF_NOTE_LITE_EDITION=0" }
     $flags += if ($Locale -eq "en") { "-DPDF_NOTE_LOCALE_EN=1" } else { "-DPDF_NOTE_LOCALE_EN=0" }
+    $flags += if ($UiAutomation) { "-DPDF_NOTE_ENABLE_UI_AUTOMATION=1" } else { "-DPDF_NOTE_ENABLE_UI_AUTOMATION=0" }
 
     Write-Host "Building PDF Note Workspace..." -ForegroundColor Cyan
     Write-Host ("Configuration: {0}" -f $configuration) -ForegroundColor Cyan
     Write-Host ("Edition: {0}" -f $Edition) -ForegroundColor Cyan
     Write-Host ("Locale: {0}" -f $Locale) -ForegroundColor Cyan
+    Write-Host ("UI automation: {0}" -f $(if ($UiAutomation) { "on (test build)" } else { "off" })) -ForegroundColor Cyan
     Write-Host ("Artifact: {0}" -f $outputExeName) -ForegroundColor Cyan
     Write-Verbose ("Compiler flags: {0}" -f ($flags -join " "))
 
@@ -1060,7 +1090,7 @@ try {
     }
 
     $buildInfoArtifactPaths = Sync-AppRuntimeArtifacts -OutputExePath $outputExe -BinDir $binDir -Compiler $compiler
-    Write-BuildInfoManifest -ManifestPath $buildInfoManifestPath -OutputExePath $outputExe -Version $appVersion -Edition $Edition -Locale $Locale -ArtifactPaths $buildInfoArtifactPaths
+    Write-BuildInfoManifest -ManifestPath $buildInfoManifestPath -OutputExePath $outputExe -Version $appVersion -Edition $Edition -Locale $Locale -ArtifactPaths $buildInfoArtifactPaths -UiAutomation ([bool]$UiAutomation)
     Write-OutBuildSource -OutRoot $outRoot -RepoRoot $repoRoot -Artifact ("{0}.{1}" -f $ArtifactName, $Edition.ToLowerInvariant())
 
     Set-ContentWithRetry -Path $signatureJsonPath -Value $signatureJson -Encoding UTF8

@@ -50,7 +50,8 @@ MainMenuStateSnapshot CaptureMainMenuStateSnapshot() {
     state.hasCurrentPdf = HasExportablePdf();
     state.hasCurrentImage = g_pdf.kind == DocKind::Image;
     state.hasCurrentNote = !g_currentNotePath.empty();
-    state.hasStagedDiffs = file_output::HasAnyStagedDiffs();
+    const auto stagedDiffs = file_output::ListStagedDiffEntries();
+    state.hasStagedDiffs = !stagedDiffs.empty();
     preview_trace::Append(
         L"CaptureMainMenuStateSnapshot",
         L"after_has_staged elapsed_ms=" + preview_trace::ElapsedMs(startTick) +
@@ -61,9 +62,9 @@ MainMenuStateSnapshot CaptureMainMenuStateSnapshot() {
     state.noteNeedsIntegrate = g_noteNeedsIntegrate;
     state.annotsNeedsIntegrate = g_annotsNeedsIntegrate;
     state.hasCurrentNoteStage = g_noteNeedsIntegrate;
-    if (!state.hasCurrentNoteStage && !g_currentNotePath.empty()) {
+    if (state.hasStagedDiffs && !state.hasCurrentNoteStage && state.hasCurrentNote) {
         const std::wstring currentNoteKey = NormalizePathKey(g_currentNotePath);
-        for (const auto& entry : file_output::ListStagedDiffEntries()) {
+        for (const auto& entry : stagedDiffs) {
             if (entry.kind != file_output::StagedDiffKind::Note) continue;
             if (NormalizePathKey(entry.targetPath) == currentNoteKey) {
                 state.hasCurrentNoteStage = true;

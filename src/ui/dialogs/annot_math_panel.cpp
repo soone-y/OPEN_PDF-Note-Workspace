@@ -407,7 +407,7 @@ std::wstring InspectorEditableText(const Annotation& ann) {
 
 void SetAnnotInspectorEditable(HWND hWnd, AnnotInspectorCtx* ctx, bool editable) {
     if (!ctx) return;
-    ctx->editable = editable && !IsPdfPreviewReadOnlyActive();
+    ctx->editable = editable;
     CheckRadioButton(hWnd, kAnnotInspectorView, kAnnotInspectorEdit,
                      ctx->editable ? kAnnotInspectorEdit : kAnnotInspectorView);
     SetWindowTextW(GetDlgItem(hWnd, kAnnotInspectorClose),
@@ -431,7 +431,7 @@ void SetAnnotInspectorEditable(HWND hWnd, AnnotInspectorCtx* ctx, bool editable)
 
 bool ApplyAnnotInspectorAll(HWND hWnd, AnnotInspectorCtx* ctx, bool showValidation) {
     if (!ctx || ctx->initializing || !ctx->editable) return true;
-    if (g_pdf.kind != DocKind::Pdf || CurrentLogicalPdfPath() != ctx->documentPath || IsPdfPreviewReadOnlyActive()) {
+    if (g_pdf.kind != DocKind::Pdf || CurrentLogicalPdfPath() != ctx->documentPath) {
         if (showValidation) ShowInspectorValidation(hWnd, kAnnotInspectorApply,
             localization::Text(L"annotation.inspector.document_changed").c_str());
         return false;
@@ -1298,7 +1298,7 @@ void ShowAnnotationInspector(HWND owner, int annotationIndex, bool editMode) {
     ctx->index = annotationIndex;
     ctx->annotationId = annotation.id;
     ctx->documentPath = CurrentLogicalPdfPath();
-    ctx->editable = editMode && !IsPdfPreviewReadOnlyActive();
+    ctx->editable = editMode;
     constexpr int kDialogWidth = 520;
     constexpr int kDialogHeight = 530;
     RECT ownerRect{};
@@ -1347,7 +1347,6 @@ bool ShowAnnotPanelContextMenu(HWND owner, POINT screenPt) {
     if (selected < 0 || selected >= static_cast<int>(g_annots.size())) return false;
     const Annotation& ann = g_annots[static_cast<size_t>(selected)];
     const bool canCopy = !CopyableAnnotText(ann).empty();
-    const bool writable = !IsPdfPreviewReadOnlyActive();
     const bool canOpenLink = ann.type == Annotation::Type::LinkMarker && !ann.linkId.empty();
     bool canBringFront = false;
     bool canSendBack = false;
@@ -1361,7 +1360,7 @@ bool ShowAnnotPanelContextMenu(HWND owner, POINT screenPt) {
     if (!menu) return false;
     AppendMenuW(menu, MF_STRING, kAnnotPanelContextProperties,
                 localization::Text(L"ui.annot_math.735d8de5a085").c_str());
-    AppendMenuW(menu, MF_STRING | (writable ? 0 : MF_GRAYED), kAnnotPanelContextEdit,
+    AppendMenuW(menu, MF_STRING, kAnnotPanelContextEdit,
                 localization::Text(L"ui.annot_math.a594f14542df").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kAnnotPanelContextMove,
@@ -1371,14 +1370,14 @@ bool ShowAnnotPanelContextMenu(HWND owner, POINT screenPt) {
     AppendMenuW(menu, MF_STRING | (canCopy ? 0 : MF_GRAYED), kAnnotPanelContextCopy,
                 localization::Text(L"ui.annot_math.e2bd713f3599").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (writable ? 0 : MF_GRAYED), kAnnotPanelContextDuplicate,
+    AppendMenuW(menu, MF_STRING, kAnnotPanelContextDuplicate,
                 localization::Text(L"ui.annot_math.304aba35dc7a").c_str());
-    AppendMenuW(menu, MF_STRING | (writable && canBringFront ? 0 : MF_GRAYED),
+    AppendMenuW(menu, MF_STRING | (canBringFront ? 0 : MF_GRAYED),
                 kAnnotPanelContextBringFront, localization::Text(L"ui.annot_math.5ff7425b7b1b").c_str());
-    AppendMenuW(menu, MF_STRING | (writable && canSendBack ? 0 : MF_GRAYED),
+    AppendMenuW(menu, MF_STRING | (canSendBack ? 0 : MF_GRAYED),
                 kAnnotPanelContextSendBack, localization::Text(L"ui.annot_math.42df70c5dc7d").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (writable ? 0 : MF_GRAYED), kAnnotPanelContextDelete,
+    AppendMenuW(menu, MF_STRING, kAnnotPanelContextDelete,
                 localization::Text(L"ui.annot_math.8deafb711f09").c_str());
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                         screenPt.x, screenPt.y, 0, owner, nullptr);

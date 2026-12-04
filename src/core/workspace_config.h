@@ -13,6 +13,7 @@
 #include "core/open_preferences.h"
 #include "core/marker_display_mode.h"
 #include "core/annotation_blend_mode.h"
+#include "core/annot_tool_definition.h"
 #include "core/shape_boundary.h"
 
 struct ShortcutItem {
@@ -231,6 +232,7 @@ struct WorkspaceConfig {
     std::wstring magnifierPosition = L"center"; // "center" | "upper_left"
     COLORREF shapeColor = RGB(255, 140, 0);
     std::wstring shapeDetail = L"line";
+    ShapeDetail lastLinearShapeDetail = ShapeDetail::Line;
     std::wstring shapeKind = L"rectangle";
     std::wstring shapeDrawMode = L"outline";
     // Stable detail keys selected most recently inside each multi-detail category.

@@ -83,8 +83,13 @@ function Write-OutBuildSource {
           [Parameter(Mandatory)][string]$Artifact)
     try {
         $head = (& git -C $RepoRoot rev-parse --short HEAD 2>$null)
+        if ($LASTEXITCODE -ne 0) { throw "Could not read Git HEAD (exit $LASTEXITCODE)." }
         $status = @(& git -C $RepoRoot status --porcelain --untracked-files=normal 2>$null)
-        $diff = (& git -C $RepoRoot diff HEAD 2>$null) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw "Could not read Git status (exit $LASTEXITCODE)." }
+        # The digest reads the diff only. A checkout-conversion warning must
+        # not abort the source record in Windows PowerShell.
+        $diff = (& git -C $RepoRoot -c core.safecrlf=false diff HEAD 2>$null) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw "Could not read the Git diff (exit $LASTEXITCODE)." }
         $sha = [Security.Cryptography.SHA256]::Create()
         $digest = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($diff + "`n" + ($status -join "`n"))) |
             Select-Object -First 6 | ForEach-Object { $_.ToString('x2') })

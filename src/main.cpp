@@ -1,5 +1,13 @@
 // file: main.cpp
+#include "bridge/pending_link_mode.h"
 #include "core/app_core.h"
+#include "core/ui_automation_build.h"
+#include "ui/lists/empty_clro_delete_result.h"
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
+#include "features/automation/main_automation_access.h"
+#include "features/automation/ui_automation_support.h"
+#endif
+#include "ui/annot_tool_presentation.h"
 #include "ui/shape_boundary_options.h"
 #include "core/localization.h"
 #include "core/fault_injection.h"
@@ -13,6 +21,7 @@
 #include "pdf_view/textbox_font_update.h"
 #include "note_view/note_view.h"
 #include "note/note_identity_store.h"
+#include "note/note_link_markup.h"
 #include "note/note_input_assist.h"
 #include "file_output/file_output.h"
 #include "recovery/stage_recovery.h"
@@ -26,20 +35,32 @@
 #include "ui/combobox_guard.h"
 #include "ui/listbox_presentation.h"
 #include "ui/listbox_scroll.h"
+#include "ui/lists/local_path_actions.h"
+#include "workspace/directory_hierarchy.h"
+#include "workspace/directory_labels.h"
+#include "workspace/session_last_open_store.h"
+#include "workspace/session_file_organization.h"
+#include "workspace/file_labels.h"
 #include "workspace/list_label_batch.h"
 #include "ui/application_shortcuts.h"
 #include "ui/page_number.h"
+#include "ui/office_conversion_progress.h"
 #include "ui/noop_nav_guard.h"
 #include "clrop/bridge.h"
 #include "ui/splitter.h"
 #include "core/atomic_write.h"
 #include "diagnostics/normal_operations.h"
+#include "diagnostics/managed_abnormal_exit_report.h"
+#include "diagnostics/about_application.h"
 #include "diagnostics/open_work_counters.h"
 #include "workspace/workspace_config_io.h"
 #include "ui/core/main_window_api.h"
+#include "ui/core/setup_file_verification.h"
+#include "workspace/temp_external_lectures.h"
 #include "workspace/workspace_actions.h"
 #include "ui/dialogs/dialogs.h"
 #include "workspace/workspace_tree.h"
+#include "workspace/directory_switch.h"
 #include "workspace/file_ops.h"
 #include "workspace/workspace_resource_identity.h"
 #include "workspace/workspace_write_lock.h"
@@ -52,6 +73,8 @@
 #include "ui/menus/context_menu_helpers.h"
 #include "core/identity_path_scope.h"
 #include "app/main_escape_backup.h"
+#include "app/readonly_viewer_launch.h"
+#include "core/windows_command_line.h"
 
 bool HandleAnnotToolShortcutInLoop(HWND owner, const MSG& msg);
 [[nodiscard]] bool HandleMainApplicationShortcutInLoop(HWND owner, const MSG& msg);
@@ -59,18 +82,21 @@ bool HandleFixedAnnotToolNavigationShortcutInLoop(HWND owner, const MSG& msg);
 bool HandleAnnotColorCycleShortcutInLoop(HWND owner, const MSG& msg);
 bool HandleMainPdfZoomShortcutInLoop(HWND owner, const MSG& msg);
 #include "ui/menus/main_menu_owner_draw.h"
+#include "ui/theme_presentation.h"
 #include "ui/menus/main_menu_snapshot.h"
 #include "ui/menus/main_status_display.h"
 #include "workspace/main_workspace_logs.h"
 #include "ui/menus/menu_build.h"
+#include "app/startup_document_route.h"
 #include "app/startup_instance.h"
-#include "app/startup_last_open.h"
+#include "app/startup_last_open_store.h"
 #include "app/main_window_liveness_policy.h"
 #include "app/main_window_recovery_notice.h"
 #include "ui/core/wheel_routing.h"
 #include "ui/dialogs/annot_math_panel.h"
 #include "note_view/bottom_math_panel.h"
 #include "ui/dialogs/export_dialog.h"
+#include "ui/dialogs/export_commands.h"
 #include "office/docx_space_protection.h"
 #include "fpdf_edit.h"
 #include "fpdf_save.h"
@@ -183,10 +209,8 @@ struct DirectoryListDblClickState {
 
 static DirectoryListDblClickState s_lectureListDblClick;
 static DirectoryListDblClickState s_sessionListDblClick;
-struct SessionOrganizeStats;
 static int  CalcListItemHeight();
 static void OrganizeCurrentSessionFiles(HWND hWnd);
-static SessionOrganizeStats NormalizeCacheSession(const std::filesystem::path& sessionRoot);
 static void OnLectureSelChange(HWND hWnd);
 static void OnSessionSelChange(HWND hWnd);
 static void OnPdfSelChange(HWND hWnd);
@@ -202,34 +226,16 @@ int CurrentPdfIndex();
 int CurrentNoteIndex();
 static bool HandleAppExit(HWND hWnd);
 static bool HandleManagedAbnormalExit(HWND hWnd);
-static void FinalizeAppExitState(HWND hWnd, const std::wstring& previewTempPath);
+static void FinalizeAppExitState(HWND hWnd);
 static void ClearManagedAbnormalExitRequest();
 static std::wstring BuildManagedAbnormalExitReportText(bool noteHadDirty,
                                                        bool noteStageOk,
                                                        bool annotHadDirty,
                                                        bool annotStageOk);
 static bool PrepareWorkspaceRestart(HWND hWnd);
-[[nodiscard]] bool SaveStartupLastOpenTarget();
-static bool SaveSessionLastOpenMap();
-void LoadSessionLastOpenMap();
 static bool RestoreStartupLastOpenSelection(HWND hWnd);
 static void RebuildFileListBox(HWND list, const std::vector<FileEntry>& files);
 void ShowOtherPackageHeadlessProcessDiagnostics(HWND hWnd);
-std::optional<std::wstring> PickFileUnder(HWND owner,
-                                                 const std::filesystem::path& initial,
-                                                 const std::wstring& title,
-                                                 const std::wstring& confirmLabel);
-std::vector<std::wstring> PickFilesUnder(HWND owner,
-                                                const std::filesystem::path& initial,
-                                                const std::wstring& title,
-                                                const std::wstring& confirmLabel,
-                                                bool importFileTools);
-std::vector<std::wstring> PickOfficeFilesUnder(HWND owner,
-                                                      const std::filesystem::path& initial,
-                                                      const std::wstring& title,
-                                                      const std::wstring& confirmLabel);
-static std::filesystem::path DialogContextInitialFolder();
-std::filesystem::path DialogWorkspaceInitialFolder();
 namespace {
 }
 void LoadLectures();
@@ -237,9 +243,7 @@ static void SetBottomPaneRuntimeMode(BottomPanePin pin, BottomNoteMode noteMode)
 static void ReloadWorkspaceFromRoot(HWND hWnd, const std::wstring& root, bool promptClassdir, bool persistConfig);
 static void ScrollPdfToFileStart();
 static void ScrollNoteToFileStart();
-static std::wstring SessionKeyFromPath(const std::wstring& sessionPath);
 static bool SetListboxSelAndNotify(HWND list, int newSel);
-static bool IsPotentialNetworkPath(const std::filesystem::path& path);
 static bool OpenNoteIfDifferent(HWND hWnd, const std::wstring& path);
 static void StartAutoOpenedPdfBeforeNote();
 bool OpenPdfIfDifferent(HWND hWnd, const std::wstring& path);
@@ -250,9 +254,6 @@ bool ValidateCreateFileSystemName(HWND owner,
                                   const std::wstring& title);
 bool IsWorkspaceReservedImportDirectoryName(const std::filesystem::path& path);
 void EnterNoteNormalMode(HWND hWnd);
-void CancelPendingLinkMode(HWND owner);
-static void PreparePendingLinkForPdfSwitch(HWND owner);
-void FinalizePendingLinkModeIfReady(HWND owner);
 static bool EnsureListboxSelection(HWND list);
 static bool ShowDirectoryListContextMenu(HWND list, LPARAM lParam);
 static bool ShowDirectoryHierarchyPopup(HWND owner,
@@ -273,7 +274,6 @@ static bool IsExplicitImeTargetWindow(HWND hWnd);
 void EnforceImePolicyForWindow(HWND hWnd);
 bool ShouldSkipImeMessageInLoop(const MSG& msg);
 static bool DrawLeftPaneListItem(const DRAWITEMSTRUCT* dis);
-static std::wstring NormalizePathKeyForList(const std::wstring& path);
 
 namespace {
 }
@@ -347,10 +347,6 @@ static bool PromptStayOrOpenDiffManager(HWND hWnd,
     return false;
 }
 
-std::unordered_map<std::wstring, std::wstring> g_lastNoteBySession;
-std::unordered_map<std::wstring, std::wstring> g_lastPdfBySession;
-std::wstring g_lastStartupTargetSaved;
-static bool s_restoringStartupLastOpen = false;
 const wchar_t kLectureSettingsDirName[] = L"__pdf_note_workspace__";  // workspace_layout::kRootName
 static constexpr wchar_t kLectureLastOpenFileName[] = L"lecture_last_open.txt";
 static HBRUSH s_hShortcutTagBrush = nullptr;
@@ -359,16 +355,6 @@ static COLORREF s_shortcutTagBrushColor = CLR_INVALID;
 
 using StartupLastOpenTarget = startup_last_open::Target;
 
-std::vector<TempExternalLecture> g_tempExternalLectures;
-
-struct MenuItemData {
-    std::wstring text;
-    bool separator = false;
-    bool topLevel = false;
-    bool rightJustify = false;
-};
-
-static std::vector<std::unique_ptr<MenuItemData>> g_menuItemData;
 
 struct StatusDisplayStateSnapshot {
     std::wstring text;
@@ -396,40 +382,20 @@ static bool s_deferredMainWindowUiRefreshPending = false;
 static HWND s_deferredMainWindowUiRefreshOwner = nullptr;
 
 
-OfficeConversionProgressState s_officeConversionProgress;
-
 HACCEL BuildAccelerators();
 bool HandleMainPdfZoomShortcutInLoop(HWND owner, const MSG& msg);
 bool HandleFixedAnnotToolNavigationShortcutInLoop(HWND owner, const MSG& msg);
 bool HandleAnnotColorCycleShortcutInLoop(HWND owner, const MSG& msg);
 void RefreshMainMenuBar(HWND hWnd);
 void RefreshMainWindowUiState(HWND hWnd);
-static bool HasExportablePdf();
-static bool HasExportableNote();
 static std::wstring BuildSaveStateStatusText();
-static std::wstring BuildOfficeConversionProgressStatusText();
-void BeginOfficeConversionProgress(HWND owner, size_t total,
-                                          const std::filesystem::path& source);
-void UpdateOfficeConversionProgress(HWND owner, size_t current, size_t total,
-                                           const std::filesystem::path& source);
-void PulseOfficeConversionProgress(HWND owner);
-bool IsOfficeConversionCancelRequested();
-void EndOfficeConversionProgress(HWND owner);
-static void DisableIntegratedPdfPreview(HWND owner, bool restoreOriginalPdf);
-static bool CanStartExportCommand(HWND hWnd, UINT id);
 HWND MainDialogOwner(HWND owner);
 static void ShowMainSoftNotice(HWND owner, const std::wstring& text,
                                SoftNoticeKind kind = SoftNoticeKind::Info);
 void AppendMainOperationExceptionLog(const char* area, const char* detail);
 void ReportMainOperationException(HWND owner, const wchar_t* operation);
-void AppendUiAutomationTrace(const std::wstring& line);
-static void WriteUiAutomationResult(bool ok, const std::wstring& detail);
 static void RestorePreviousNoteAfterException(HWND owner, const std::wstring& previousNotePath);
 static void RestorePreviousPdfAfterException(HWND owner, const std::wstring& previousPdfPath);
-static bool RunUiAutomationScenarios(HWND owner, std::wstring* outError);
-static bool RunUiAutomationMathRenderScenario(HWND owner, std::wstring* outError,
-                                             bool renderedClickOnly = false,
-                                             bool imeGeometryOnly = false);
 static void RestoreLectureSessionStateAfterException(HWND owner,
                                                      const std::wstring& previousLecturePath,
                                                      const std::wstring& previousSessionPath,
@@ -473,12 +439,6 @@ struct ScopedDeferredLeftPaneSelection {
         EndDeferredLeftPaneSelection();
     }
 };
-std::filesystem::path CanonicalOrSelf(const std::filesystem::path& p) {
-    std::error_code ec;
-    auto c = std::filesystem::weakly_canonical(p, ec);
-    return ec ? p : c;
-}
-
 // MainWndProc WM_APP message; keep value in the central registry in core/app_core.h.
 static constexpr UINT kMsgListMaybeScroll = WM_APP + 120;
 static constexpr UINT_PTR kListReselectTimerId = 0x12001;
@@ -665,103 +625,8 @@ private:
     bool m_active = false;
 };
 
-std::wstring ToLowerAscii(std::wstring s) {
-    std::transform(s.begin(), s.end(), s.begin(), ::towlower);
-    return s;
-}
-
-static std::wstring NormalizeStemLower(const std::filesystem::path& p) {
-    return ToLowerAscii(p.stem().wstring());
-}
-
-static bool EndsWith(const std::wstring& s, const std::wstring& suffix) {
-    if (suffix.size() > s.size()) return false;
-    return std::equal(suffix.rbegin(), suffix.rend(), s.rbegin());
-}
-
-static std::wstring StripSuffix(std::wstring s, const std::wstring& suffix) {
-    if (EndsWith(s, suffix)) s.resize(s.size() - suffix.size());
-    return s;
-}
-
-static int CommonPrefixLen(const std::wstring& a, const std::wstring& b) {
-    int n = static_cast<int>(std::min(a.size(), b.size()));
-    int i = 0;
-    for (; i < n; ++i) {
-        if (a[static_cast<size_t>(i)] != b[static_cast<size_t>(i)]) break;
-    }
-    return i;
-}
-
-static int MatchScore(const std::wstring& aStem, const std::wstring& bStem) {
-    if (aStem.empty() || bStem.empty()) return 0;
-    if (aStem == bStem) return 100000 + static_cast<int>(aStem.size());
-    // Prefer strong inclusion relationships (common in "xxx_ノート" patterns).
-    if (aStem.find(bStem) != std::wstring::npos || bStem.find(aStem) != std::wstring::npos) {
-        return 50000 + static_cast<int>(std::min(aStem.size(), bStem.size()));
-    }
-    return CommonPrefixLen(aStem, bStem);
-}
-
-std::optional<std::filesystem::file_time_type> TryLastWriteTime(const std::filesystem::path& p) {
-    std::error_code ect;
-    auto t = std::filesystem::last_write_time(p, ect);
-    if (ect) return std::nullopt;
-    return t;
-}
-
-std::wstring BestMatchByStem(const std::filesystem::path& anchor,
-                                    const std::vector<FileEntry>& candidates) {
-    auto aStem = NormalizeStemLower(anchor);
-    if (aStem.empty() || candidates.empty()) return L"";
-
-    // Heuristics: allow typical suffix variations for notes.
-    std::vector<std::wstring> stemVariants;
-    stemVariants.reserve(8);
-    stemVariants.push_back(aStem);
-    stemVariants.push_back(StripSuffix(aStem, L"_ノート"));
-    stemVariants.push_back(StripSuffix(aStem, L"ノート"));
-    stemVariants.push_back(StripSuffix(aStem, L"_note"));
-    stemVariants.push_back(StripSuffix(aStem, L"-note"));
-    // Remove duplicates / empties cheaply.
-    stemVariants.erase(std::remove_if(stemVariants.begin(), stemVariants.end(),
-                                      [](const std::wstring& s) { return s.empty(); }),
-                       stemVariants.end());
-    std::sort(stemVariants.begin(), stemVariants.end());
-    stemVariants.erase(std::unique(stemVariants.begin(), stemVariants.end()), stemVariants.end());
-
-    int best = -1;
-    std::optional<std::filesystem::file_time_type> bestTime;
-    std::wstring bestPath;
-    for (const auto& f : candidates) {
-        std::filesystem::path p(f.path);
-        auto bStem = NormalizeStemLower(p);
-        int score = 0;
-        for (const auto& v : stemVariants) {
-            score = std::max(score, MatchScore(v, bStem));
-        }
-        if (score <= 0) continue;
-
-        auto t = TryLastWriteTime(p);
-        bool take = false;
-        if (best < 0 || score > best) {
-            take = true;
-        } else if (score == best) {
-            // Tie-break by newest mtime if available.
-            if (t && (!bestTime || *t > *bestTime)) take = true;
-        }
-        if (take) {
-            best = score;
-            bestTime = t;
-            bestPath = f.path;
-        }
-    }
-    return bestPath;
-}
-
 #include "features/external_files/main_temp_external.cppinc"
 
-static std::wstring SessionKeyFromPath(const std::wstring& sessionPath);
 
 static bool HasClropFilesUnderPath(const std::filesystem::path& root) {
     if (root.empty()) return false;
@@ -797,156 +662,6 @@ static bool ConfirmRecommendedPdfExportBeforeRemovingTempLecture(HWND owner,
                             SilentDialogResult::No);
 }
 
-static std::wstring FilenameOrPath(const std::filesystem::path& path) {
-    if (!path.filename().empty()) return path.filename().wstring();
-    return path.wstring();
-}
-
-std::wstring DirectFilesSessionLabel() {
-    return localization::Text(L"main.ui.edaca69ae4a6").c_str();
-}
-
-static bool IsDirectFilesSessionPath(const std::wstring& sessionPath,
-                                     const std::wstring& lecturePath) {
-    if (sessionPath.empty() || lecturePath.empty()) return false;
-    return SessionKeyFromPath(sessionPath) == SessionKeyFromPath(lecturePath);
-}
-
-std::wstring LectureDisplayLabelForPath(const std::wstring& lecturePath,
-                                               const std::vector<std::wstring>& lecturePaths) {
-    const auto makeBase = [](const std::wstring& path) {
-        return IsTempExternalLecturePath(path) ? TempExternalLectureLabel(path)
-                                               : FilenameOrPath(std::filesystem::path(path));
-    };
-    const auto base = makeBase(lecturePath);
-    const auto parent = workspace_display::ParentSuffixForLabel(lecturePath, base, lecturePaths,
-        makeBase, [](const std::wstring& path) -> const auto& { return path; });
-    return workspace_display::WithParentSuffix(base, parent);
-}
-
-static std::wstring SessionBaseLabel(const SessionEntry& session) {
-    return session.displayName.empty() ? FilenameOrPath(std::filesystem::path(session.path))
-                                       : session.displayName;
-}
-
-[[nodiscard]] static std::wstring NestedSessionLabel(const SessionEntry& session,
-                                                     const std::filesystem::path& lecture) {
-    if (lecture.empty()) return {};
-    auto path = session.path;
-    std::replace(path.begin(), path.end(), L'/', L'\\');
-    const auto relative = std::filesystem::path(path).lexically_relative(lecture);
-    if (!relative.has_parent_path() || relative.begin()->wstring() == L"..") return {};
-    return relative.wstring();
-}
-
-std::wstring SessionDisplayLabelForEntry(const SessionEntry& session,
-                                                const std::vector<SessionEntry>& sessions,
-                                                const std::wstring& lecturePath) {
-    if (const auto origin = PinnedSessionLecturePath(session.path); !origin.empty()) {
-        auto name = IsDirectFilesSessionPath(session.path, origin) ? DirectFilesSessionLabel()
-                                                                 : NestedSessionLabel(session, origin);
-        if (name.empty()) name = SessionBaseLabel(session);
-        // Use the batch labels: the single-lecture helper probes each lecture
-        // path and would multiply filesystem work for every pinned row.
-        const auto lectureLabels = LectureDisplayLabelsForPaths(g_lectures);
-        const auto originKey = identity_path_scope::LocalPath(origin);
-        auto lectureLabel = FilenameOrPath(std::filesystem::path(origin));
-        for (size_t i = 0; i < g_lectures.size(); ++i) {
-            if (originKey && identity_path_scope::LocalPath(g_lectures[i]) == originKey) {
-                lectureLabel = lectureLabels[i];
-                break;
-            }
-        }
-        return localization::Text(L"main.ui.5581ff31a58e") +
-            lectureLabel + L" / " + name;
-    }
-    if (IsDirectFilesSessionPath(session.path, lecturePath)) {
-        return DirectFilesSessionLabel();
-    }
-    auto lecture = lecturePath;
-    std::replace(lecture.begin(), lecture.end(), L'/', L'\\');
-    if (auto nested = NestedSessionLabel(session, lecture); !nested.empty()) return nested;
-
-    const auto base = SessionBaseLabel(session);
-    const auto parent = workspace_display::ParentSuffixForLabel(session.path, base, sessions,
-        SessionBaseLabel, [](const SessionEntry& item) -> const auto& { return item.path; });
-    return workspace_display::WithParentSuffix(base, parent);
-}
-
-std::vector<std::wstring> LectureDisplayLabelsForPaths(const std::vector<std::wstring>& paths) {
-    std::unordered_set<std::wstring> externalPaths;
-    for (const auto& item : g_tempExternalLectures) externalPaths.insert(item.path);
-    const workspace_display::LabelBatch labels(paths, [&](const std::wstring& path) {
-        // External roots have already been canonicalized by LoadLectures.
-        const bool external = externalPaths.count(path) != 0;
-        return external ? TempExternalLectureLabel(path) : FilenameOrPath(std::filesystem::path(path));
-    });
-    const auto parents = labels.ParentSuffixes(paths, [](const std::wstring& path) -> const auto& { return path; });
-    std::vector<std::wstring> result;
-    result.reserve(paths.size());
-    for (size_t index = 0; index < paths.size(); ++index) {
-        result.push_back(workspace_display::WithParentSuffix(labels.Base(index), parents[index]));
-    }
-    return result;
-}
-
-std::vector<std::wstring> SessionDisplayLabelsForEntries(const std::vector<SessionEntry>& sessions,
-                                                       const std::wstring& lecturePath) {
-    const workspace_display::LabelBatch labels(sessions, SessionBaseLabel);
-    const auto parents = labels.ParentSuffixes(sessions, [](const SessionEntry& item) -> const auto& { return item.path; });
-    const auto lectureKey = SessionKeyFromPath(lecturePath);
-    auto lecture = lecturePath;
-    std::replace(lecture.begin(), lecture.end(), L'/', L'\\');
-    const std::filesystem::path lectureRoot(lecture);
-    std::vector<std::wstring> result;
-    result.reserve(sessions.size());
-    for (size_t index = 0; index < sessions.size(); ++index) {
-        const auto& session = sessions[index];
-        if (!PinnedSessionLecturePath(session.path).empty()) {
-            result.push_back(SessionDisplayLabelForEntry(session, sessions, lecturePath));
-            continue;
-        }
-        if (!session.path.empty() && !lectureKey.empty() && SessionKeyFromPath(session.path) == lectureKey) {
-            result.push_back(DirectFilesSessionLabel());
-            continue;
-        }
-        if (auto nested = NestedSessionLabel(session, lectureRoot); !nested.empty()) {
-            result.push_back(std::move(nested));
-            continue;
-        }
-        result.push_back(workspace_display::WithParentSuffix(labels.Base(index), parents[index]));
-    }
-    return result;
-}
-
-
-static std::wstring SessionKeyFromPath(const std::wstring& sessionPath) {
-    if (sessionPath.empty()) return L"";
-    return CanonicalOrSelf(std::filesystem::path(sessionPath)).wstring();
-}
-
-static int FindLectureIndexByPath(const std::wstring& lecturePath) {
-    if (lecturePath.empty()) return -1;
-    std::wstring key = NormalizePathKeyForList(lecturePath);
-    for (size_t i = 0; i < g_lectures.size(); ++i) {
-        if (NormalizePathKeyForList(g_lectures[i]) == key) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
-static int FindSessionIndexByPath(const std::wstring& sessionPath) {
-    if (sessionPath.empty()) return -1;
-    std::wstring key = SessionKeyFromPath(sessionPath);
-    for (size_t i = 0; i < g_sessions.size(); ++i) {
-        if (SessionKeyFromPath(g_sessions[i].path) == key) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
 static std::wstring SessionKey(const SessionEntry& s) {
     return SessionKeyFromPath(s.path);
 }
@@ -973,196 +688,6 @@ static COLORREF BlendColor(COLORREF a, COLORREF b, double t) {
     int b2 = static_cast<int>(std::lround(ab + (bb - ab) * t));
     return RGB(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(b2, 0, 255));
 }
-
-static MenuItemData* RegisterMenuItemData(const std::wstring& text, bool separator, bool topLevel, bool rightJustify) {
-    auto data = std::make_unique<MenuItemData>();
-    data->text = text;
-    data->separator = separator;
-    data->topLevel = topLevel;
-    data->rightJustify = rightJustify;
-    MenuItemData* raw = data.get();
-    g_menuItemData.push_back(std::move(data));
-    return raw;
-}
-
-static std::wstring GetMenuItemTextByPos(HMENU menu, int pos) {
-    int len = GetMenuStringW(menu, static_cast<UINT>(pos), nullptr, 0, MF_BYPOSITION);
-    if (len <= 0) return L"";
-    std::wstring text(static_cast<size_t>(len) + 1, L'\0');
-    int copied = GetMenuStringW(menu, static_cast<UINT>(pos), text.data(), len + 1, MF_BYPOSITION);
-    if (copied < 0) copied = 0;
-    text.resize(static_cast<size_t>(copied));
-    return text;
-}
-
-static void ApplyMenuTheme(HMENU menu) {
-    if (!menu) return;
-    MENUINFO mi{};
-    mi.cbSize = sizeof(mi);
-    mi.fMask = MIM_BACKGROUND;
-    mi.hbrBack = g_hThemeMenuBrush ? g_hThemeMenuBrush : GetSysColorBrush(COLOR_MENU);
-    SetMenuInfo(menu, &mi);
-}
-
-void ApplyMenuOwnerDraw(HMENU menu, bool topLevel) {
-    if (!menu) return;
-    ApplyMenuTheme(menu);
-    int count = GetMenuItemCount(menu);
-    for (int i = 0; i < count; ++i) {
-        MENUITEMINFOW mii{};
-        mii.cbSize = sizeof(mii);
-        mii.fMask = MIIM_FTYPE | MIIM_SUBMENU | MIIM_STATE;
-        if (!GetMenuItemInfoW(menu, i, TRUE, &mii)) continue;
-        bool separator = (mii.fType & MFT_SEPARATOR) != 0;
-        std::wstring text = separator ? L"" : GetMenuItemTextByPos(menu, i);
-        bool rightJustify = (mii.fType & MFT_RIGHTJUSTIFY) != 0;
-        MenuItemData* data = RegisterMenuItemData(text, separator, topLevel, rightJustify);
-        mii.fMask = MIIM_FTYPE | MIIM_DATA;
-        mii.fType |= MFT_OWNERDRAW;
-        mii.dwItemData = reinterpret_cast<ULONG_PTR>(data);
-        SetMenuItemInfoW(menu, i, TRUE, &mii);
-        if (mii.hSubMenu) {
-            ApplyMenuOwnerDraw(mii.hSubMenu, false);
-        }
-    }
-}
-
-static void UpdateMenuItemText(HMENU menu, UINT id, const std::wstring& text) {
-    if (!menu) return;
-    MENUITEMINFOW mii{};
-    mii.cbSize = sizeof(mii);
-    mii.fMask = MIIM_DATA;
-    if (!GetMenuItemInfoW(menu, id, FALSE, &mii)) return;
-    auto* data = reinterpret_cast<MenuItemData*>(mii.dwItemData);
-    if (data) data->text = text;
-
-    // Keep the underlying menu string in sync so DrawMenuBar can remeasure
-    // right-justified owner-drawn items when the status text length changes.
-    MENUITEMINFOW textInfo{};
-    textInfo.cbSize = sizeof(textInfo);
-    textInfo.fMask = MIIM_STRING;
-    textInfo.dwTypeData = const_cast<LPWSTR>(text.c_str());
-    textInfo.cch = static_cast<UINT>(text.size());
-    SetMenuItemInfoW(menu, id, FALSE, &textInfo);
-}
-
-static bool MeasureThemedMenuItem(MEASUREITEMSTRUCT* mi) {
-    if (!mi || mi->CtlType != ODT_MENU) return false;
-    auto* data = reinterpret_cast<MenuItemData*>(mi->itemData);
-    if (!data) return false;
-    if (data->separator) {
-        mi->itemHeight = 6;
-        mi->itemWidth = 1;
-        return true;
-    }
-    auto menuBarPadX = []() -> int {
-        // Approximate native menu-bar padding; keep it compact.
-        int edge = GetSystemMetrics(SM_CXEDGE);
-        int pad = 8 + std::max(0, edge);
-        return std::clamp(pad, 8, 14);
-    };
-    auto menuBarPadY = []() -> int {
-        int edge = GetSystemMetrics(SM_CYEDGE);
-        int pad = 4 + std::max(0, edge);
-        return std::clamp(pad, 4, 10);
-    };
-    HDC hdc = GetDC(nullptr);
-    if (!hdc) return false;
-    HFONT old = g_hUIFont ? static_cast<HFONT>(SelectObject(hdc, g_hUIFont)) : nullptr;
-    SIZE sz{};
-    if (!data->text.empty()) {
-        // Keep measurement consistent with DrawTextW (notably '&' prefix handling).
-        RECT calc{ 0, 0, 0, 0 };
-        const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_CALCRECT;
-        DrawTextW(hdc, data->text.c_str(), -1, &calc, flags);
-        sz.cx = std::max<LONG>(0, calc.right - calc.left);
-        sz.cy = std::max<LONG>(0, calc.bottom - calc.top);
-    }
-    if (old) SelectObject(hdc, old);
-    ReleaseDC(nullptr, hdc);
-
-    int padX = data->topLevel ? menuBarPadX() : 28;
-    int padY = data->topLevel ? menuBarPadY() : 4;
-    UINT height = static_cast<UINT>(sz.cy + padY * 2);
-    if (data->topLevel) {
-        int sysH = GetSystemMetrics(SM_CYMENUSIZE);
-        if (sysH > 0) height = std::max<UINT>(height, static_cast<UINT>(sysH));
-    }
-    mi->itemHeight = height;
-    mi->itemWidth = static_cast<UINT>(sz.cx + padX * 2);
-    return true;
-}
-
-static bool DrawThemedMenuItem(const DRAWITEMSTRUCT* dis) {
-    if (!dis || dis->CtlType != ODT_MENU) return false;
-    auto* data = reinterpret_cast<MenuItemData*>(dis->itemData);
-    if (!data) return false;
-    RECT rc = dis->rcItem;
-    HDC hdc = dis->hDC;
-    if (data->separator) {
-        int y = (rc.top + rc.bottom) / 2;
-        HPEN pen = CreatePen(PS_SOLID, 1, g_theme.splitterLine);
-        HGDIOBJ oldPen = SelectObject(hdc, pen);
-        MoveToEx(hdc, rc.left + 6, y, nullptr);
-        LineTo(hdc, rc.right - 6, y);
-        SelectObject(hdc, oldPen);
-        DeleteObject(pen);
-        return true;
-    }
-
-    bool selected = (dis->itemState & ODS_SELECTED) != 0;
-    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    COLORREF back = selected ? g_theme.menuSelBg : g_theme.menuBg;
-    COLORREF text = selected ? g_theme.menuSelText : g_theme.menuText;
-    if (disabled) {
-        text = BlendColor(text, back, 0.5);
-    }
-    HBRUSH br = CreateSolidBrush(back);
-    FillRect(hdc, &rc, br);
-    DeleteObject(br);
-
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, text);
-    HFONT old = g_hUIFont ? static_cast<HFONT>(SelectObject(hdc, g_hUIFont)) : nullptr;
-
-    RECT textRc = rc;
-    auto menuBarPadX = []() -> int {
-        int edge = GetSystemMetrics(SM_CXEDGE);
-        int pad = 8 + std::max(0, edge);
-        return std::clamp(pad, 8, 14);
-    };
-    if (!data->topLevel) {
-        textRc.left += 20;
-        if (dis->itemState & ODS_CHECKED) {
-            RECT box{ rc.left + 6, rc.top + (rc.bottom - rc.top - 10) / 2,
-                      rc.left + 16, rc.top + (rc.bottom - rc.top - 10) / 2 + 10 };
-            HBRUSH boxFrame = CreateSolidBrush(g_theme.menuText);
-            FrameRect(hdc, &box, boxFrame);
-            DeleteObject(boxFrame);
-            HPEN mark = CreatePen(PS_SOLID, 2, text);
-            HGDIOBJ oldPen = SelectObject(hdc, mark);
-            MoveToEx(hdc, box.left + 2, box.top + 5, nullptr);
-            LineTo(hdc, box.left + 5, box.bottom - 2);
-            LineTo(hdc, box.right - 2, box.top + 2);
-            SelectObject(hdc, oldPen);
-            DeleteObject(mark);
-        }
-    }
-    UINT flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT;
-    if (data->topLevel) {
-        int padX = menuBarPadX();
-        textRc.left += padX;
-        textRc.right -= padX;
-        // Center-align top-level menu-bar items for a more native look.
-        // (MFT_RIGHTJUSTIFY controls the item's position; keep right-justified items left-aligned for readability.)
-        flags = DT_SINGLELINE | DT_VCENTER | (data->rightJustify ? DT_LEFT : DT_CENTER);
-    }
-    DrawTextW(hdc, data->text.c_str(), -1, &textRc, flags);
-    if (old) SelectObject(hdc, old);
-    return true;
-}
-
-
 
 static SessionAutoOpenMode ParseSessionAutoOpenMode(const std::wstring& mode) {
     std::wstring m = mode;
@@ -1203,300 +728,60 @@ static std::filesystem::path LectureSettingsDir() {
     return std::filesystem::path(g_workspaceRoot) / kLectureSettingsDirName;
 }
 
-static std::filesystem::path SessionLastOpenFilePath() {
-    auto settingsDir = LectureSettingsDir();
-    if (settingsDir.empty()) return {};
-    return settingsDir / workspace_layout::kRecentName / L"session_last_open.txt";
-}
-
-static std::filesystem::path StartupLastOpenTargetFilePath() {
-    auto settingsDir = LectureSettingsDir();
-    if (settingsDir.empty()) return {};
-    const auto path = settingsDir / workspace_layout::kRecentName / L"startup_last_open.txt";
-    const auto local = identity_path_scope::LocalPath(path.wstring());
-    if (!local || !identity_path_scope::NoReparseAncestors(*local)) return {};
-    return path;
-}
-
 static std::filesystem::path PdfViewPositionsFilePath() {
     if (g_workspaceRoot.empty()) return {};
     return workspace_layout::Recent(std::filesystem::path(g_workspaceRoot)) / L"pdf_view_positions.txt";
 }
 
-static std::wstring EscapeSessionLastOpenField(const std::wstring& src) {
-    return startup_last_open::Escape(src);
-}
-
-static std::wstring UnescapeSessionLastOpenField(const std::wstring& src) {
-    return startup_last_open::Unescape(src);
-}
-
-static bool ParseSessionLastOpenLine(const std::wstring& line,
-                                     std::wstring* outKey,
-                                     std::wstring* outPdf,
-                                     std::wstring* outNote) {
-    if (!outKey || !outPdf || !outNote) return false;
-    std::vector<std::wstring> fields;
-    std::wstring cur;
-    for (size_t i = 0; i < line.size(); ++i) {
-        wchar_t ch = line[i];
-        if (ch == L'\t') {
-            fields.push_back(cur);
-            cur.clear();
-            continue;
-        }
-        cur.push_back(ch);
-    }
-    fields.push_back(cur);
-    if (fields.size() < 3) return false;
-    *outKey = UnescapeSessionLastOpenField(fields[0]);
-    *outPdf = UnescapeSessionLastOpenField(fields[1]);
-    *outNote = UnescapeSessionLastOpenField(fields[2]);
-    return !outKey->empty();
-}
-
-#include "app/main_startup_last_open.cppinc"
-
-static bool SaveSessionLastOpenMap() {
-    auto path = SessionLastOpenFilePath();
-    if (path.empty()) return false;
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) return false;
-    std::vector<std::wstring> keys;
-    keys.reserve(g_lastPdfBySession.size() + g_lastNoteBySession.size());
-    std::unordered_set<std::wstring> seen;
-    for (const auto& kv : g_lastPdfBySession) {
-        if (seen.insert(kv.first).second) keys.push_back(kv.first);
-    }
-    for (const auto& kv : g_lastNoteBySession) {
-        if (seen.insert(kv.first).second) keys.push_back(kv.first);
-    }
-    std::sort(keys.begin(), keys.end());
-    std::string out;
-    out.reserve(keys.size() * 96);
-    for (const auto& key : keys) {
-        std::wstring pdf;
-        std::wstring note;
-        auto itPdf = g_lastPdfBySession.find(key);
-        if (itPdf != g_lastPdfBySession.end()) pdf = itPdf->second;
-        auto itNote = g_lastNoteBySession.find(key);
-        if (itNote != g_lastNoteBySession.end()) note = itNote->second;
-        // Paths inside the workspace are stored relative to it so the record
-        // survives renaming or moving the workspace folder.
-        const std::filesystem::path workspaceRoot(g_workspaceRoot);
-        auto recordPath = [&](const std::wstring& value) {
-            return value.empty() ? value
-                                 : workspace_relocation::ToRecordPath(value, workspaceRoot);
-        };
-        std::wstring line = EscapeSessionLastOpenField(recordPath(key)) + L"\t" +
-                            EscapeSessionLastOpenField(recordPath(pdf)) + L"\t" +
-                            EscapeSessionLastOpenField(recordPath(note)) + L"\n";
-        out += WideToUTF8(line);
-    }
-    std::filesystem::path preferredTmp;
-    std::filesystem::path quarantineDir;
-    if (!g_workspaceRoot.empty()) {
-        preferredTmp = workspace_layout::Tmp(std::filesystem::path(g_workspaceRoot));
-        quarantineDir = workspace_layout::Failed(std::filesystem::path(g_workspaceRoot));
-    }
-    std::wstring err;
-    return write_checks::ObservedWriteUtf8(g_workspaceRoot, path, out, preferredTmp, quarantineDir, &err);
-}
-
-void LoadSessionLastOpenMap() {
-    g_lastPdfBySession.clear();
-    g_lastNoteBySession.clear();
-    auto path = SessionLastOpenFilePath();
-    if (path.empty()) return;
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return;
-    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (buf.empty()) return;
-    std::wstring text = UTF8ToWide(buf);
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t end = text.find(L'\n', pos);
-        if (end == std::wstring::npos) end = text.size();
-        std::wstring line = text.substr(pos, end - pos);
-        if (!line.empty() && line.back() == L'\r') line.pop_back();
-        std::wstring key;
-        std::wstring pdf;
-        std::wstring note;
-        if (ParseSessionLastOpenLine(line, &key, &pdf, &note)) {
-            // Relative values were written for paths inside the workspace.
-            const std::filesystem::path workspaceRoot(g_workspaceRoot);
-            auto resolve = [&](std::wstring& value) {
-                if (value.empty()) return;
-                const auto resolved =
-                    workspace_relocation::FromRecordPath(value, workspaceRoot);
-                value = resolved ? resolved->wstring() : std::wstring{};
-            };
-            resolve(key);
-            resolve(pdf);
-            resolve(note);
-            if (key.empty()) {
-                pos = end + 1;
-                continue;
-            }
-            key = SessionKeyFromPath(key);
-            std::error_code ec;
-            if (!pdf.empty() && std::filesystem::exists(pdf, ec) && !ec) {
-                g_lastPdfBySession[key] = pdf;
-            }
-            ec.clear();
-            if (!note.empty() && std::filesystem::exists(note, ec) && !ec) {
-                g_lastNoteBySession[key] = note;
-            }
-        }
-        pos = end + 1;
-    }
+static bool BackupTempFileToEscape(const std::filesystem::path& src, std::filesystem::path* outBackupPath) {
+    if (outBackupPath) outBackupPath->clear();
+    if (g_workspaceRoot.empty() || src.empty()) return false;
+    if (!EnsureWorkspaceResourceDirs(nullptr)) return false;
+    return main_escape_backup::MoveStateToBackup(g_workspaceRoot, src, NowTimestampString(), outBackupPath);
 }
 
 static bool ResetLectureLastOpenTimes(std::filesystem::path* outBackupPath) {
-    if (outBackupPath) *outBackupPath = std::filesystem::path{};
-    if (g_workspaceRoot.empty()) return false;
-    if (!EnsureWorkspaceResourceDirs(nullptr)) return false;
-
-    std::filesystem::path src = LectureLastOpenFilePath();
-    if (src.empty()) return false;
-
-    std::error_code ec;
-    if (!std::filesystem::exists(src, ec)) {
-        return true; // already clean
-    }
-
-    std::filesystem::path escape = BackupRootPath();
-    std::filesystem::path stampDir = escape / NowTimestampString();
-    std::filesystem::create_directories(stampDir, ec);
-    if (ec) return false;
-
-    std::filesystem::path dest = stampDir / src.filename();
-    if (std::filesystem::exists(dest, ec)) {
-        dest = stampDir / (src.filename().wstring() + L"_" + std::to_wstring(GetTickCount64()));
-    }
-
-    std::error_code moveEc;
-    std::filesystem::rename(src, dest, moveEc);
-    if (moveEc) {
-        moveEc.clear();
-        std::filesystem::copy_file(src, dest, std::filesystem::copy_options::overwrite_existing, moveEc);
-        if (!moveEc) {
-            std::filesystem::remove(src, moveEc);
-        }
-    }
-
-    if (std::filesystem::exists(src, ec)) return false;
-    if (outBackupPath) *outBackupPath = dest;
-    return true;
+    return BackupTempFileToEscape(LectureLastOpenFilePath(), outBackupPath);
 }
 
 static bool ResetSessionLastOpenTimes(std::filesystem::path* outBackupPath) {
-    if (outBackupPath) *outBackupPath = std::filesystem::path{};
-    if (g_workspaceRoot.empty()) return false;
-    if (!EnsureWorkspaceResourceDirs(nullptr)) return false;
-
-    std::filesystem::path src = SessionLastOpenFilePath();
-    if (src.empty()) return false;
-
-    std::error_code ec;
-    if (!std::filesystem::exists(src, ec)) {
-        g_lastNoteBySession.clear();
-        g_lastPdfBySession.clear();
-        return true; // already clean
-    }
-
-    std::filesystem::path escape = BackupRootPath();
-    std::filesystem::path stampDir = escape / NowTimestampString();
-    std::filesystem::create_directories(stampDir, ec);
-    if (ec) return false;
-
-    std::filesystem::path dest = stampDir / src.filename();
-    if (std::filesystem::exists(dest, ec)) {
-        dest = stampDir / (src.filename().wstring() + L"_" + std::to_wstring(GetTickCount64()));
-    }
-
-    std::error_code moveEc;
-    std::filesystem::rename(src, dest, moveEc);
-    if (moveEc) {
-        moveEc.clear();
-        std::filesystem::copy_file(src, dest, std::filesystem::copy_options::overwrite_existing, moveEc);
-        if (!moveEc) {
-            std::filesystem::remove(src, moveEc);
-        }
-    }
-
-    if (std::filesystem::exists(src, ec)) return false;
-    g_lastNoteBySession.clear();
-    g_lastPdfBySession.clear();
-    if (outBackupPath) *outBackupPath = dest;
-    return true;
-}
-
-bool IsPathUnderRoot(const std::filesystem::path& path, const std::filesystem::path& root) {
-    if (path.empty() || root.empty()) return false;
-    std::error_code ecP, ecR;
-    auto p = std::filesystem::weakly_canonical(path, ecP);
-    auto r = std::filesystem::weakly_canonical(root, ecR);
-    if (ecP) p = CanonicalOrSelf(path);
-    if (ecR) r = CanonicalOrSelf(root);
-    if (p.empty() || r.empty()) return false;
-    auto pIt = p.begin();
-    for (auto rIt = r.begin(); rIt != r.end(); ++rIt, ++pIt) {
-        if (pIt == p.end()) return false;
-        if (ToLowerAscii(rIt->wstring()) != ToLowerAscii(pIt->wstring())) return false;
-    }
+    if (!BackupTempFileToEscape(SessionLastOpenFilePath(), outBackupPath)) return false;
+    ClearSessionLastOpenMap();
     return true;
 }
 
 static bool OpenStartupDocumentPath(HWND hWnd, const std::wstring& rawPath) {
-    if (rawPath.empty()) return false;
-
-    std::filesystem::path path(AbsoluteOrOriginalPath(rawPath));
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) {
-        ShowSoftNotice(hWnd, localization::Format(L"main.startup_document.not_found", {{L"PATH", path.wstring()}}),
+    using startup_document_route::Status;
+    const auto target = startup_document_route::Resolve(rawPath, g_workspaceRoot, g_config);
+    switch (target.status) {
+    case Status::Empty:
+        return false;
+    case Status::Missing:
+        ShowSoftNotice(hWnd, localization::Format(L"main.startup_document.not_found", {{L"PATH", target.path.wstring()}}),
                        SoftNoticeKind::Warning);
         return false;
-    }
-    if (!IsPdfFile(path) && !IsImageFile(path)) {
-        ShowSoftNotice(hWnd, localization::Format(L"main.startup_document.unsupported", {{L"PATH", path.wstring()}}),
+    case Status::Unsupported:
+        ShowSoftNotice(hWnd, localization::Format(L"main.startup_document.unsupported", {{L"PATH", target.path.wstring()}}),
                        SoftNoticeKind::Warning);
         return false;
-    }
-
-    if (!IsPathUnderRoot(path, g_workspaceRoot)) {
+    case Status::OutsideWorkspace:
         ShowSoftNotice(hWnd, localization::Text(L"main.startup_document.outside_workspace"), SoftNoticeKind::Warning);
         return false;
+    case Status::Ready:
+        break;
     }
-
-    std::filesystem::path canonPath = CanonicalOrSelf(path);
-    const auto classesRoot = CanonicalOrSelf(WorkspaceClassesPath(g_workspaceRoot, g_config));
-    auto sessionRoot = canonPath.parent_path();
-    if (IsPathUnderRoot(sessionRoot, classesRoot) && sessionRoot != classesRoot) {
-        // The lecture is the first component below classes, even for files
-        // opened from a nested session or its conventional storage folders.
-        const auto relative = sessionRoot.lexically_relative(classesRoot);
-        if (!relative.empty() && *relative.begin() != L"..") {
-            const auto lectureRoot = classesRoot / *relative.begin();
-            const auto kind = ToLowerAscii(sessionRoot.filename().wstring());
-            if (sessionRoot != lectureRoot && (kind == L"pdf" || kind == L"note")) {
-                sessionRoot = sessionRoot.parent_path();
-            }
-            g_currentLecturePath = lectureRoot.wstring();
-            LoadLectures();
-            LoadSessions(g_currentLecturePath);
-            const int index = FindSessionIndexByPath(sessionRoot.wstring());
-            if (index >= 0) {
-                std::wstring prefPdf, prefNote;
-                LoadFiles(g_sessions[static_cast<size_t>(index)], prefPdf, prefNote);
-            }
+    if (!target.lecture.empty()) {
+        g_currentLecturePath = target.lecture.wstring();
+        LoadLectures();
+        LoadSessions(g_currentLecturePath);
+        const int index = FindSessionIndexByPath(target.session.wstring());
+        if (index >= 0) {
+            std::wstring prefPdf, prefNote;
+            LoadFiles(g_sessions[static_cast<size_t>(index)], prefPdf, prefNote);
         }
     }
 
-    std::wstring openPath = canonPath.wstring();
-    if (openPath.empty()) openPath = path.wstring();
-    const bool opened = OpenPdfIfDifferent(hWnd, openPath);
+    const bool opened = OpenPdfIfDifferent(hWnd, target.path.wstring());
     if (opened) {
         SyncLeftPaneSelection();
         RefreshMainWindowUiState(hWnd);
@@ -1569,51 +854,12 @@ void ShowOtherPackageHeadlessProcessDiagnostics(HWND hWnd) {
 }
 
 static std::vector<std::filesystem::path> ListEscapeBackupsByPrefix(const std::wstring& expectedNamePrefix) {
-    const ULONGLONG startTick = preview_trace::TickNow();
-    std::vector<std::filesystem::path> paths;
-    auto escapeRoot = BackupRootPath();
-    if (escapeRoot.empty()) {
-        preview_trace::Append(
-            L"ListEscapeBackupsByPrefix",
-            L"skip=no_escape_root prefix=" + expectedNamePrefix +
-            L" elapsed_ms=" + preview_trace::ElapsedMs(startTick));
-        return paths;
-    }
-    std::error_code ec;
-    if (!std::filesystem::exists(escapeRoot, ec) || ec || !std::filesystem::is_directory(escapeRoot, ec)) {
-        preview_trace::Append(
-            L"ListEscapeBackupsByPrefix",
-            L"skip=missing_or_invalid prefix=" + expectedNamePrefix +
-            L" elapsed_ms=" + preview_trace::ElapsedMs(startTick));
-        return paths;
-    }
-    for (auto it = std::filesystem::recursive_directory_iterator(escapeRoot, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
-        std::error_code stEc;
-        if (!it->is_regular_file(stEc) || stEc) continue;
-        std::wstring name = it->path().filename().wstring();
-        if (name.rfind(expectedNamePrefix, 0) == 0) {
-            paths.push_back(it->path());
-        }
-    }
-    std::sort(paths.begin(), paths.end());
-    preview_trace::Append(
-        L"ListEscapeBackupsByPrefix",
-        L"end prefix=" + expectedNamePrefix +
-        L" count=" + std::to_wstring(paths.size()) +
-        L" elapsed_ms=" + preview_trace::ElapsedMs(startTick));
-    return paths;
+    return main_escape_backup::ListByPrefix(g_workspaceRoot, expectedNamePrefix);
 }
 
 static bool DeleteBackupFiles(const std::vector<std::filesystem::path>& paths,
-                              const std::filesystem::path& keepPath = {}) {
-    bool ok = true;
-    for (const auto& p : paths) {
-        if (!keepPath.empty() && CanonicalOrSelf(p) == CanonicalOrSelf(keepPath)) continue;
-        std::error_code ec;
-        if (!std::filesystem::remove(p, ec) && ec) ok = false;
-    }
-    return ok;
+                              const std::filesystem::path& keepPath) {
+    return main_escape_backup::DeleteSelected(g_workspaceRoot, paths, keepPath);
 }
 
 static bool PickEscapeBackupFile(HWND owner,
@@ -1676,53 +922,18 @@ static bool RestoreTempDataFromEscape(HWND owner,
         return false;
     }
 
-    std::ifstream ifs(src, std::ios::binary);
-    if (!ifs) {
-        if (outErr) *outErr = localization::Text(L"main.ui.a7f764be475b").c_str();
-        return false;
-    }
-    std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-
-    std::filesystem::path preferredTmp;
-    std::filesystem::path quarantineDir;
-    preferredTmp = workspace_layout::Tmp(std::filesystem::path(g_workspaceRoot));
-    quarantineDir = workspace_layout::Failed(std::filesystem::path(g_workspaceRoot));
     std::wstring writeErr;
-    if (!write_checks::ObservedWriteUtf8(g_workspaceRoot, targetPath, data, preferredTmp, quarantineDir, &writeErr)) {
-        if (outErr) {
-            *outErr = localization::Text(L"main.ui.e373c44ecb75").c_str();
+    const auto result = main_escape_backup::RestoreState(g_workspaceRoot, src, targetPath, &writeErr);
+    if (result == main_escape_backup::RestoreResult::Restored) return true;
+    if (outErr) {
+        if (result == main_escape_backup::RestoreResult::SourceUnavailable) {
+            *outErr = localization::Text(L"main.ui.a7f764be475b");
+        } else {
+            *outErr = localization::Text(L"main.ui.e373c44ecb75");
             if (!writeErr.empty()) *outErr += L"\n" + writeErr;
         }
-        return false;
     }
-    return true;
-}
-
-static bool BackupTempFileToEscape(const std::filesystem::path& src, std::filesystem::path* outBackupPath) {
-    if (outBackupPath) *outBackupPath = std::filesystem::path{};
-    if (g_workspaceRoot.empty()) return false;
-    if (!EnsureWorkspaceResourceDirs(nullptr)) return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(src, ec)) return true;
-    if (ec) return false;
-    std::filesystem::path escape = BackupRootPath();
-    std::filesystem::path stampDir = escape / NowTimestampString();
-    std::filesystem::create_directories(stampDir, ec);
-    if (ec) return false;
-    std::filesystem::path dest = stampDir / src.filename();
-    if (std::filesystem::exists(dest, ec)) {
-        dest = stampDir / (src.filename().wstring() + L"_" + std::to_wstring(GetTickCount64()));
-    }
-    std::error_code moveEc;
-    std::filesystem::rename(src, dest, moveEc);
-    if (moveEc) {
-        moveEc.clear();
-        std::filesystem::copy_file(src, dest, std::filesystem::copy_options::overwrite_existing, moveEc);
-        if (!moveEc) std::filesystem::remove(src, moveEc);
-    }
-    if (std::filesystem::exists(src, ec)) return false;
-    if (outBackupPath) *outBackupPath = dest;
-    return true;
+    return false;
 }
 
 static bool AskDeleteOlderBackups(HWND owner,
@@ -1840,386 +1051,9 @@ bool UpdateLectureOpenTime(const std::wstring& lecturePath) {
     return SaveLectureOpenMap(path, entries);
 }
 
-MAYBE_UNUSED static std::wstring PreferredNoteForSession(const SessionEntry& s) {
-    auto key = SessionKey(s);
-    auto it = g_lastNoteBySession.find(key);
-    std::error_code ec;
-    if (it != g_lastNoteBySession.end() && std::filesystem::exists(it->second, ec) && !ec) {
-        return it->second;
-    }
-    return L"";
-}
-
-MAYBE_UNUSED static std::wstring PreferredPdfForSession(const SessionEntry& s) {
-    auto key = SessionKey(s);
-    auto it = g_lastPdfBySession.find(key);
-    std::error_code ec;
-    if (it != g_lastPdfBySession.end() && std::filesystem::exists(it->second, ec) && !ec) {
-        return it->second;
-    }
-    return L"";
-}
-
-
-static std::filesystem::path ExistingDialogDirectoryOrEmpty(const std::filesystem::path& candidate) {
-    if (candidate.empty()) return {};
-    std::error_code ec;
-    if (std::filesystem::exists(candidate, ec) && !ec &&
-        std::filesystem::is_directory(candidate, ec) && !ec) {
-        return candidate;
-    }
-    ec.clear();
-    if (std::filesystem::exists(candidate, ec) && !ec &&
-        std::filesystem::is_regular_file(candidate, ec) && !ec) {
-        std::filesystem::path parent = candidate.parent_path();
-        ec.clear();
-        if (!parent.empty() &&
-            std::filesystem::exists(parent, ec) && !ec &&
-            std::filesystem::is_directory(parent, ec) && !ec) {
-            return parent;
-        }
-    }
-    return {};
-}
-
-static std::filesystem::path DialogExeDirectory() {
-    std::vector<wchar_t> exePath(512, L'\0');
-    for (;;) {
-        const DWORD len = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
-        if (len > 0 && len + 1 < exePath.size()) {
-            return std::filesystem::path(std::wstring(exePath.data(), len)).parent_path();
-        }
-        if (len == 0 || exePath.size() >= 32768) {
-            std::error_code ec;
-            auto cur = std::filesystem::current_path(ec);
-            return ec ? std::filesystem::path{} : cur;
-        }
-        exePath.resize(exePath.size() * 2, L'\0');
-    }
-}
-
-std::filesystem::path DialogWorkspaceInitialFolder() {
-    if (auto workspace = ExistingDialogDirectoryOrEmpty(std::filesystem::path(g_workspaceRoot));
-        !workspace.empty()) {
-        return workspace;
-    }
-    return ExistingDialogDirectoryOrEmpty(DialogExeDirectory());
-}
-
-std::filesystem::path DialogWorkspaceSelectionInitialFolder() {
-    const std::filesystem::path workspace(g_workspaceRoot);
-    if (!workspace.empty()) {
-        if (auto parent = ExistingDialogDirectoryOrEmpty(workspace.parent_path()); !parent.empty()) {
-            return parent;
-        }
-    }
-    return DialogWorkspaceInitialFolder();
-}
-
-static std::filesystem::path DialogKnownFolderInitialFolder(REFKNOWNFOLDERID folderId) {
-    PWSTR rawPath = nullptr;
-    // Resolve the registered location without shell verification/creation.
-    // Reject network locations before any filesystem query.
-    if (SUCCEEDED(SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY, nullptr, &rawPath)) && rawPath) {
-        const std::filesystem::path candidate(rawPath);
-        CoTaskMemFree(rawPath);
-        if (IsUncPath(candidate) || candidate.root_path().empty() ||
-            GetDriveTypeW(candidate.root_path().c_str()) == DRIVE_REMOTE) return {};
-        bool isReparse = false;
-        if (!TryIsReparsePointNoFollow(candidate, isReparse) || isReparse) return {};
-        return ExistingDialogDirectoryOrEmpty(candidate);
-    }
-    if (rawPath) CoTaskMemFree(rawPath);
-    return {};
-}
-
-std::filesystem::path DialogDownloadsInitialFolder() {
-    if (auto downloads = DialogKnownFolderInitialFolder(FOLDERID_Downloads);
-        !downloads.empty()) {
-        return downloads;
-    }
-    return DialogWorkspaceInitialFolder();
-}
-
-std::filesystem::path DialogDocumentsInitialFolder() {
-    if (auto documents = DialogKnownFolderInitialFolder(FOLDERID_Documents);
-        !documents.empty()) {
-        return documents;
-    }
-    return DialogWorkspaceInitialFolder();
-}
-
-static std::filesystem::path DialogContextInitialFolder() {
-    if (auto session = ExistingDialogDirectoryOrEmpty(std::filesystem::path(g_currentSessionPath));
-        !session.empty()) {
-        return session;
-    }
-    if (auto lecture = ExistingDialogDirectoryOrEmpty(std::filesystem::path(g_currentLecturePath));
-        !lecture.empty()) {
-        return lecture;
-    }
-    return DialogWorkspaceInitialFolder();
-}
-
-static std::filesystem::path ResolveDialogInitialFolder(const std::filesystem::path& initial) {
-    if (auto dir = ExistingDialogDirectoryOrEmpty(initial); !dir.empty()) {
-        return dir;
-    }
-    return DialogContextInitialFolder();
-}
-
-#include "ui/lists/main_local_path_browser.cppinc"
-
-std::optional<std::wstring> PickFileUnder(HWND owner,
-                                                 const std::filesystem::path& initial,
-                                                 const std::wstring& title,
-                                                 const std::wstring& confirmLabel) {
-    return PromptExistingLocalPath(owner, initial, title, /*requireDirectory=*/false, {}, confirmLabel);
-}
-
-std::vector<std::wstring> PickFilesUnder(HWND owner,
-                                                const std::filesystem::path& initial,
-                                                const std::wstring& title,
-                                                const std::wstring& confirmLabel,
-                                                bool importFileTools) {
-    return PromptExistingLocalFilesAppFirst(owner, initial, title, /*allowMultiple=*/true, confirmLabel, importFileTools);
-}
-
-std::vector<std::wstring> PickOfficeFilesUnder(HWND owner,
-                                                      const std::filesystem::path& initial,
-                                                      const std::wstring& title,
-                                                      const std::wstring& confirmLabel) {
-    return PickFilesUnder(owner, initial, title, confirmLabel);
-}
-
-static constexpr const wchar_t* kReadOnlyViewerWindowClassName = L"PdfReadonlyViewerWindow";
-
-struct ReadOnlyViewerCloseContext {
-    int requested = 0;
-};
-
-static BOOL CALLBACK CloseReadOnlyViewerWindowEnumProc(HWND hwnd, LPARAM lParam) {
-    auto* context = reinterpret_cast<ReadOnlyViewerCloseContext*>(lParam);
-    if (!context || !hwnd) return TRUE;
-    wchar_t className[128]{};
-    if (GetClassNameW(hwnd, className, static_cast<int>(sizeof(className) / sizeof(className[0]))) <= 0) {
-        return TRUE;
-    }
-    if (wcscmp(className, kReadOnlyViewerWindowClassName) != 0) return TRUE;
-    if (PostMessageW(hwnd, WM_CLOSE, 0, 0)) {
-        ++context->requested;
-    }
-    return TRUE;
-}
-
-static int RequestCloseAllReadOnlyViewerWindows() {
-    ReadOnlyViewerCloseContext context{};
-    EnumWindows(CloseReadOnlyViewerWindowEnumProc, reinterpret_cast<LPARAM>(&context));
-    return context.requested;
-}
-
-static void CloseAllReadOnlyViewerWindows(HWND owner) {
-    const int count = RequestCloseAllReadOnlyViewerWindows();
-    if (count <= 0) {
-        ShowSoftNotice(owner,
-                       localization::Text(L"main.ui.b9dd5145c6ff").c_str(),
-                       SoftNoticeKind::Info);
-        return;
-    }
-    ShowSoftNotice(owner, localization::Format(L"main.read_only.close_windows", {
-        { L"COUNT", std::to_wstring(count) }
-    }), SoftNoticeKind::Info);
-}
-
-static std::filesystem::path CurrentMainExecutableDir() {
-    std::vector<wchar_t> buffer(512, L'\0');
-    for (;;) {
-        const DWORD len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (len > 0 && len + 1 < buffer.size()) {
-            return std::filesystem::path(std::wstring(buffer.data(), len)).parent_path();
-        }
-        if (len == 0 || buffer.size() >= 32768) return {};
-        buffer.resize(buffer.size() * 2, L'\0');
-    }
-}
-
-static std::filesystem::path FindReadOnlyViewerExecutable() {
-    std::error_code ec;
-    const std::filesystem::path exeDir = CurrentMainExecutableDir();
-    if (exeDir.empty()) return {};
-
-    const std::filesystem::path candidates[] = {
-        exeDir / L"readonly_viewer.exe",
-    };
-    for (const auto& candidate : candidates) {
-        if (!candidate.empty() && std::filesystem::exists(candidate, ec) &&
-            !ec && std::filesystem::is_regular_file(candidate, ec) && !ec) {
-            return candidate;
-        }
-        ec.clear();
-    }
-    return {};
-}
-
-static std::wstring QuoteProcessArg(const std::wstring& value) {
-    std::wstring out = L"\"";
-    for (wchar_t ch : value) {
-        if (ch == L'"') out += L'\\';
-        out += ch;
-    }
-    out += L"\"";
-    return out;
-}
-
-static std::wstring ColorToReadonlyThemeHex(COLORREF color) {
-    wchar_t buf[8]{};
-    swprintf(buf, 8, L"#%02X%02X%02X", GetRValue(color), GetGValue(color), GetBValue(color));
-    return buf;
-}
-
-static std::wstring BuildReadonlyViewerInlineThemeSpec() {
-    std::wstring spec;
-    auto add = [&](const wchar_t* key, COLORREF value) {
-        if (!spec.empty()) spec += L";";
-        spec += key;
-        spec += L"=";
-        spec += ColorToReadonlyThemeHex(value);
-    };
-    add(L"windowBg", g_theme.windowBg);
-    add(L"windowText", g_theme.windowText);
-    add(L"panelBg", g_theme.panelBg);
-    add(L"panelText", g_theme.panelText);
-    add(L"menuBg", g_theme.menuBg);
-    add(L"menuText", g_theme.menuText);
-    add(L"menuSelBg", g_theme.menuSelBg);
-    add(L"menuSelText", g_theme.menuSelText);
-    add(L"toolbarBg", g_theme.toolbarBg);
-    add(L"toolbarText", g_theme.toolbarText);
-    add(L"buttonBg", g_theme.buttonBg);
-    add(L"buttonText", g_theme.buttonText);
-    add(L"buttonBorder", g_theme.buttonBorder);
-    add(L"buttonHot", g_theme.buttonHot);
-    add(L"buttonPressed", g_theme.buttonPressed);
-    add(L"splitterBg", g_theme.splitterBg);
-    add(L"splitterLine", g_theme.splitterLine);
-    add(L"pdfBg", g_theme.pdfBg);
-    add(L"pdfPageBg", g_theme.pdfPageBg);
-    add(L"noteBg", g_theme.noteBg);
-    add(L"noteText", g_theme.noteText);
-    add(L"selectionBg", g_theme.selectionBg);
-    add(L"selectionText", g_theme.selectionText);
-    add(L"accent", g_theme.accent);
-    return spec;
-}
-
-static std::wstring BuildReadonlyViewerThemeParams() {
-    const std::wstring inlineTheme = BuildReadonlyViewerInlineThemeSpec();
-    if (inlineTheme.empty()) return {};
-    return L"--theme-inline " + QuoteProcessArg(inlineTheme);
-}
-
-static bool LaunchReadOnlyViewerWithParams(HWND owner, const std::wstring& params) {
-    const std::filesystem::path viewer = FindReadOnlyViewerExecutable();
-    const std::filesystem::path viewerDir = viewer.parent_path();
-    if (viewer.empty() || viewerDir.empty()) {
-        ShowSoftNotice(owner,
-                       localization::Text(L"main.ui.235ee0cf5b9e").c_str(),
-                       SoftNoticeKind::Warning);
-        return false;
-    }
-
-    std::wstring commandLine = QuoteProcessArg(viewer.wstring());
-    if (!params.empty()) {
-        commandLine += L" ";
-        commandLine += params;
-    }
-    std::wstring workingDir = viewerDir.wstring();
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_SHOWNORMAL;
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(viewer.c_str(),
-                        commandLine.data(),
-                        nullptr,
-                        nullptr,
-                        FALSE,
-                        0,
-                        nullptr,
-                        workingDir.empty() ? nullptr : workingDir.c_str(),
-                        &si,
-                        &pi)) {
-        ShowSoftNotice(owner,
-                       localization::Text(L"main.ui.b31dd323b81d").c_str(),
-                       SoftNoticeKind::Warning);
-        return false;
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
-
-static bool LaunchReadOnlyViewerEmpty(HWND owner) {
-    return LaunchReadOnlyViewerWithParams(owner, BuildReadonlyViewerThemeParams());
-}
-
-static int ReadonlyViewerInitialPageForPath(const std::wstring& path) {
-    if (path.empty() || CurrentLogicalPdfPath().empty()) return 1;
-    if (NormalizePathKey(path) != NormalizePathKey(CurrentLogicalPdfPath())) return 1;
-    const int pageIndex = PageAtCurrentView();
-    return std::max(1, pageIndex + 1);
-}
-
-bool LaunchReadOnlyViewerForPdfAt(HWND owner,
-                                  const std::wstring& pdfPath,
-                                  int pageIndex,
-                                  double yPt,
-                                  bool hasY) {
-    if (pdfPath.empty()) {
-        ShowSoftNotice(owner,
-                       localization::Text(L"main.ui.7c387df4ecdb").c_str(),
-                       SoftNoticeKind::Info);
-        return false;
-    }
-    std::filesystem::path path(pdfPath);
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec || !std::filesystem::is_regular_file(path, ec) || ec) {
-        ShowSoftNotice(owner, localization::Format(L"main.pdf.not_found", {{L"PATH", pdfPath}}),
-                       SoftNoticeKind::Warning);
-        return false;
-    }
-    if (!IsPdfFile(path)) {
-        ShowSoftNotice(owner,
-                       localization::Text(L"main.ui.8fecbc9016f4").c_str(),
-                       SoftNoticeKind::Info);
-        return false;
-    }
-    std::filesystem::path launchPath = CanonicalOrSelf(path);
-    if (launchPath.empty()) launchPath = path;
-    const std::wstring launchPdfPath = launchPath.wstring();
-
-    const int pageOneBased = (pageIndex >= 0) ? (pageIndex + 1)
-                                             : ReadonlyViewerInitialPageForPath(launchPdfPath);
-    std::wstring params = L"--pdf " + QuoteProcessArg(launchPdfPath);
-    params += L" --page " + std::to_wstring(std::max(1, pageOneBased));
-    if (hasY && std::isfinite(yPt)) {
-        params += L" --pdf-y-pt " + std::to_wstring(std::clamp(yPt, -50000.0, 50000.0));
-    }
-    params += L" --annotations ";
-    params += g_showAnnots ? L"on" : L"off";
-    const std::wstring themeParams = BuildReadonlyViewerThemeParams();
-    if (!themeParams.empty()) {
-        params += L" ";
-        params += themeParams;
-    }
-    return LaunchReadOnlyViewerWithParams(owner, params);
-}
-
 static bool LaunchReadOnlyViewerForPdf(HWND owner, const std::wstring& pdfPath) {
     return LaunchReadOnlyViewerForPdfAt(owner, pdfPath, -1, 0.0, false);
 }
-
-bool LaunchReadOnlyViewerForFile(HWND owner, const std::wstring& filePath);
 
 static bool PickFileForReadOnlyViewer(HWND owner) {
     // The picker is only shown after an explicit menu action.  Its helper
@@ -2232,105 +1066,6 @@ static bool PickFileForReadOnlyViewer(HWND owner) {
     return IsPdfFile(std::filesystem::path(*selected))
                ? LaunchReadOnlyViewerForPdf(owner, *selected)
                : LaunchReadOnlyViewerForFile(owner, *selected);
-}
-
-static bool LaunchReadOnlyViewerForFolder(HWND owner, const std::wstring& folderPath) {
-    if (folderPath.empty()) return false;
-    std::error_code ec;
-    const std::filesystem::path folder = CanonicalOrSelf(std::filesystem::path(folderPath));
-    if (folder.empty() || !std::filesystem::is_directory(folder, ec) || ec ||
-        folder.wstring().rfind(L"\\\\", 0) == 0) {
-        ShowSoftNotice(owner,
-                       localization::Text(L"main.ui.6537951f6941").c_str(),
-                       SoftNoticeKind::Warning);
-        return false;
-    }
-    std::wstring params = L"--folder " + QuoteProcessArg(folder.wstring());
-    const std::wstring themeParams = BuildReadonlyViewerThemeParams();
-    if (!themeParams.empty()) params += L" " + themeParams;
-    return LaunchReadOnlyViewerWithParams(owner, params);
-}
-
-static bool IsClropFilePath(const std::filesystem::path& path) {
-    std::wstring extension = path.extension().wstring();
-    std::transform(extension.begin(), extension.end(), extension.begin(), ::towlower);
-    return extension == L".clro" || extension == L".clrop";
-}
-
-bool LaunchReadOnlyViewerForFile(HWND owner, const std::wstring& filePath) {
-    const std::filesystem::path path = CanonicalOrSelf(std::filesystem::path(filePath));
-    std::error_code ec;
-    if (path.empty() || !std::filesystem::is_regular_file(path, ec) || ec) return false;
-    if (IsClropFilePath(path)) {
-        SilentDialogOptions dialog;
-        dialog.title = localization::Text(L"main.ui.13c4241e46e2").c_str();
-        dialog.message = localization::Text(L"main.ui.136fea9879a5").c_str();
-        dialog.kind = SoftNoticeKind::Info;
-        dialog.buttons = SilentDialogButtons::YesNo;
-        dialog.yesLabel = localization::Text(L"main.ui.c2220f9e1483").c_str();
-        dialog.noLabel = localization::Text(L"main.ui.3672b0b92134").c_str();
-        dialog.defaultResult = SilentDialogResult::No;
-        dialog.escapeResult = SilentDialogResult::No;
-        if (ShowSilentDialog(owner, dialog) != SilentDialogResult::Yes) return false;
-    }
-    std::wstring params = L"--open " + QuoteProcessArg(path.wstring());
-    const std::wstring themeParams = BuildReadonlyViewerThemeParams();
-    if (!themeParams.empty()) params += L" " + themeParams;
-    return LaunchReadOnlyViewerWithParams(owner, params);
-}
-
-static bool SetMainClipboardUnicodeText(HWND owner, const std::wstring& text) {
-    HWND clipOwner = owner ? owner : g_hMainWnd;
-    if (!OpenClipboard(clipOwner)) return false;
-    EmptyClipboard();
-
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!hmem) {
-        CloseClipboard();
-        return false;
-    }
-
-    void* dst = GlobalLock(hmem);
-    if (!dst) {
-        GlobalFree(hmem);
-        CloseClipboard();
-        return false;
-    }
-    memcpy(dst, text.c_str(), bytes);
-    GlobalUnlock(hmem);
-
-    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
-        GlobalFree(hmem);
-        CloseClipboard();
-        return false;
-    }
-    CloseClipboard();
-    return true;
-}
-
-static bool CopyPathToClipboard(HWND owner, const std::wstring& path) {
-    if (path.empty()) return false;
-    if (!SetMainClipboardUnicodeText(owner, path)) {
-        ShowSoftNotice(owner,
-                       localization::Text(L"main.ui.ed39c29a1bfa").c_str(),
-                       SoftNoticeKind::Warning);
-        return false;
-    }
-    ShowSoftNotice(owner,
-                   localization::Text(L"main.ui.350e40bdd203").c_str(),
-                   SoftNoticeKind::Info);
-    return true;
-}
-
-[[nodiscard]] static bool CopyItemNameToClipboard(HWND owner, const std::filesystem::path& path) {
-    const auto name = FilenameOrPath(path);
-    if (name.empty()) return false;
-    const bool copied = SetMainClipboardUnicodeText(owner, name);
-    ShowSoftNotice(owner, localization::Text(copied ? L"workspace.context.name_copied"
-                                                   : L"workspace.context.name_copy_failed"),
-                   copied ? SoftNoticeKind::Info : SoftNoticeKind::Warning);
-    return copied;
 }
 
 [[nodiscard]] static bool ReloadWorkspaceListFromContext(HWND list) {
@@ -2405,8 +1140,8 @@ static bool ShowPathInExplorer(HWND owner, const std::wstring& pathText) {
         return false;
     }
 
-    std::wstring params = isDir ? QuoteProcessArg(target.wstring())
-                                : (L"/select," + QuoteProcessArg(target.wstring()));
+    std::wstring params = isDir ? QuoteWindowsCommandLineArg(target.wstring())
+                                : (L"/select," + QuoteWindowsCommandLineArg(target.wstring()));
     HINSTANCE result = ShellExecuteW(owner, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(result) <= 32) {
         ShowSoftNotice(owner,
@@ -2431,12 +1166,6 @@ static std::wstring FirstOpenablePdfListPath() {
         if (CanOpenPdfListPathInApp(file.path)) return file.path;
     }
     return {};
-}
-
-static bool IsDirectSessionFilePath(const std::filesystem::path& file,
-                                    const std::filesystem::path& session) {
-    const auto parent = file.parent_path();
-    return parent == session || parent == session / L"pdf" || parent == session / L"note";
 }
 
 static std::wstring SoleCurrentSessionFilePath(const std::vector<FileEntry>& files) {
@@ -3545,10 +2274,7 @@ static bool RestoreStartupLastOpenSelection(HWND hWnd) {
     }
     // Selection notifications must neither auto-open a closed counterpart nor
     // overwrite the durable snapshot with an intermediate navigation state.
-    struct RestoreScope {
-        RestoreScope() { s_restoringStartupLastOpen = true; }
-        ~RestoreScope() { s_restoringStartupLastOpen = false; }
-    } restoring;
+    const ScopedStartupLastOpenRestore restoring;
 
     std::error_code ec;
     if (!target.lecturePath.empty()) {
@@ -4218,22 +2944,6 @@ static void NotifyDirectoryListDblClick(HWND list) {
     SendMessageW(owner, WM_COMMAND, MAKEWPARAM(0, LBN_DBLCLK), reinterpret_cast<LPARAM>(list));
 }
 
-enum class DirectoryHierarchyItemKind {
-    Info,
-    ParentFolder,
-    Folder,
-    Pdf,
-    Image,
-    Note,
-    Clrop
-};
-
-struct DirectoryHierarchyItem {
-    std::wstring text;
-    std::wstring path;
-    DirectoryHierarchyItemKind kind = DirectoryHierarchyItemKind::Info;
-};
-
 struct DirectoryHierarchyPopupData {
     std::wstring title;
     std::filesystem::path root;
@@ -4246,54 +2956,9 @@ struct DirectoryHierarchyPopupData {
 static HWND s_hDirectoryHierarchyPopup = nullptr;
 static bool s_directoryHierarchyContextMenuActive = false;
 static constexpr wchar_t kDirectoryHierarchyPopupClass[] = L"PdfNoteDirectoryHierarchyPopup";
-static constexpr size_t kDirectoryHierarchyMaxLines = 600;
-static constexpr int kDirectoryHierarchyMaxDepth = 6;
 static std::unordered_set<std::wstring> s_hierarchyTempPdfKeys;
 static std::unordered_set<std::wstring> s_hierarchyTempNoteKeys;
-struct WorkspaceFilePins {
-    std::unordered_set<std::wstring> pdfKeys;
-    std::unordered_set<std::wstring> noteKeys;
-};
-static std::unordered_map<std::wstring, WorkspaceFilePins> s_filePinsByWorkspace;
-static WorkspaceFilePins& CurrentWorkspaceFilePins() {
-    const auto workspace = identity_path_scope::LocalPath(g_workspaceRoot);
-    return s_filePinsByWorkspace[workspace ? workspace->wstring() : L""];
-}
-static std::unordered_set<std::wstring>& CurrentPinnedFileKeys(bool isNote) {
-    auto& pins = CurrentWorkspaceFilePins();
-    return isNote ? pins.noteKeys : pins.pdfKeys;
-}
-static bool HasRegisteredPinnedFileRoot(const std::filesystem::path& file) {
-    const auto local = identity_path_scope::LocalPath(file.wstring());
-    return local && std::any_of(g_lectures.begin(), g_lectures.end(), [&](const auto& path) {
-        const auto lecture = identity_path_scope::LocalPath(path);
-        return lecture && identity_path_scope::Below(*local, *lecture);
-    });
-}
-struct PinnedSessionEntry {
-    std::wstring workspaceKey;
-    std::wstring sessionKey;
-    std::wstring lecturePath;
-    SessionEntry session;
-};
-// UI-thread-owned bookmarks only: never serialized and never a write permission.
-static std::vector<PinnedSessionEntry> s_pinnedSessions;
 static std::wstring s_hierarchyTempOriginLectureKey;
-
-static bool StartsWithInsensitive(const std::wstring& text, const std::wstring& prefix) {
-    if (text.size() < prefix.size()) return false;
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        if (towlower(text[i]) != towlower(prefix[i])) return false;
-    }
-    return true;
-}
-
-static bool IsPotentialNetworkPath(const std::filesystem::path& path) {
-    std::wstring s = path.native();
-    if (StartsWithInsensitive(s, L"\\\\?\\UNC\\")) return true;
-    if (StartsWithInsensitive(s, L"\\\\") && !StartsWithInsensitive(s, L"\\\\?\\")) return true;
-    return false;
-}
 
 static std::wstring ListBoxTextAt(HWND list, int index) {
     if (!list || index < 0) return {};
@@ -4305,161 +2970,6 @@ static std::wstring ListBoxTextAt(HWND list, int index) {
     if (got == LB_ERR) return {};
     text.resize(static_cast<size_t>(got));
     return text;
-}
-
-static std::wstring DirectoryHierarchyDisplayName(const std::filesystem::path& path) {
-    std::wstring name = path.filename().wstring();
-    if (!name.empty()) return name;
-    name = path.wstring();
-    return name.empty() ? L"." : name;
-}
-
-static std::wstring DirectoryHierarchyTreePrefix(const std::vector<bool>& ancestorLast, bool isLast) {
-    std::wstring prefix;
-    for (bool last : ancestorLast) {
-        prefix += last ? L"   " : L"│  ";
-    }
-    prefix += isLast ? L"└─ " : L"├─ ";
-    return prefix;
-}
-
-static void AddDirectoryHierarchyInfo(std::vector<DirectoryHierarchyItem>& items,
-                                      const std::vector<bool>& ancestorLast,
-                                      const std::wstring& text) {
-    items.push_back({DirectoryHierarchyTreePrefix(ancestorLast, true) + text,
-                     {},
-                     DirectoryHierarchyItemKind::Info});
-}
-
-static void AddDirectoryHierarchyTruncatedLine(std::vector<DirectoryHierarchyItem>& items,
-                                               const std::vector<bool>& ancestorLast) {
-    if (!items.empty() && items.back().text.find(L"...") != std::wstring::npos) return;
-    AddDirectoryHierarchyInfo(
-        items, ancestorLast, localization::Text(L"main.ui.162cdb94e6ed").c_str());
-}
-
-[[nodiscard]] static bool AppendDirectoryHierarchyChildren(const std::filesystem::path& dir,
-                                             int depth,
-                                             std::vector<bool>& ancestorLast,
-                                             std::vector<DirectoryHierarchyItem>& items,
-                                             bool preview,
-                                             size_t limit = kDirectoryHierarchyMaxLines) {
-    if (preview && items.size() >= limit) return true;
-    if (preview && depth > kDirectoryHierarchyMaxDepth) {
-        AddDirectoryHierarchyTruncatedLine(items, ancestorLast);
-        return true;
-    }
-
-    struct ScanEntry {
-        std::filesystem::path path;
-        std::wstring name;
-        DirectoryHierarchyItemKind kind = DirectoryHierarchyItemKind::Info;
-    };
-
-    std::vector<ScanEntry> children;
-    std::error_code ec;
-    std::filesystem::directory_iterator it(dir, ec);
-    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-        const auto path = it->path();
-        bool isReparse = false;
-        if (!TryIsReparsePointNoFollow(path, isReparse) || isReparse) continue;
-        std::error_code stEc;
-        if (it->is_directory(stEc) && !stEc) {
-            if (_wcsicmp(path.filename().c_str(), kLectureSettingsDirName) != 0) {
-                children.push_back({path, DirectoryHierarchyDisplayName(path), DirectoryHierarchyItemKind::Folder});
-            }
-            continue;
-        }
-        stEc.clear();
-        if (!it->is_regular_file(stEc) || stEc) continue;
-        if (IsPdfFile(path)) {
-            children.push_back({path, DirectoryHierarchyDisplayName(path), DirectoryHierarchyItemKind::Pdf});
-        } else if (IsImageFile(path)) {
-            children.push_back({path, DirectoryHierarchyDisplayName(path), DirectoryHierarchyItemKind::Image});
-        } else if (IsClropFilePath(path)) {
-            children.push_back({path, DirectoryHierarchyDisplayName(path), DirectoryHierarchyItemKind::Clrop});
-        } else if (IsNoteFile(path)) {
-            children.push_back({path, DirectoryHierarchyDisplayName(path), DirectoryHierarchyItemKind::Note});
-        }
-    }
-    if (ec) return false;
-
-    std::sort(children.begin(), children.end(),
-              [](const ScanEntry& a, const ScanEntry& b) {
-                  const bool aFolder = a.kind == DirectoryHierarchyItemKind::Folder;
-                  const bool bFolder = b.kind == DirectoryHierarchyItemKind::Folder;
-                  if (aFolder != bFolder) return aFolder;
-                  if (a.name != b.name) return a.name < b.name;
-                  return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-              });
-
-    // Reserve rows for siblings before spending the remaining preview budget
-    // on descendants. Opening a folder shows its complete immediate contents.
-    const size_t remaining = preview ? limit - items.size() : children.size();
-    const bool truncated = children.size() > remaining;
-    const size_t visible = truncated ? remaining - 1 : children.size();
-    for (size_t i = 0; i < visible; ++i) {
-        const auto& child = children[i];
-        const bool isLast = !truncated && (i + 1 == visible);
-        const wchar_t* prefix = L"[?] ";
-        switch (child.kind) {
-        case DirectoryHierarchyItemKind::Folder: prefix = L"[D] "; break;
-        case DirectoryHierarchyItemKind::Pdf: prefix = L"[P] "; break;
-        case DirectoryHierarchyItemKind::Image: prefix = L"[I] "; break;
-        case DirectoryHierarchyItemKind::Note: prefix = L"[N] "; break;
-        case DirectoryHierarchyItemKind::Clrop: prefix = L"[C] "; break;
-        case DirectoryHierarchyItemKind::Info:
-        case DirectoryHierarchyItemKind::ParentFolder: break;
-        }
-        items.push_back({DirectoryHierarchyTreePrefix(ancestorLast, isLast) + prefix + child.name,
-                         child.path.wstring(),
-                         child.kind});
-        if (preview && child.kind == DirectoryHierarchyItemKind::Folder) {
-            const size_t childLimit = limit - (visible - i - 1) - (truncated ? 1 : 0);
-            if (items.size() >= childLimit) continue;
-            ancestorLast.push_back(isLast);
-            if (!AppendDirectoryHierarchyChildren(child.path, depth + 1, ancestorLast, items, true, childLimit)) {
-                AddDirectoryHierarchyInfo(items, ancestorLast,
-                    localization::Text(L"ui.directory_list.folder_read_failed"));
-            }
-            ancestorLast.pop_back();
-        }
-    }
-    if (truncated) AddDirectoryHierarchyTruncatedLine(items, ancestorLast);
-    return true;
-}
-
-static std::vector<DirectoryHierarchyItem> BuildDirectoryHierarchyItems(const std::filesystem::path& root) {
-    std::vector<DirectoryHierarchyItem> items;
-    items.reserve(128);
-    items.push_back({L"[D] " + DirectoryHierarchyDisplayName(root),
-                     root.wstring(),
-                     DirectoryHierarchyItemKind::Folder});
-
-    if (IsPotentialNetworkPath(root)) {
-        std::vector<bool> ancestors;
-        AddDirectoryHierarchyInfo(items, ancestors, localization::Text(L"main.ui.cc503d9b3300").c_str());
-        return items;
-    }
-
-    bool isReparse = false;
-    const auto local = identity_path_scope::LocalPath(root.wstring());
-    if (!local || !identity_path_scope::NoReparseAncestors(*local) ||
-        !TryIsReparsePointNoFollow(root, isReparse) || isReparse) {
-        std::vector<bool> ancestors;
-        AddDirectoryHierarchyInfo(items, ancestors, localization::Text(L"main.ui.c3c1cd6bdc51").c_str());
-        return items;
-    }
-
-    const size_t before = items.size();
-    std::vector<bool> ancestors;
-    if (!AppendDirectoryHierarchyChildren(root, 1, ancestors, items, true)) {
-        AddDirectoryHierarchyInfo(items, ancestors, localization::Text(L"ui.directory_list.folder_read_failed"));
-    }
-    if (items.size() == before) {
-        AddDirectoryHierarchyInfo(items, ancestors, localization::Text(L"main.ui.508876dcd97e").c_str());
-    }
-    return items;
 }
 
 static int FindFileListIndexByPath(const std::vector<FileEntry>& files, const std::wstring& path);
@@ -4474,7 +2984,7 @@ static void PopulateFileListBox(HWND list, const std::vector<FileEntry>& files) 
     }
     ui::RememberOpenListIndex(list, FindFileListIndexByPath(files,
         list == g_hNoteList ? g_currentNotePath : CurrentLogicalPdfPath()));
-    SetListWide(list);
+    ui::UpdateListBoxHorizontalExtent(list);
 }
 
 static void AddTemporaryOpenedFileToFileList(const std::wstring& path,
@@ -4519,117 +3029,6 @@ static void AddTemporaryOpenedFileToFileList(const std::wstring& path,
     InvalidateRect(list, nullptr, TRUE);
 }
 
-bool IsPinnedTemporaryFilePath(const std::wstring& path, bool isNote) {
-    const std::wstring key = NormalizePathKeyForList(path);
-    if (key.empty()) return false;
-    const auto& keys = CurrentPinnedFileKeys(isNote);
-    return keys.find(key) != keys.end();
-}
-
-std::wstring PinnedSessionLecturePath(const std::wstring& path) {
-    if (s_pinnedSessions.empty() || path.empty() || g_workspaceRoot.empty()) return {};
-    // Label generation must not probe the filesystem for every row.
-    const auto workspace = identity_path_scope::LocalPath(g_workspaceRoot);
-    const auto selected = identity_path_scope::LocalPath(path);
-    if (!workspace || !selected) return {};
-    const auto workspaceKey = workspace->wstring();
-    const auto key = selected->wstring();
-    for (const auto& pin : s_pinnedSessions)
-        if (pin.workspaceKey == workspaceKey && pin.sessionKey == key)
-            return pin.lecturePath;
-    return {};
-}
-
-bool PinSessionPath(const std::wstring& path) {
-    if (!PinnedSessionLecturePath(path).empty()) return true;
-    const auto lecture = identity_path_scope::LocalPath(g_currentLecturePath);
-    const auto selected = identity_path_scope::LocalPath(path);
-    const auto workspace = identity_path_scope::LocalPath(g_workspaceRoot);
-    if (!workspace || !lecture || !selected ||
-        (*selected != *lecture && !identity_path_scope::Below(*selected, *lecture)) ||
-        !identity_path_scope::NoReparseAncestors(*selected) ||
-        !DirectoryExistsWin32(*selected) || FindLectureIndexByPath(g_currentLecturePath) < 0) return false;
-    const auto index = FindSessionIndexByPath(path);
-    if (index < 0) return false;
-    s_pinnedSessions.push_back({workspace->wstring(), selected->wstring(),
-                               g_currentLecturePath, g_sessions[static_cast<size_t>(index)]});
-    return true;
-}
-
-bool UnpinSessionPath(const std::wstring& path) {
-    const auto workspace = identity_path_scope::LocalPath(g_workspaceRoot);
-    const auto selected = identity_path_scope::LocalPath(path);
-    if (!workspace || !selected) return false;
-    const auto workspaceKey = workspace->wstring();
-    const auto key = selected->wstring();
-    const auto previous = s_pinnedSessions.size();
-    s_pinnedSessions.erase(std::remove_if(s_pinnedSessions.begin(), s_pinnedSessions.end(),
-        [&](const auto& pin) {
-            return pin.workspaceKey == workspaceKey && pin.sessionKey == key;
-        }), s_pinnedSessions.end());
-    return previous != s_pinnedSessions.size();
-}
-
-void AppendPinnedSessionsToCurrentList() {
-    const auto workspace = identity_path_scope::LocalPath(g_workspaceRoot);
-    if (!workspace) return;
-    const auto workspaceKey = workspace->wstring();
-    for (const auto& pin : s_pinnedSessions) {
-        if (pin.workspaceKey != workspaceKey) continue;
-        const auto lecture = identity_path_scope::LocalPath(pin.lecturePath);
-        const bool registered = lecture && std::any_of(g_lectures.begin(), g_lectures.end(), [&](const auto& path) {
-            return identity_path_scope::LocalPath(path) == lecture;
-        });
-        if (!registered) continue;
-        const bool found = std::any_of(g_sessions.begin(), g_sessions.end(), [&](const auto& session) {
-            const auto path = identity_path_scope::LocalPath(session.path);
-            return path && path->wstring() == pin.sessionKey;
-        });
-        if (!found) g_sessions.push_back(pin.session);
-    }
-}
-
-void UpdatePinsAfterDirectoryChange(const std::filesystem::path& source,
-                                    const std::filesystem::path& destination) {
-    const auto sourcePath = identity_path_scope::LocalPath(source.wstring());
-    if (!sourcePath) return;
-    const auto remap = [&](const std::wstring& value) -> std::optional<std::wstring> {
-        const auto path = identity_path_scope::LocalPath(value);
-        if (!path || (*path != *sourcePath && !identity_path_scope::Below(*path, *sourcePath))) return {};
-        if (destination.empty()) return std::wstring{};
-        const auto relative = path->lexically_relative(*sourcePath);
-        return (*path == *sourcePath ? destination : destination / relative).wstring();
-    };
-    for (auto& workspacePins : s_filePinsByWorkspace) {
-        for (auto* keys : {&workspacePins.second.pdfKeys, &workspacePins.second.noteKeys}) {
-            std::unordered_set<std::wstring> updated;
-            for (const auto& key : *keys) {
-                const auto replacement = remap(key);
-                if (!replacement) updated.insert(key);
-                else if (!replacement->empty()) updated.insert(NormalizePathKeyForList(*replacement));
-            }
-            keys->swap(updated);
-        }
-    }
-    s_pinnedSessions.erase(std::remove_if(s_pinnedSessions.begin(), s_pinnedSessions.end(), [&](auto& pin) {
-        const auto session = remap(pin.session.path);
-        if (session) {
-            if (session->empty()) return true;
-            pin.session.path = *session;
-            const auto key = identity_path_scope::LocalPath(*session);
-            if (!key) return true;
-            pin.sessionKey = key->wstring();
-            pin.session.displayName = std::filesystem::path(*session).filename().wstring();
-        }
-        const auto lecture = remap(pin.lecturePath);
-        if (lecture) {
-            if (lecture->empty()) return true;
-            pin.lecturePath = *lecture;
-        }
-        return false;
-    }), s_pinnedSessions.end());
-}
-
 bool IsTemporaryFilePathInCurrentList(const std::wstring& path, bool isNote) {
     const std::wstring key = NormalizePathKeyForList(path);
     if (key.empty()) return false;
@@ -4639,75 +3038,15 @@ bool IsTemporaryFilePathInCurrentList(const std::wstring& path, bool isNote) {
            hierarchyKeys.find(key) != hierarchyKeys.end();
 }
 
-bool PinTemporaryFilePath(const std::wstring& path, bool isNote) {
-    const std::filesystem::path file(path);
-    if (g_workspaceRoot.empty() || !HasRegisteredPinnedFileRoot(file) ||
-        !identity_path_scope::NoReparseAncestors(file) || (isNote ? !IsNoteFile(file)
-                              : !(IsPdfOrImageFile(file) || IsOfficeImportSourcePath(file)))) return false;
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(file, ec) || ec) return false;
-    const std::wstring key = NormalizePathKeyForList(path);
-    if (key.empty()) return false;
-    auto& keys = CurrentPinnedFileKeys(isNote);
-    keys.insert(key);
-    return true;
-}
-
-bool UnpinTemporaryFilePath(const std::wstring& path, bool isNote) {
-    const std::wstring key = NormalizePathKeyForList(path);
-    if (key.empty()) return false;
-    auto& keys = CurrentPinnedFileKeys(isNote);
-    if (keys.erase(key) == 0) return false;
-    const auto file = identity_path_scope::LocalPath(path);
-    const auto session = identity_path_scope::LocalPath(g_currentSessionPath);
-    if (!(file && session && IsDirectSessionFilePath(*file, *session)) &&
-        !IsTemporaryFilePathInCurrentList(path, isNote)) {
-        // Do not leave an unlabelled foreign file masquerading as local after
-        // unpinning. The open document and its unsaved edits remain untouched.
-        auto& files = isNote ? g_noteFiles : g_pdfFiles;
-        files.erase(std::remove_if(files.begin(), files.end(), [&](const auto& entry) {
-            return NormalizePathKeyForList(entry.path) == key;
-        }), files.end());
-    }
-    return true;
-}
-
-bool KeepCurrentNoteOpenAcrossDirectoryChange() {
-    return !g_currentNotePath.empty() && IsPinnedTemporaryFilePath(g_currentNotePath, true);
-}
-
-void AppendPinnedTemporaryFilesToCurrentLists() {
-    auto append = [](std::vector<FileEntry>& files,
-                     const std::unordered_set<std::wstring>& keys,
-                     bool isNote) {
-        for (const auto& key : keys) {
-            if (key.empty()) continue;
-            const std::filesystem::path path(key);
-            if (!HasRegisteredPinnedFileRoot(path) || !identity_path_scope::NoReparseAncestors(path)) continue;
-            std::error_code ec;
-            if (!std::filesystem::is_regular_file(path, ec) || ec) continue;
-            if (isNote ? !IsNoteFile(path)
-                       : !(IsPdfOrImageFile(path) || IsOfficeImportSourcePath(path))) continue;
-            const bool found = std::any_of(files.begin(), files.end(), [&](const FileEntry& entry) {
-                return NormalizePathKeyForList(entry.path) == key;
-            });
-            if (!found) files.push_back({path.wstring(), IsPdfFile(path)});
-        }
-    };
-    append(g_pdfFiles, CurrentPinnedFileKeys(false), false);
-    append(g_noteFiles, CurrentPinnedFileKeys(true), true);
-}
-
 bool RemoveTemporaryFilePathFromCurrentList(const std::wstring& path, bool isNote) {
     const std::wstring key = NormalizePathKeyForList(path);
     if (key.empty()) return false;
     auto& files = isNote ? g_noteFiles : g_pdfFiles;
     auto& searchKeys = isNote ? s_searchTempNoteKeys : s_searchTempPdfKeys;
     auto& hierarchyKeys = isNote ? s_hierarchyTempNoteKeys : s_hierarchyTempPdfKeys;
-    auto& pinnedKeys = CurrentPinnedFileKeys(isNote);
     const auto removedSearch = searchKeys.erase(key);
     const auto removedHierarchy = hierarchyKeys.erase(key);
-    const auto removedPin = pinnedKeys.erase(key);
+    const bool removedPin = ErasePinnedTemporaryFileKey(key, isNote);
     const bool wasTemporary = removedSearch || removedHierarchy || removedPin;
     if (!wasTemporary) return false;
 
@@ -5419,20 +3758,12 @@ void ApplyOwnerDrawUi(HWND hWnd) {
     const bool wantOwnerDraw = g_config.ownerDrawUi;
     ApplyThemeToButtons(hWnd);
 
-    auto rebuildMenuBar = [&](bool prevOwnerDraw) {
-        if (!hWnd) return;
+    auto rebuildMenuBar = [&]() {
         HMENU oldMenu = GetMenu(hWnd);
         if (!oldMenu) oldMenu = g_hMainMenu;
 
-        if (wantOwnerDraw && !prevOwnerDraw) {
-            // Safe: previous menu is non-owner-drawn, so it doesn't reference MenuItemData pointers.
-            g_menuItemData.clear();
-        }
-
         HMENU bar = BuildMenuBar(); // uses current g_config.ownerDrawUi
-        if (!bar) return;
-        SetMenu(hWnd, bar);
-        g_hMainMenu = bar;
+        if (!AttachMainMenuBar(hWnd, bar)) return false;
 
         // Ensure the status text is restored on the new menu.
         RefreshStatusDisplay(hWnd);
@@ -5442,19 +3773,16 @@ void ApplyOwnerDrawUi(HWND hWnd) {
         DrawMenuBar(hWnd);
 
         if (oldMenu && oldMenu != bar) {
-            DestroyMenu(oldMenu);
+            DestroyMainMenuBar(oldMenu);
         }
-        if (!wantOwnerDraw) {
-            // Now safe: the new menu is not owner-drawn, so no menu references MenuItemData.
-            g_menuItemData.clear();
-        }
+        return true;
     };
 
     if (wantOwnerDraw != s_lastOwnerDraw) {
-        if (hWnd && (GetMenu(hWnd) || g_hMainMenu)) {
-            rebuildMenuBar(s_lastOwnerDraw);
+        const bool hasMenu = hWnd && (GetMenu(hWnd) || g_hMainMenu);
+        if (!hasMenu || rebuildMenuBar()) {
+            s_lastOwnerDraw = wantOwnerDraw;
         }
-        s_lastOwnerDraw = wantOwnerDraw;
     }
 
     if (!g_config.ownerDrawUi) {
@@ -5502,6 +3830,89 @@ void EnsureOwnerDrawUi(HWND hWnd) {
 // ---------------------------------------------------------------------
 // Listbox selection handlers
 // ---------------------------------------------------------------------
+enum class DirectorySelectionKind { Lecture, Session };
+
+static const wchar_t* LectureSwitchTitle() {
+    if (IsEnglishUi()) return L"Switching lectures";
+    return g_config.studentMode ? L"授業切替" : L"上位項目切替";
+}
+
+static bool IsSameDirectorySelection(const std::wstring& current, const std::wstring& target) {
+    const auto canonicalCurrent = current.empty() ? std::filesystem::path{} : CanonicalOrSelf(current);
+    const auto canonicalTarget = CanonicalOrSelf(target);
+    return !canonicalCurrent.empty() && canonicalCurrent == canonicalTarget;
+}
+
+static bool PrepareSelectedDirectory(HWND hWnd, const std::wstring& target, DirectorySelectionKind kind,
+                                     SwitchTimingScope& timing) {
+    const bool lecture = kind == DirectorySelectionKind::Lecture;
+    const auto result = workspace::PrepareDirectorySwitch({
+        [&] {
+            RememberCurrentSessionFiles();
+            if (!SaveNoteIfDirty(hWnd)) return false;
+            timing.Mark(L"SaveNoteIfDirty");
+            return true;
+        },
+        [&] {
+            return lecture || workspace::SafeSessionDestination(g_currentLecturePath, target).has_value();
+        },
+        [&] {
+            const wchar_t* label = !lecture ? L"workspace.directory.session.student"
+                : g_config.studentMode ? L"workspace.directory.lecture.student" : L"workspace.directory.lecture.parent";
+            if (!VerifyWorkspaceWritableForEditing(hWnd) ||
+                !VerifyDirReadableWritableForEditing(hWnd, std::filesystem::path(target), label)) {
+                return false;
+            }
+            timing.Mark(L"VerifyWritable");
+            return true;
+        },
+        [&] {
+            // Preserve the current PDF endpoint before the switch closes it.
+            PreparePendingLinkForPdfSwitch(hWnd);
+            if (!file_output::PrepareStagedDiffsForSwitch(hWnd)) return false;
+            timing.Mark(L"PrepareStagedDiffsForSwitch");
+            return true;
+        },
+    });
+
+    using workspace::DirectorySwitchResult;
+    switch (result) {
+    case DirectorySwitchResult::Ready:
+        return true;
+    case DirectorySwitchResult::NoteSaveStopped:
+        timing.SetOutcome(L"cancelled_save_note");
+        break;
+    case DirectorySwitchResult::UnsafeTarget:
+        timing.SetOutcome(L"cancelled_unsafe_dir");
+        break;
+    case DirectorySwitchResult::UnavailableTarget:
+        timing.SetOutcome(L"cancelled_verify_dir");
+        break;
+    case DirectorySwitchResult::StagedChangesStopped:
+        timing.SetOutcome(L"cancelled_stage_before_switch");
+        break;
+    }
+    SyncLeftPaneSelection();
+    if (result == DirectorySwitchResult::UnsafeTarget) {
+        ShowSoftNotice(hWnd, localization::Text(L"ui.directory_list.folder_read_failed"), SoftNoticeKind::Warning);
+    } else if (result == DirectorySwitchResult::StagedChangesStopped ||
+               (lecture && result == DirectorySwitchResult::NoteSaveStopped)) {
+        const std::wstring title = lecture ? LectureSwitchTitle() : localization::Text(L"main.ui.649c6170d512");
+        PromptStayOrOpenDiffManager(hWnd, title.c_str(), localization::Text(L"main.ui.4628424dc46e").c_str());
+    }
+    return false;
+}
+
+static bool ClearDocumentsForDirectorySwitch() {
+    if (!KeepCurrentNoteOpenAcrossDirectoryChange()) {
+        ClearPdfAndNoteSelection();
+        return false;
+    }
+    ClearPdfState();
+    if (g_hPdfView) InvalidateRect(g_hPdfView, nullptr, FALSE);
+    return true;
+}
+
 static void OnLectureSelChange(HWND hWnd) {
     const std::wstring previousLecturePath = g_currentLecturePath;
     const std::wstring previousSessionPath = g_currentSessionPath;
@@ -5516,59 +3927,18 @@ static void OnLectureSelChange(HWND hWnd) {
     const std::wstring nextLecture = g_lectures[static_cast<size_t>(sel)];
     SwitchTimingScope timing(L"lecture_switch", nextLecture);
     timing.Mark(L"selected");
-    auto curCanon = g_currentLecturePath.empty() ? std::filesystem::path{} : CanonicalOrSelf(std::filesystem::path(g_currentLecturePath));
-    auto nextCanon = CanonicalOrSelf(std::filesystem::path(nextLecture));
-    if (!curCanon.empty() && !nextCanon.empty() && curCanon == nextCanon) {
+    if (IsSameDirectorySelection(g_currentLecturePath, nextLecture)) {
         timing.SetOutcome(L"noop_same_path");
         return;
     }
-    RememberCurrentSessionFiles();
-    if (!SaveNoteIfDirty(hWnd)) {
-        timing.SetOutcome(L"cancelled_save_note");
-        SyncLeftPaneSelection();
-        PromptStayOrOpenDiffManager(hWnd, IsEnglishUi() ? L"Switching lectures"
-                                                        : (g_config.studentMode ? L"授業切替" : L"上位項目切替"),
-                                    localization::Text(L"main.ui.4628424dc46e").c_str());
-        return;
-    }
-    timing.Mark(L"SaveNoteIfDirty");
-    if (!VerifyWorkspaceWritableForEditing(hWnd) ||
-        !VerifyDirReadableWritableForEditing(hWnd, std::filesystem::path(nextLecture),
-                                             g_config.studentMode ? L"workspace.directory.lecture.student"
-                                                                  : L"workspace.directory.lecture.parent")) {
-        timing.SetOutcome(L"cancelled_verify_dir");
-        SyncLeftPaneSelection();
-        return;
-    }
-    timing.Mark(L"VerifyWritable");
-    // Include a pending PDF endpoint in the staged annotations before the
-    // lecture switch can close and clear the current PDF.
-    PreparePendingLinkForPdfSwitch(hWnd);
-    if (!file_output::PrepareStagedDiffsForSwitch(hWnd)) {
-        timing.SetOutcome(L"cancelled_stage_before_switch");
-        SyncLeftPaneSelection();
-        PromptStayOrOpenDiffManager(hWnd, IsEnglishUi() ? L"Switching lectures"
-                                                        : (g_config.studentMode ? L"授業切替" : L"上位項目切替"),
-                                    localization::Text(L"main.ui.4628424dc46e").c_str());
-        return;
-    }
-    timing.Mark(L"PrepareStagedDiffsForSwitch");
+    if (!PrepareSelectedDirectory(hWnd, nextLecture, DirectorySelectionKind::Lecture, timing)) return;
     // Dismiss before clearing documents: a synchronous repaint during the
     // directory switch must not bring startup guidance back.
     DismissPdfStartupGuide();
     {
         ScopedDeferredMainWindowUiRefresh deferredUi(hWnd);
         ScopedDeferredLeftPaneSelection deferredLeftPaneSelection;
-        if (g_pdfPreviewActive) {
-            DisableIntegratedPdfPreview(hWnd, true);
-        }
-        const bool keepPinnedNote = KeepCurrentNoteOpenAcrossDirectoryChange();
-        if (keepPinnedNote) {
-            ClearPdfState();
-            if (g_hPdfView) InvalidateRect(g_hPdfView, nullptr, FALSE);
-        } else {
-            ClearPdfAndNoteSelection();
-        }
+        ClearDocumentsForDirectorySwitch();
         g_currentSessionPath.clear();
         g_currentLecturePath = nextLecture;
         LoadSessions(g_currentLecturePath);
@@ -5623,14 +3993,12 @@ static void OnLectureSelChange(HWND hWnd) {
         AppendMainOperationExceptionLog("OnLectureSelChange", ex.what());
         RestoreLectureSessionStateAfterException(hWnd, previousLecturePath, previousSessionPath,
                                                 previousPdfPath, previousNotePath);
-        ReportMainOperationException(hWnd, IsEnglishUi() ? L"Switching lectures"
-                                                         : (g_config.studentMode ? L"授業切替" : L"上位項目切替"));
+        ReportMainOperationException(hWnd, LectureSwitchTitle());
     } catch (...) {
         AppendMainOperationExceptionLog("OnLectureSelChange", nullptr);
         RestoreLectureSessionStateAfterException(hWnd, previousLecturePath, previousSessionPath,
                                                 previousPdfPath, previousNotePath);
-        ReportMainOperationException(hWnd, IsEnglishUi() ? L"Switching lectures"
-                                                         : (g_config.studentMode ? L"授業切替" : L"上位項目切替"));
+        ReportMainOperationException(hWnd, LectureSwitchTitle());
     }
 }
 
@@ -5649,14 +4017,11 @@ static void OnSessionSelChange(HWND hWnd) {
     timing.Mark(L"selected");
     const auto origin = PinnedSessionLecturePath(target.path);
     if (!origin.empty() && NormalizePathKeyForList(origin) != NormalizePathKeyForList(g_currentLecturePath)) {
-        const auto lecture = identity_path_scope::LocalPath(origin);
-        const auto selected = identity_path_scope::LocalPath(target.path);
         const int lectureIndex = FindLectureIndexByPath(origin);
+        const auto selected = lectureIndex >= 0 ? workspace::SafeSessionDestination(origin, target.path) : std::nullopt;
         // Validate before changing context. Missing/replaced/unregistered paths
         // leave the current documents intact; a pin never expands write scope.
-        if (!lecture || !selected || lectureIndex < 0 ||
-            (*selected != *lecture && !identity_path_scope::Below(*selected, *lecture)) ||
-            !identity_path_scope::NoReparseAncestors(*selected) || !DirectoryExistsWin32(*selected)) {
+        if (!selected || !DirectoryExistsWin32(*selected)) {
             SyncLeftPaneSelection();
             ShowSoftNotice(hWnd, localization::Text(L"ui.directory_list.folder_read_failed"), SoftNoticeKind::Warning);
             return;
@@ -5670,63 +4035,16 @@ static void OnSessionSelChange(HWND hWnd) {
         if (!changedSession) OnSessionSelChange(hWnd);
         return;
     }
-    auto curCanon = g_currentSessionPath.empty() ? std::filesystem::path{} : CanonicalOrSelf(std::filesystem::path(g_currentSessionPath));
-    auto tgtCanon = CanonicalOrSelf(std::filesystem::path(target.path));
-    bool samePath = (!curCanon.empty() && tgtCanon == curCanon);
-    if (samePath) {
+    if (IsSameDirectorySelection(g_currentSessionPath, target.path)) {
         timing.SetOutcome(L"noop_same_path");
         return;
     }
-
-    RememberCurrentSessionFiles();
-    if (!SaveNoteIfDirty(hWnd)) {
-        timing.SetOutcome(L"cancelled_save_note");
-        SyncLeftPaneSelection();
-        return;
-    }
-    timing.Mark(L"SaveNoteIfDirty");
-    const auto lecture = identity_path_scope::LocalPath(g_currentLecturePath);
-    const auto selected = identity_path_scope::LocalPath(target.path);
-    if (!lecture || !selected || (*selected != *lecture && !identity_path_scope::Below(*selected, *lecture)) ||
-        !identity_path_scope::NoReparseAncestors(*selected)) {
-        timing.SetOutcome(L"cancelled_unsafe_dir");
-        SyncLeftPaneSelection();
-        ShowSoftNotice(hWnd, localization::Text(L"ui.directory_list.folder_read_failed"), SoftNoticeKind::Warning);
-        return;
-    }
-    if (!VerifyWorkspaceWritableForEditing(hWnd) ||
-        !VerifyDirReadableWritableForEditing(hWnd, std::filesystem::path(target.path),
-                                             L"workspace.directory.session.student")) {
-        timing.SetOutcome(L"cancelled_verify_dir");
-        SyncLeftPaneSelection();
-        return;
-    }
-    timing.Mark(L"VerifyWritable");
-    // Keep the first PDF endpoint when the session switch closes the current
-    // PDF; the pending link id remains available for the next endpoint.
-    PreparePendingLinkForPdfSwitch(hWnd);
-    if (!file_output::PrepareStagedDiffsForSwitch(hWnd)) {
-        timing.SetOutcome(L"cancelled_stage_before_switch");
-        SyncLeftPaneSelection();
-        PromptStayOrOpenDiffManager(hWnd, localization::Text(L"main.ui.649c6170d512").c_str(),
-                                    localization::Text(L"main.ui.4628424dc46e").c_str());
-        return;
-    }
-    timing.Mark(L"PrepareStagedDiffsForSwitch");
+    if (!PrepareSelectedDirectory(hWnd, target.path, DirectorySelectionKind::Session, timing)) return;
     DismissPdfStartupGuide();
     {
         ScopedDeferredMainWindowUiRefresh deferredUi(hWnd);
         ScopedDeferredLeftPaneSelection deferredLeftPaneSelection;
-        if (g_pdfPreviewActive) {
-            DisableIntegratedPdfPreview(hWnd, true);
-        }
-        const bool keepPinnedNote = KeepCurrentNoteOpenAcrossDirectoryChange();
-        if (keepPinnedNote) {
-            ClearPdfState();
-            if (g_hPdfView) InvalidateRect(g_hPdfView, nullptr, FALSE);
-        } else {
-            ClearPdfAndNoteSelection();
-        }
+        const bool keepPinnedNote = ClearDocumentsForDirectorySwitch();
         std::wstring preferredPdf;
         std::wstring preferredNote;
         ApplySessionAutoOpenPreference(target, preferredPdf, preferredNote);
@@ -5863,7 +4181,7 @@ static void StartAutoOpenedPdfBeforeNote() {
 }
 
 void AutoOpenSingleSessionFiles(HWND hWnd) {
-    if (s_restoringStartupLastOpen) return;
+    if (IsRestoringStartupLastOpen()) return;
     if (ParseSessionAutoOpenMode(g_config.sessionAutoOpenMode) == SessionAutoOpenMode::Off) {
         return;
     }
@@ -5880,9 +4198,6 @@ void AutoOpenSingleSessionFiles(HWND hWnd) {
     const bool noteFirst = g_bottomPanePin == BottomPanePin::Math;
     if (noteFirst) openNote();
     if (!autoOpenPdfPath.empty() && CanOpenPdfListPathInApp(autoOpenPdfPath)) {
-        if (g_pdfPreviewActive) {
-            DisableIntegratedPdfPreview(hWnd, true);
-        }
         HighlightPdfListPathForPendingOpen(hWnd, autoOpenPdfPath);
         if (!OpenPdfWithAnnotations(hWnd, autoOpenPdfPath)) {
             RestorePdfListSelectionToCurrent();
@@ -5939,13 +4254,6 @@ bool OpenPdfIfDifferent(HWND hWnd, const std::wstring& path) {
         SyncLeftPaneSelection();
         return PromptStayOrOpenDiffManager(hWnd, localization::Text(L"main.ui.325089e3c2a9").c_str(),
                                            localization::Text(L"main.ui.4628424dc46e").c_str());
-    }
-    if (g_pdfPreviewActive) {
-        DisableIntegratedPdfPreview(hWnd, true);
-        if (!CurrentLogicalPdfPath().empty() && path == CurrentLogicalPdfPath()) {
-            SyncLeftPaneSelection();
-            return true;
-        }
     }
     PreparePendingLinkForPdfSwitch(hWnd);
     HighlightPdfListPathForPendingOpen(hWnd, path);
@@ -6083,13 +4391,6 @@ static void OnPdfSelChange(HWND hWnd) {
     {
         ScopedDeferredMainWindowUiRefresh deferredUi(hWnd);
         ScopedDeferredLeftPaneSelection deferredLeftPaneSelection;
-        if (g_pdfPreviewActive) {
-            DisableIntegratedPdfPreview(hWnd, true);
-            if (!CurrentLogicalPdfPath().empty() && f.path == CurrentLogicalPdfPath()) {
-                SyncLeftPaneSelection();
-                return;
-            }
-        }
         PreparePendingLinkForPdfSwitch(hWnd);
         timing.Mark(L"PreparePendingLinkForPdfSwitch");
         TracePdfSelectionRoute(L"open_pdf_before", hWnd, sel);
@@ -6616,16 +4917,15 @@ static bool SyncShapeDrawModeCombo(ShapeDrawMode mode) {
     return after != before;
 }
 
-static bool PreviewAllowsPdfTool(ToolMode mode) {
+static bool ImageViewAllowsPdfTool(ToolMode mode) {
     return mode == ToolMode::Select || mode == ToolMode::Pan || mode == ToolMode::Magnifier;
 }
 
 // Document/save safety is independent of the annotation bar's visibility policy.
 static bool ToolModeAvailableForCurrentPdfView(ToolMode mode) {
     if (!FindAnnotToolDetailDescriptor(mode)) return false;
-    if (g_pdf.kind == DocKind::Image && !PreviewAllowsPdfTool(mode)) return false;
+    if (g_pdf.kind == DocKind::Image && !ImageViewAllowsPdfTool(mode)) return false;
     if (IsSaveTransactionRunning()) return false;
-    if (IsPdfPreviewReadOnlyActive() && !PreviewAllowsPdfTool(mode)) return false;
     return true;
 }
 
@@ -6663,13 +4963,10 @@ static bool FirstEnabledModeForFamily(AnnotToolFamily family, ToolMode& out) {
 static AnnotToolUiState EffectiveToolUiStateForCurrentPdfView(ToolMode mode) {
     AnnotToolUiState state = AnnotToolModeUiStateFor(mode);
     if (state == AnnotToolUiState::Hidden) return state;
-    if (g_pdf.kind == DocKind::Image && !PreviewAllowsPdfTool(mode)) {
+    if (g_pdf.kind == DocKind::Image && !ImageViewAllowsPdfTool(mode)) {
         return AnnotToolUiState::Disabled;
     }
     if (IsSaveTransactionRunning()) {
-        return AnnotToolUiState::Disabled;
-    }
-    if (IsPdfPreviewReadOnlyActive() && !PreviewAllowsPdfTool(mode)) {
         return AnnotToolUiState::Disabled;
     }
     return state;
@@ -6682,13 +4979,6 @@ static AnnotToolUiState EffectiveToolUiStateForCurrentPdfView(ToolMode mode) {
 // ---------------------------------------------------------------------
 static bool ShortcutChkIsChecked(HWND h) {
     return h && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
-}
-
-static std::wstring ColorToHexW(COLORREF color) {
-    wchar_t buf[8]{};
-    swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%02X%02X%02X",
-             GetRValue(color), GetGValue(color), GetBValue(color));
-    return buf;
 }
 
 static bool IsRichEditControlWindow(HWND hWnd);
@@ -6738,8 +5028,6 @@ static std::wstring GetShortcutBodyInput() {
     return text;
 }
 
-using ShortcutTagSpec = note::InputAssistFormat;
-
 static void UpdateShortcutHeadingLevelLabel() {
     g_noteShortcutHeadingLevel = std::clamp(g_noteShortcutHeadingLevel, 1, 6);
     if (g_hShortcutHeadingLevelLabel) {
@@ -6748,91 +5036,53 @@ static void UpdateShortcutHeadingLevelLabel() {
     }
 }
 
-static std::wstring ResolveShortcutTextTagKey() {
-    std::wstring key = g_config.noteShortcutTextTagKey;
-    std::transform(key.begin(), key.end(), key.begin(), ::towlower);
-    if (key == L"c") return L"c";
-    return L"char";
+static std::wstring ReadShortcutIntInput(HWND control) {
+    if (!control) return {};
+    wchar_t text[64]{};
+    GetWindowTextW(control, text, static_cast<int>(std::size(text)));
+    return text;
 }
 
-static ShortcutTagSpec CollectShortcutTagSpec(bool attachLink) {
-    ShortcutTagSpec spec{};
+static std::wstring ReadShortcutMarginInput() {
+    if (!g_hShortcutMarginEdit) return {};
+    const int length = GetWindowTextLengthW(g_hShortcutMarginEdit);
+    if (length <= 0) return {};
+    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+    const int copied = GetWindowTextW(g_hShortcutMarginEdit, text.data(), length + 1);
+    text.resize(static_cast<size_t>(std::max(0, copied)));
+    return text;
+}
+
+static uint32_t ShortcutColorRgb(COLORREF color) {
+    return (static_cast<uint32_t>(GetRValue(color)) << 16) |
+           (static_cast<uint32_t>(GetGValue(color)) << 8) | GetBValue(color);
+}
+
+static note::InputAssistFormat CollectShortcutTagSpec(bool attachLink) {
+    note::InputAssistFormattingInput input;
     if (ShortcutChkIsChecked(g_hChkShortcutHeading1)) {
         g_noteShortcutHeadingLevel = std::clamp(g_noteShortcutHeadingLevel, 1, 6);
-        spec.heading_level = g_noteShortcutHeadingLevel;
+        input.heading_level = g_noteShortcutHeadingLevel;
     }
     if (ShortcutChkIsChecked(g_hChkShortcutBack)) {
-        spec.attributes.push_back(L"back=" + ColorToHexW(g_noteShortcutBackColor));
+        input.background_rgb = ShortcutColorRgb(g_noteShortcutBackColor);
     }
     if (ShortcutChkIsChecked(g_hChkShortcutChar)) {
-        spec.attributes.push_back(ResolveShortcutTextTagKey() + L"=" + ColorToHexW(g_noteShortcutTextColor));
+        input.text_rgb = ShortcutColorRgb(g_noteShortcutTextColor);
+        input.text_color_key = g_config.noteShortcutTextTagKey;
     }
-    if (ShortcutChkIsChecked(g_hChkShortcutBold)) {
-        spec.bold = true;
-    }
-    if (ShortcutChkIsChecked(g_hChkShortcutItalic)) {
-        spec.italic = true;
-    }
-    if (ShortcutChkIsChecked(g_hChkShortcutStrike)) {
-        spec.strike = true;
-    }
-    if (ShortcutChkIsChecked(g_hChkShortcutUnderline)) {
-        spec.attributes.push_back(L"u");
-    }
+    input.bold = ShortcutChkIsChecked(g_hChkShortcutBold);
+    input.italic = ShortcutChkIsChecked(g_hChkShortcutItalic);
+    input.strike = ShortcutChkIsChecked(g_hChkShortcutStrike);
+    input.underline = ShortcutChkIsChecked(g_hChkShortcutUnderline);
     if (attachLink && g_linkPending.active && !g_linkPending.id.empty()) {
-        spec.attributes.push_back(L"l=" + g_linkPending.id);
-        if (ShortcutChkIsChecked(g_hChkShortcutLinkDecor)) {
-            spec.attributes.push_back(L"la");
-            spec.attributes.push_back(L"lu");
-        }
+        input.link_id = g_linkPending.id;
+        input.decorated_link = ShortcutChkIsChecked(g_hChkShortcutLinkDecor);
     }
-    if (g_hShortcutIndentEdit) {
-        wchar_t buf[64]{};
-        GetWindowTextW(g_hShortcutIndentEdit, buf, static_cast<int>(std::size(buf)));
-        std::wstring text(buf);
-        text.erase(std::remove_if(text.begin(), text.end(), iswspace), text.end());
-        if (!text.empty()) {
-            wchar_t* end = nullptr;
-            long val = wcstol(text.c_str(), &end, 10);
-            if (end != text.c_str()) {
-                spec.attributes.push_back(L"d=" + std::to_wstring(val));
-            }
-        }
-    }
-    if (g_hShortcutMarginEdit) {
-        int len = GetWindowTextLengthW(g_hShortcutMarginEdit);
-        if (len > 0) {
-            std::wstring raw(static_cast<size_t>(len) + 1, L'\0');
-            int copied = GetWindowTextW(g_hShortcutMarginEdit, raw.data(), len + 1);
-            if (copied < 0) copied = 0;
-            raw.resize(static_cast<size_t>(copied));
-            auto isAnySpace = [](wchar_t ch) {
-                return (iswspace(ch) != 0) || ch == 0x3000; // include full-width space explicitly
-            };
-            raw.erase(std::remove_if(raw.begin(), raw.end(), isAnySpace), raw.end());
-            if (!raw.empty()) {
-                wchar_t* end = nullptr;
-                double units = wcstod(raw.c_str(), &end);
-                if (end != raw.c_str() && end && *end == L'\0' && units >= 0.0) {
-                    spec.attributes.push_back(L"m=" + raw);
-                }
-            }
-        }
-    }
-    if (g_hShortcutFontSizeEdit) {
-        wchar_t buf[64]{};
-        GetWindowTextW(g_hShortcutFontSizeEdit, buf, static_cast<int>(std::size(buf)));
-        std::wstring text(buf);
-        text.erase(std::remove_if(text.begin(), text.end(), iswspace), text.end());
-        if (!text.empty()) {
-            wchar_t* end = nullptr;
-            long val = wcstol(text.c_str(), &end, 10);
-            if (end != text.c_str() && val > 0) {
-                spec.attributes.push_back(L"s=" + std::to_wstring(val));
-            }
-        }
-    }
-    return spec;
+    input.indent = ReadShortcutIntInput(g_hShortcutIndentEdit);
+    input.margin = ReadShortcutMarginInput();
+    input.font_size = ReadShortcutIntInput(g_hShortcutFontSizeEdit);
+    return note::BuildInputAssistFormat(std::move(input));
 }
 
 [[nodiscard]] static std::wstring BuildNoteShortcutSnippet() {
@@ -6898,310 +5148,6 @@ static std::wstring GetNoteEditTextForIndexing(HWND hEdit) {
     return normalized;
 }
 
-struct MarkupTagTokenHit {
-    size_t open = 0;
-    size_t close = 0;
-    bool closing = false;
-};
-
-static bool IsLiteralEscapedMarkupCharAt(const std::wstring& text, size_t pos) {
-    return pos >= 2 && text[pos - 2] == L'!' && text[pos - 1] == L'/';
-}
-
-static bool IsMarkupTagIdentifier(const std::wstring& s) {
-    if (s.empty()) return false;
-    for (wchar_t ch : s) {
-        if (!(iswalnum(ch) || ch == L'_' || ch == L'-')) return false;
-    }
-    return true;
-}
-
-static bool IsRecognizedMarkupTagKey(const std::wstring& keyLower) {
-    // Keep in sync with the note markup parser (note_view.cpp).
-    // Headings accept any numeric level like "h1", "h2", "h3", ...
-    if (keyLower.size() >= 2 && keyLower[0] == L'h') {
-        bool allDigits = true;
-        for (size_t i = 1; i < keyLower.size(); ++i) {
-            wchar_t ch = keyLower[i];
-            if (ch < L'0' || ch > L'9') { allDigits = false; break; }
-        }
-        if (allDigits) return true;
-    }
-    if (keyLower == L"c") return true;
-    if (keyLower.size() >= 2 && keyLower[0] == L'c') {
-        bool allDigits = true;
-        for (size_t i = 1; i < keyLower.size(); ++i) {
-            wchar_t ch = keyLower[i];
-            if (ch < L'0' || ch > L'9') { allDigits = false; break; }
-        }
-        if (allDigits) return true;
-    }
-    return keyLower == L"h1" ||
-           keyLower == L"h2" ||
-           keyLower == L"b" ||
-           keyLower == L"i" ||
-           keyLower == L"u" ||
-           keyLower == L"x" ||
-           keyLower == L"d" ||
-           keyLower == L"m" ||
-           keyLower == L"s" ||
-           keyLower == L"fs" ||
-           keyLower == L"size" ||
-           keyLower == L"char" ||
-           keyLower == L"c" ||
-           keyLower == L"back" ||
-           keyLower == L"l" ||
-           keyLower == L"link" ||
-           keyLower == L"la" ||
-           keyLower == L"linkaccent" ||
-           keyLower == L"lu" ||
-           keyLower == L"linkunderline" ||
-           keyLower == L"font" ||
-           keyLower == L"f" ||
-           keyLower == L"math";
-}
-
-static bool IsLikelyMarkupTagTokenContent(const std::wstring& rawContent, bool* outClosing = nullptr) {
-    if (outClosing) *outClosing = false;
-
-    std::wstring content = TrimWhitespace(rawContent);
-    if (content.empty()) return false;
-    if (content.find(L'<') != std::wstring::npos || content.find(L'>') != std::wstring::npos) return false;
-    if (content.find(L'\r') != std::wstring::npos || content.find(L'\n') != std::wstring::npos) return false;
-
-    if (content[0] == L'/') {
-        if (outClosing) *outClosing = true;
-        std::wstring rest = TrimWhitespace(content.substr(1));
-        if (rest.empty()) return true; // </>
-        std::wstring restLower = ToLowerAscii(rest);
-        if (rest.find(L'=') != std::wstring::npos || rest.find(L',') != std::wstring::npos) return false;
-        return IsMarkupTagIdentifier(rest);
-    }
-
-    // Accept <math ...> even when it has additional attributes.
-    std::wstring lower = ToLowerAscii(content);
-    if (lower.rfind(L"math", 0) == 0) {
-        if (lower.size() == 4) return true;
-        wchar_t delim = lower[4];
-        if (iswspace(delim) || delim == L',') return true;
-    }
-
-    bool hasRecognizedKey = false;
-    size_t i = 0;
-    while (i < content.size()) {
-        while (i < content.size() && (iswspace(content[i]) || content[i] == L',')) ++i;
-        if (i >= content.size()) break;
-
-        size_t keyStart = i;
-        while (i < content.size() &&
-               !iswspace(content[i]) &&
-               content[i] != L'=' &&
-               content[i] != L',') {
-            ++i;
-        }
-        size_t keyEnd = i;
-        if (keyEnd <= keyStart) {
-            ++i;
-            continue;
-        }
-
-        std::wstring keyLower = ToLowerAscii(content.substr(keyStart, keyEnd - keyStart));
-        if (IsRecognizedMarkupTagKey(keyLower)) {
-            hasRecognizedKey = true;
-        }
-
-        while (i < content.size() && iswspace(content[i])) ++i;
-        if (i >= content.size() || content[i] != L'=') continue;
-        ++i;
-        while (i < content.size() && iswspace(content[i])) ++i;
-
-        if (i < content.size() && (content[i] == L'"' || content[i] == L'\'')) {
-            wchar_t quote = content[i++];
-            while (i < content.size() && content[i] != quote) ++i;
-            if (i < content.size() && content[i] == quote) ++i;
-        } else {
-            while (i < content.size() && !iswspace(content[i]) && content[i] != L',') ++i;
-        }
-    }
-    return hasRecognizedKey;
-}
-
-static std::optional<MarkupTagTokenHit> FindMarkupTagTokenAtPos(const std::wstring& text, size_t pos) {
-    if (text.empty()) return std::nullopt;
-    pos = std::min(pos, text.size());
-
-    // NOTE: pos is an insertion index (like EM_GETSEL), so it can point directly at '<'.
-    // Use rfind that includes pos so nested tags on the same line don't hide the token at pos.
-    size_t scan = 0;
-    if (pos >= text.size()) {
-        if (text.empty()) return std::nullopt;
-        scan = text.size() - 1;
-    } else {
-        scan = pos;
-    }
-    size_t open = text.rfind(L'<', scan);
-    while (open != std::wstring::npos && IsLiteralEscapedMarkupCharAt(text, open)) {
-        if (open == 0) return std::nullopt;
-        open = text.rfind(L'<', open - 1);
-    }
-    if (open == std::wstring::npos) return std::nullopt;
-
-    size_t close = text.find(L'>', open + 1);
-    if (close == std::wstring::npos) return std::nullopt;
-
-    if (pos < open || pos > close) return std::nullopt;
-
-    const std::wstring tokenContent = text.substr(open + 1, close - open - 1);
-    bool closing = false;
-    if (!IsLikelyMarkupTagTokenContent(tokenContent, &closing)) {
-        return std::nullopt;
-    }
-
-    return MarkupTagTokenHit{open, close, closing};
-}
-
-static bool IsInsertPosInsideMarkupTagToken(const std::wstring& text, size_t pos) {
-    if (auto token = FindMarkupTagTokenAtPos(text, pos)) {
-        // pos == token->open means insertion is before '<' (safe). Inside means splitting "<...>" content.
-        return pos > token->open;
-    }
-    return false;
-}
-
-static bool IsHighSurrogateW(wchar_t ch) {
-    return (ch >= 0xD800 && ch <= 0xDBFF);
-}
-
-static bool IsLowSurrogateW(wchar_t ch) {
-    return (ch >= 0xDC00 && ch <= 0xDFFF);
-}
-
-static size_t NormalizeInsertPosForEditControlText(const std::wstring& text, size_t pos) {
-    pos = std::min(pos, text.size());
-    // Keep CRLF together.
-    if (pos > 0 && pos < text.size() && text[pos - 1] == L'\r' && text[pos] == L'\n') {
-        pos -= 1;
-    }
-    // Avoid splitting surrogate pairs (defensive: edit controls should not place caret here, but we normalize anyway).
-    if (pos > 0 && pos < text.size() && IsHighSurrogateW(text[pos - 1]) && IsLowSurrogateW(text[pos])) {
-        pos = std::min(text.size(), pos + 1);
-    }
-    return pos;
-}
-
-static size_t NormalizeInsertPosOutsideMarkupTagToken(const std::wstring& text, size_t pos) {
-    if (auto token = FindMarkupTagTokenAtPos(text, pos)) {
-        // NOTE:
-        // - For opening tags, prefer inserting *after* the tag token so the insertion stays within its scope.
-        // - For closing tags, prefer inserting *before* the tag token so we don't unexpectedly jump outside.
-        if (token->closing) {
-            return std::min(text.size(), token->open);
-        }
-        return std::min(text.size(), token->close + 1);
-    }
-    return std::min(pos, text.size());
-}
-
-static bool IsLinkTokenBoundaryForInsert(wchar_t ch) {
-    return iswspace(ch) || ch == L',' || ch == L';' || ch == L'(' || ch == L')' ||
-           ch == L'[' || ch == L']' || ch == L'<' || ch == L'>';
-}
-
-static bool IsSafeLinkIdForMarkupAttr(const std::wstring& linkId) {
-    if (linkId.empty()) return false;
-    for (wchar_t ch : linkId) {
-        if (iswspace(ch)) return false;
-        if (ch == L',' || ch == L'<' || ch == L'>' || ch == L'\"' || ch == L'\'' || ch == L'=') return false;
-    }
-    return true;
-}
-
-static bool UpsertLinkAttributeInsideMarkupTag(const std::wstring& tokenContent,
-                                               const std::wstring& linkId,
-                                               std::wstring* outContent) {
-    if (!outContent) return false;
-    if (!IsSafeLinkIdForMarkupAttr(linkId)) return false;
-    size_t nonSpace = 0;
-    while (nonSpace < tokenContent.size() && iswspace(tokenContent[nonSpace])) ++nonSpace;
-    if (nonSpace < tokenContent.size() && tokenContent[nonSpace] == L'/') return false;
-
-    auto lowerAscii = [](const std::wstring& s) {
-        std::wstring out = s;
-        for (wchar_t& ch : out) {
-            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-        }
-        return out;
-    };
-
-    size_t i = 0;
-    while (i < tokenContent.size()) {
-        while (i < tokenContent.size() && (iswspace(tokenContent[i]) || tokenContent[i] == L',')) ++i;
-        if (i >= tokenContent.size()) break;
-        size_t keyStart = i;
-        while (i < tokenContent.size() &&
-               !iswspace(tokenContent[i]) &&
-               tokenContent[i] != L'=' &&
-               tokenContent[i] != L',') {
-            ++i;
-        }
-        size_t keyEnd = i;
-        if (keyEnd <= keyStart) {
-            ++i;
-            continue;
-        }
-        std::wstring key = lowerAscii(tokenContent.substr(keyStart, keyEnd - keyStart));
-        while (i < tokenContent.size() && iswspace(tokenContent[i])) ++i;
-        if (i >= tokenContent.size() || tokenContent[i] != L'=') continue;
-        ++i;
-        while (i < tokenContent.size() && iswspace(tokenContent[i])) ++i;
-
-        size_t valueStart = i;
-        size_t valueEnd = i;
-        if (i < tokenContent.size() && (tokenContent[i] == L'"' || tokenContent[i] == L'\'')) {
-            wchar_t quote = tokenContent[i++];
-            valueStart = i;
-            while (i < tokenContent.size() && tokenContent[i] != quote) ++i;
-            valueEnd = i;
-            if (i < tokenContent.size() && tokenContent[i] == quote) ++i;
-        } else {
-            while (i < tokenContent.size() && !iswspace(tokenContent[i]) && tokenContent[i] != L',') ++i;
-            valueEnd = i;
-        }
-
-        if (key == L"l" || key == L"link") {
-            std::wstring updated = tokenContent;
-            updated.replace(valueStart, valueEnd - valueStart, linkId);
-            *outContent = std::move(updated);
-            return true;
-        }
-    }
-
-    size_t end = tokenContent.size();
-    while (end > 0 && iswspace(tokenContent[end - 1])) --end;
-    std::wstring trailing = tokenContent.substr(end);
-    std::wstring updated = tokenContent.substr(0, end);
-    if (updated.empty()) {
-        updated = L"l=" + linkId;
-    } else if (updated.back() == L',') {
-        updated += L" l=" + linkId;
-    } else {
-        updated += L", l=" + linkId;
-    }
-    updated += trailing;
-    *outContent = std::move(updated);
-    return true;
-}
-
-static bool IsMathOpeningTagTokenContent(const std::wstring& rawContent) {
-    std::wstring content = TrimWhitespace(rawContent);
-    if (content.empty()) return false;
-    std::wstring lower = ToLowerAscii(content);
-    if (lower.rfind(L"math", 0) != 0) return false;
-    if (lower.size() == 4) return true;
-    wchar_t delim = lower[4];
-    return iswspace(delim) || delim == L',';
-}
-
 static bool TryAttachPendingLinkToMarkupTagAtSelection(size_t* outAnchorPos,
                                                        bool* outInsideOpeningTagToken = nullptr) {
     if (!g_hNoteEdit) return false;
@@ -7219,17 +5165,17 @@ static bool TryAttachPendingLinkToMarkupTagAtSelection(size_t* outAnchorPos,
     std::wstring text = GetNoteEditTextForIndexing(g_hNoteEdit);
     pos = std::min(pos, text.size());
 
-    auto token = FindMarkupTagTokenAtPos(text, pos);
+    auto token = note::FindMarkupTagTokenAtPos(text, pos);
     if (!token || token->closing) return false;
     if (outInsideOpeningTagToken) *outInsideOpeningTagToken = true;
 
     std::wstring content = text.substr(token->open + 1, token->close - token->open - 1);
-    if (IsMathOpeningTagTokenContent(content)) {
+    if (note::IsMathOpeningTagTokenContent(content)) {
         // <math ...> does not apply style stack; attaching link here would be misleading.
         return false;
     }
     std::wstring updatedContent;
-    if (!UpsertLinkAttributeInsideMarkupTag(content, g_linkPending.id, &updatedContent)) return false;
+    if (!note::UpsertLinkAttributeInsideMarkupTag(content, g_linkPending.id, &updatedContent)) return false;
 
     const std::wstring replacement = L"<" + updatedContent + L">";
     SendMessageW(g_hNoteEdit, EM_SETSEL,
@@ -7253,7 +5199,7 @@ static std::wstring BuildNoteClickLinkSnippet(bool needPrefixBreak, bool rawLike
     (void)rawLikeInsert;
     std::wstring body = GetShortcutBodyInput();
     if (body.empty()) body = localization::Text(L"note.input_assist.link_body");
-    ShortcutTagSpec spec = CollectShortcutTagSpec(true);
+    auto spec = CollectShortcutTagSpec(true);
     spec.heading_level = 0;
     std::wstring out;
     if (needPrefixBreak) out += L" ";
@@ -7295,324 +5241,7 @@ static void OnShortcutColorPick(HWND owner, COLORREF& target, HWND preview) {
     if (preview) InvalidateRect(preview, nullptr, TRUE);
 }
 
-static std::wstring ToBase36(ULONGLONG value) {
-    static constexpr wchar_t kDigits[] = L"0123456789abcdefghijklmnopqrstuvwxyz";
-    if (value == 0) return L"0";
-    std::wstring out;
-    while (value > 0) {
-        unsigned int rem = static_cast<unsigned int>(value % 36ULL);
-        out.push_back(kDigits[rem]);
-        value /= 36ULL;
-    }
-    std::reverse(out.begin(), out.end());
-    return out;
-}
-
-static bool TextContainsLinkId(const std::wstring& text, const std::wstring& linkId) {
-    if (text.empty() || linkId.empty()) return false;
-    if (text.find(L"link:" + linkId) != std::wstring::npos) return true;
-    if (text.find(L"LINK:" + linkId) != std::wstring::npos) return true;
-    if (text.find(L"l=" + linkId) != std::wstring::npos) return true;
-    if (text.find(L"link=" + linkId) != std::wstring::npos) return true;
-    return false;
-}
-
-static bool FileContainsAsciiToken(const std::filesystem::path& path, const std::string& token) {
-    if (path.empty() || token.empty()) return false;
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
-    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (buf.empty()) return false;
-    return buf.find(token) != std::string::npos;
-}
-
-static bool CurrentNoteBufferContainsLinkId(const std::wstring& linkId) {
-    if (!g_hNoteEdit || linkId.empty()) return false;
-    int len = GetWindowTextLengthW(g_hNoteEdit);
-    if (len <= 0) return false;
-    std::wstring text(static_cast<size_t>(len) + 1, L'\0');
-    int copied = GetWindowTextW(g_hNoteEdit, text.data(), len + 1);
-    if (copied <= 0) return false;
-    text.resize(static_cast<size_t>(copied));
-    return TextContainsLinkId(text, linkId);
-}
-
-static bool LinkIdExistsOnDisk(const std::wstring& linkId) {
-    if (linkId.empty()) return false;
-    std::string utf8 = WideToUTF8(linkId);
-    if (utf8.empty()) return false;
-
-    const std::string noteToken1 = "link:" + utf8;
-    const std::string noteToken2 = "LINK:" + utf8;
-    const std::string noteToken3 = "l=" + utf8;
-    const std::string noteToken4 = "link=" + utf8;
-    const std::string clropToken = "\"link_id\":\"" + utf8 + "\"";
-
-    for (const auto& f : g_noteFiles) {
-        std::filesystem::path p(f.path);
-        if (p.empty()) continue;
-        if (FileContainsAsciiToken(p, noteToken1) ||
-            FileContainsAsciiToken(p, noteToken2) ||
-            FileContainsAsciiToken(p, noteToken3) ||
-            FileContainsAsciiToken(p, noteToken4)) {
-            return true;
-        }
-    }
-
-    for (const auto& f : g_pdfFiles) {
-        std::filesystem::path clropPath(f.path);
-        if (clropPath.empty()) continue;
-        clropPath.replace_extension(L".clrop");
-        std::error_code ec;
-        if (!std::filesystem::exists(clropPath, ec) || ec) continue;
-        if (FileContainsAsciiToken(clropPath, clropToken)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool LinkIdAlreadyUsed(const std::wstring& linkId) {
-    if (linkId.empty()) return true;
-    if (g_linkPending.active && g_linkPending.id == linkId) return true;
-    for (const auto& ann : g_annots) {
-        if (ann.type != Annotation::Type::LinkMarker) continue;
-        if (ann.linkId == linkId) return true;
-    }
-    if (CurrentNoteBufferContainsLinkId(linkId)) return true;
-    if (LinkIdExistsOnDisk(linkId)) return true;
-    return false;
-}
-
-static std::wstring GenerateLinkId() {
-    static ULONGLONG s_lastIssuedEpochSecond = 0;
-    auto now = std::chrono::system_clock::now().time_since_epoch();
-    auto sec = std::chrono::duration_cast<std::chrono::seconds>(now).count();
-    ULONGLONG candidateSec = (sec > 0) ? static_cast<ULONGLONG>(sec) : 0ULL;
-    if (candidateSec <= s_lastIssuedEpochSecond) {
-        candidateSec = s_lastIssuedEpochSecond + 1ULL;
-    }
-
-    for (;;) {
-        std::wstring candidate = ToBase36(candidateSec);
-        if (!LinkIdAlreadyUsed(candidate)) {
-            s_lastIssuedEpochSecond = candidateSec;
-            return candidate;
-        }
-        ++candidateSec;
-    }
-}
-
-static int PendingLinkPointCount() {
-    return g_linkPending.notePoints + g_linkPending.pdfPoints;
-}
-
-void RememberPendingLinkPdfPath(const std::wstring& pdfPath) {
-    if (pdfPath.empty()) return;
-    if (std::find(g_linkPending.pendingPdfPaths.begin(),
-                  g_linkPending.pendingPdfPaths.end(),
-                  pdfPath) == g_linkPending.pendingPdfPaths.end()) {
-        g_linkPending.pendingPdfPaths.push_back(pdfPath);
-    }
-}
-
-static bool DiscardPendingLinkMarkersFromPdfPath(HWND owner,
-                                                 const std::wstring& pdfPath,
-                                                 const std::wstring& linkId) {
-    if (pdfPath.empty() || linkId.empty()) return false;
-    if (NormalizePathKey(std::filesystem::path(pdfPath)) ==
-        NormalizePathKey(std::filesystem::path(CurrentLogicalPdfPath()))) {
-        return DiscardPendingPdfLinkMarkers(linkId);
-    }
-
-    std::wstring err;
-    std::vector<Annotation> annots;
-    std::filesystem::path savePath = file_output::FindLatestStagedClropPathForPdf(pdfPath);
-    bool loaded = false;
-    if (!savePath.empty()) {
-        loaded = file_output::LoadResolvedStagedAnnotations(pdfPath, savePath, &annots, &err);
-    }
-    if (!loaded) {
-        savePath = clrop_bridge::ClropPathForPdf(pdfPath);
-        if (savePath.empty()) return false;
-        std::error_code ec;
-        if (!std::filesystem::exists(savePath, ec) || ec) return false;
-        bool mismatch = false;
-        loaded = clrop_bridge::LoadAnnotations(savePath.wstring(), pdfPath, annots, mismatch, nullptr, err);
-    }
-    if (!loaded) {
-        if (owner) {
-            ShowSoftNotice(owner,
-                           localization::Text(L"main.ui.5f020e75bbef").c_str(),
-                           SoftNoticeKind::Warning);
-        }
-        return false;
-    }
-
-    const auto oldSize = annots.size();
-    annots.erase(std::remove_if(annots.begin(), annots.end(), [&](const Annotation& ann) {
-                     return ann.type == Annotation::Type::LinkMarker && ann.linkId == linkId;
-                 }),
-                 annots.end());
-    if (annots.size() == oldSize) return false;
-
-    if (!clrop_bridge::SaveAnnotations(savePath.wstring(), pdfPath, annots, err)) {
-        if (owner) {
-            ShowSoftNotice(owner,
-                           localization::Text(L"main.ui.9b94b4d8de16").c_str(),
-                           SoftNoticeKind::Warning);
-        }
-        return false;
-    }
-    return true;
-}
-
-static bool UpdatePendingLinkMarkerNotePathInPdfPath(HWND owner,
-                                                     const std::wstring& pdfPath,
-                                                     const std::wstring& linkId,
-                                                     const std::wstring& notePath) {
-    if (pdfPath.empty() || linkId.empty() || notePath.empty()) return false;
-    if (NormalizePathKey(std::filesystem::path(pdfPath)) ==
-        NormalizePathKey(std::filesystem::path(CurrentLogicalPdfPath()))) {
-        return FinalizePendingPdfLinkMarkers(owner, linkId, notePath);
-    }
-
-    std::wstring err;
-    std::vector<Annotation> annots;
-    std::filesystem::path savePath = file_output::FindLatestStagedClropPathForPdf(pdfPath);
-    bool loaded = false;
-    if (!savePath.empty()) {
-        loaded = file_output::LoadResolvedStagedAnnotations(pdfPath, savePath, &annots, &err);
-    }
-    if (!loaded) {
-        savePath = clrop_bridge::ClropPathForPdf(pdfPath);
-        if (savePath.empty()) return false;
-        std::error_code ec;
-        if (!std::filesystem::exists(savePath, ec) || ec) return false;
-        bool mismatch = false;
-        loaded = clrop_bridge::LoadAnnotations(savePath.wstring(), pdfPath, annots, mismatch, nullptr, err);
-    }
-    if (!loaded) {
-        if (owner) {
-            ShowSoftNotice(owner,
-                           localization::Text(L"main.ui.ad3dfa40cd3b").c_str(),
-                           SoftNoticeKind::Warning);
-        }
-        return false;
-    }
-
-    bool changed = false;
-    for (auto& ann : annots) {
-        if (ann.type != Annotation::Type::LinkMarker) continue;
-        if (ann.linkId != linkId) continue;
-        if (ann.linkNotePath == notePath) continue;
-        ann.linkNotePath = notePath;
-        changed = true;
-    }
-    if (!changed) return false;
-    if (!clrop_bridge::SaveAnnotations(savePath.wstring(), pdfPath, annots, err)) {
-        if (owner) {
-            ShowSoftNotice(owner,
-                           localization::Text(L"main.ui.f196127adb29").c_str(),
-                           SoftNoticeKind::Warning);
-        }
-        return false;
-    }
-    return true;
-}
-
-void FinalizePendingLinkModeIfReady(HWND owner) {
-    if (!g_linkPending.active) return;
-    if (g_linkPending.id.empty()) return;
-    if (PendingLinkPointCount() < 2) return;
-    if (g_linkPending.pdfPoints > 0) {
-        // A PDF endpoint is already an ordinary dirty annotation.  Keep its
-        // path in the cross-view transaction even when it does not need the
-        // note-path update (the PDF-to-PDF case).
-        RememberPendingLinkPdfPath(CurrentLogicalPdfPath());
-        (void)FinalizePendingPdfLinkMarkers(owner, g_linkPending.id,
-                                             g_linkPending.notePath);
-        if (!g_linkPending.notePath.empty()) {
-            for (const auto& pdfPath : g_linkPending.pendingPdfPaths) {
-                UpdatePendingLinkMarkerNotePathInPdfPath(owner, pdfPath, g_linkPending.id, g_linkPending.notePath);
-            }
-        }
-    }
-    g_linkPending = {};
-    UpdateLinkModeButtonState(false);
-}
-
-void CancelPendingLinkMode(HWND owner) {
-    if (!g_linkPending.active) return;
-    const bool complete = (PendingLinkPointCount() >= 2);
-    std::wstring pendingId = g_linkPending.id;
-    std::vector<std::wstring> pendingPdfPaths = g_linkPending.pendingPdfPaths;
-    g_linkPending = {};
-    UpdateLinkModeButtonState(false);
-    if (!complete && !pendingId.empty()) {
-        DiscardPendingPdfLinkMarkers(pendingId);
-        for (const auto& pdfPath : pendingPdfPaths) {
-            DiscardPendingLinkMarkersFromPdfPath(owner, pdfPath, pendingId);
-        }
-        if (owner) UpdateWindowTitle(owner);
-    }
-}
-
-static void PreparePendingLinkForPdfSwitch(HWND owner) {
-    if (!g_linkPending.active || g_linkPending.id.empty()) return;
-    if (g_linkPending.pdfPoints <= 0 && !g_linkPending.havePdf) return;
-
-    // The switch has already checkpointed current dirty annotations.  Record
-    // this endpoint regardless of whether finalization changes note_path;
-    // PDF-to-PDF links intentionally have no note_path to update.
-    RememberPendingLinkPdfPath(CurrentLogicalPdfPath());
-    (void)FinalizePendingPdfLinkMarkers(owner, g_linkPending.id, g_linkPending.notePath);
-    g_linkPending.pdfAnnotIndex = -1;
-
-    if (owner) UpdateWindowTitle(owner);
-    UpdateLinkModeButtonState(true);
-}
-
-static void ToggleLinkMode(HWND owner) {
-    if (g_linkPending.active) {
-        CancelPendingLinkMode(owner);
-        return;
-    }
-    g_linkPending = {};
-    g_linkPending.active = true;
-    g_linkPending.id = GenerateLinkId();
-    UpdateLinkModeButtonState(true);
-}
-
-
 // --- Restored functions ---
-void RememberCurrentSessionFiles() {
-    if (g_currentSessionPath.empty()) return;
-    if (IsTempExternalLecturePath(g_currentLecturePath)) return;
-    auto key = SessionKeyFromPath(g_currentSessionPath);
-    if (!key.empty()) {
-        bool changed = false;
-        if (!g_currentNotePath.empty()) {
-            auto it = g_lastNoteBySession.find(key);
-            if (it == g_lastNoteBySession.end() || it->second != g_currentNotePath) {
-                g_lastNoteBySession[key] = g_currentNotePath;
-                changed = true;
-            }
-        }
-        const std::wstring& logicalPdfPath = CurrentLogicalPdfPath();
-        if (!logicalPdfPath.empty()) {
-            auto it = g_lastPdfBySession.find(key);
-            if (it == g_lastPdfBySession.end() || it->second != logicalPdfPath) {
-                g_lastPdfBySession[key] = logicalPdfPath;
-                changed = true;
-            }
-        }
-        if (changed) {
-            SaveSessionLastOpenMap();
-        }
-    }
-}
-
 void ApplySessionAutoOpenPreference(const SessionEntry& session,
                                            std::wstring& preferredPdf,
                                            std::wstring& preferredNote) {
@@ -7620,10 +5249,10 @@ void ApplySessionAutoOpenPreference(const SessionEntry& session,
         return;
     }
     if (preferredPdf.empty()) {
-        preferredPdf = PreferredPdfForSession(session);
+        preferredPdf = PreferredPdfForSession(session.path);
     }
     if (preferredNote.empty()) {
-        preferredNote = PreferredNoteForSession(session);
+        preferredNote = PreferredNoteForSession(session.path);
     }
 }
 
@@ -7642,62 +5271,19 @@ LectureSortMode ParseLectureSortMode(const std::wstring& mode) {
     return LectureSortMode::Manual;
 }
 
-static std::wstring FileBaseLabel(const FileEntry& file) {
-    return FilenameOrPath(std::filesystem::path(file.path));
-}
-
-static std::wstring FileDisplayLabel(const std::wstring& filePath, const std::wstring& base,
-                                     const std::wstring& parent) {
-    if (filePath.empty()) return L"-";
-
-    const auto& pinnedPdfKeys = CurrentPinnedFileKeys(false);
-    const auto& pinnedNoteKeys = CurrentPinnedFileKeys(true);
-
+workspace_display::FileLabelKind workspace_display::FileLabelKindForPath(const std::wstring& filePath) {
     const bool hasTemporaryFiles = !s_searchTempPdfKeys.empty() || !s_searchTempNoteKeys.empty() ||
         !s_hierarchyTempPdfKeys.empty() || !s_hierarchyTempNoteKeys.empty() ||
-        !pinnedPdfKeys.empty() || !pinnedNoteKeys.empty();
+        HasPinnedTemporaryFiles();
     const std::wstring pathKey = hasTemporaryFiles ? NormalizePathKeyForList(filePath) : L"";
-    const bool searchTemp =
-        (!pathKey.empty() &&
-         (s_searchTempPdfKeys.find(pathKey) != s_searchTempPdfKeys.end() ||
-          s_searchTempNoteKeys.find(pathKey) != s_searchTempNoteKeys.end()));
-    const bool hierarchyTemp =
-        (!pathKey.empty() &&
-         (s_hierarchyTempPdfKeys.find(pathKey) != s_hierarchyTempPdfKeys.end() ||
-          s_hierarchyTempNoteKeys.find(pathKey) != s_hierarchyTempNoteKeys.end()));
-    const bool pinnedTemp =
-        (!pathKey.empty() &&
-         (pinnedPdfKeys.find(pathKey) != pinnedPdfKeys.end() ||
-          pinnedNoteKeys.find(pathKey) != pinnedNoteKeys.end()));
-    std::wstring prefix;
-    if (pinnedTemp) {
-        prefix = localization::Text(L"main.ui.5581ff31a58e").c_str();
-    } else if (searchTemp) {
-        prefix = localization::Text(L"main.ui.709793f5ff93").c_str();
-    } else if (hierarchyTemp) {
-        prefix = localization::Text(L"main.ui.441dd4e29aa1").c_str();
-    }
-    return workspace_display::WithParentSuffix(prefix + base, parent);
-}
+    if (pathKey.empty()) return FileLabelKind::Regular;
 
-std::wstring FileDisplayLabelForPath(const std::wstring& filePath,
-                                   const std::vector<FileEntry>& files) {
-    if (filePath.empty()) return L"-";
-    const auto base = FilenameOrPath(std::filesystem::path(filePath));
-    const auto parent = workspace_display::ParentSuffixForLabel(filePath, base, files,
-        FileBaseLabel, [](const FileEntry& item) -> const auto& { return item.path; });
-    return FileDisplayLabel(filePath, base, parent);
-}
-
-std::vector<std::wstring> FileDisplayLabelsForPaths(const std::vector<FileEntry>& files) {
-    const workspace_display::LabelBatch labels(files, FileBaseLabel);
-    const auto parents = labels.ParentSuffixes(files, [](const FileEntry& item) -> const auto& { return item.path; });
-    std::vector<std::wstring> result;
-    result.reserve(files.size());
-    for (size_t i = 0; i < files.size(); ++i) {
-        result.push_back(FileDisplayLabel(files[i].path, labels.Base(i), parents[i]));
-    }
-    return result;
+    if (HasPinnedTemporaryFileKey(pathKey)) return FileLabelKind::Pinned;
+    if (s_searchTempPdfKeys.find(pathKey) != s_searchTempPdfKeys.end() ||
+        s_searchTempNoteKeys.find(pathKey) != s_searchTempNoteKeys.end()) return FileLabelKind::Search;
+    if (s_hierarchyTempPdfKeys.find(pathKey) != s_hierarchyTempPdfKeys.end() ||
+        s_hierarchyTempNoteKeys.find(pathKey) != s_hierarchyTempNoteKeys.end()) return FileLabelKind::Hierarchy;
+    return FileLabelKind::Regular;
 }
 
 #include "app/command_dispatch.cppinc"
@@ -7720,9 +5306,6 @@ static void ApplyMainMenuBar(HWND hWnd, const MainMenuStateSnapshot& menuState) 
         L"begin owner=" + preview_trace::Window(hWnd) +
         L" ownerDrawUi=" + preview_trace::Bool(g_config.ownerDrawUi));
     HMENU oldMenu = GetMenu(hWnd);
-    if (g_config.ownerDrawUi) {
-        g_menuItemData.clear();
-    }
     HMENU bar = BuildMenuBarForState(menuState);
     if (!bar) {
         preview_trace::Append(
@@ -7733,8 +5316,12 @@ static void ApplyMainMenuBar(HWND hWnd, const MainMenuStateSnapshot& menuState) 
     preview_trace::Append(
         L"ApplyMainMenuBar",
         L"after_build_menu elapsed_ms=" + preview_trace::ElapsedMs(startTick));
-    SetMenu(hWnd, bar);
-    g_hMainMenu = bar;
+    if (!AttachMainMenuBar(hWnd, bar)) {
+        preview_trace::Append(
+            L"ApplyMainMenuBar",
+            L"abort=attach_failed elapsed_ms=" + preview_trace::ElapsedMs(startTick));
+        return;
+    }
     RefreshStatusDisplay(hWnd);
     preview_trace::Append(
         L"ApplyMainMenuBar",
@@ -7749,7 +5336,7 @@ static void ApplyMainMenuBar(HWND hWnd, const MainMenuStateSnapshot& menuState) 
         L"after_draw_menu elapsed_ms=" + preview_trace::ElapsedMs(startTick));
     if (oldMenu && oldMenu != bar) {
         // Avoid temporarily removing the menu bar; that causes a non-client relayout flicker.
-        DestroyMenu(oldMenu);
+        DestroyMainMenuBar(oldMenu);
     }
     preview_trace::Append(
         L"ApplyMainMenuBar",
@@ -7786,7 +5373,7 @@ std::wstring BuildStatusDisplayText() {
                 session = SessionDisplayLabelForEntry(*it, g_sessions, g_currentLecturePath);
             } else {
                 SessionEntry fallback;
-                fallback.displayName = FilenameOrPath(std::filesystem::path(g_currentSessionPath));
+                fallback.displayName = workspace_display::FilenameOrPath(std::filesystem::path(g_currentSessionPath));
                 fallback.path = g_currentSessionPath;
                 session = SessionDisplayLabelForEntry(fallback, g_sessions, g_currentLecturePath);
             }
@@ -7927,15 +5514,6 @@ static void DrawShortcutPreview(LPDRAWITEMSTRUCT dis, COLORREF color) {
     DeleteObject(pen);
 }
 
-static void DisableIntegratedPdfPreview(HWND owner, bool restoreOriginalPdf) {
-    (void)owner;
-    (void)restoreOriginalPdf;
-}
-
-void EndIntegratedPdfPreviewMode(HWND owner, bool restoreOriginalPdf) {
-    DisableIntegratedPdfPreview(owner, restoreOriginalPdf);
-}
-
 // View-menu selection changes only the current runtime state.  The General
 // settings control is the sole owner of the persisted default.
 static void SetBottomPaneRuntimeMode(BottomPanePin pin, BottomNoteMode noteMode) {
@@ -8007,184 +5585,17 @@ static void ClearManagedAbnormalExitRequest() {
     s_managedAbnormalExit.triggerMessage.clear();
 }
 
-static std::wstring ManagedAbnormalExitLabel(bool ok, bool hadDirtyState,
-                                             const wchar_t* cleanJa,
-                                             const wchar_t* cleanEn) {
-    if (!hadDirtyState) {
-        return IsEnglishUi() ? cleanEn : cleanJa;
-    }
-    return ok
-        ? (localization::Text(L"main.ui.b3d16374d4ce").c_str())
-        : (localization::Text(L"main.ui.e5309a032455").c_str());
-}
-
-static bool ManagedAbnormalExitTextContains(const std::wstring& text, const wchar_t* token) {
-    if (text.empty() || !token || *token == L'\0') return false;
-    const std::wstring textLower = ToLowerAscii(text);
-    const std::wstring tokenLower = ToLowerAscii(token);
-    return textLower.find(tokenLower) != std::wstring::npos;
-}
-
-static bool ManagedAbnormalExitTriggerContains(const wchar_t* token) {
-    return ManagedAbnormalExitTextContains(s_managedAbnormalExit.triggerTitle, token) ||
-           ManagedAbnormalExitTextContains(s_managedAbnormalExit.triggerMessage, token);
-}
-
-static void AppendManagedAbnormalExitPathBlock(std::wstringstream& ss,
-                                               const std::wstring& label,
-                                               const std::wstring& path,
-                                               const std::wstring& emptyLabel) {
-    ss << label << L":\n";
-    ss << L"  " << (path.empty() ? emptyLabel : path) << L"\n";
-}
-
-static void AppendManagedAbnormalExitStagePaths(std::wstringstream& ss) {
-    const auto entries = file_output::ListStagedDiffEntries();
-    if (entries.empty()) {
-        ss << (localization::Text(L"main.ui.febb29819077").c_str());
-        return;
-    }
-
-    if (IsEnglishUi()) {
-        ss << L"Stage diff files: " << entries.size() << L"\n";
-    } else {
-        ss << L"stage 差分ファイル: " << entries.size() << L" 件\n";
-    }
-
-    const size_t limit = std::min<size_t>(entries.size(), 8);
-    for (size_t i = 0; i < limit; ++i) {
-        const auto& entry = entries[i];
-        const bool isNote = entry.kind == file_output::StagedDiffKind::Note;
-        if (IsEnglishUi()) {
-            ss << L"[" << (i + 1) << L"] "
-               << (isNote ? L"Note" : L"Annotations")
-               << (entry.isLatest ? L" (latest)" : L" (old)") << L"\n";
-            ss << L"  Original: " << (entry.targetPath.empty() ? L"(unknown)" : entry.targetPath) << L"\n";
-            ss << L"  Stage: " << (entry.stagePath.empty() ? L"(unknown)" : entry.stagePath.wstring()) << L"\n";
-            if (!entry.destPath.empty() && entry.destPath.wstring() != entry.targetPath) {
-                ss << L"  Integrate to: " << entry.destPath.wstring() << L"\n";
-            }
-        } else {
-            ss << L"[" << (i + 1) << L"] "
-               << (isNote ? L"ノート" : L"注釈")
-               << (entry.isLatest ? L" (最新)" : L" (旧)") << L"\n";
-            ss << L"  原本: " << (entry.targetPath.empty() ? L"(不明)" : entry.targetPath) << L"\n";
-            ss << L"  stage: " << (entry.stagePath.empty() ? L"(不明)" : entry.stagePath.wstring()) << L"\n";
-            if (!entry.destPath.empty() && entry.destPath.wstring() != entry.targetPath) {
-                ss << L"  統合先: " << entry.destPath.wstring() << L"\n";
-            }
-        }
-    }
-    if (entries.size() > limit) {
-        if (IsEnglishUi()) {
-            ss << L"... and " << (entries.size() - limit) << L" more stage diffs.\n";
-        } else {
-            ss << L"... ほか " << (entries.size() - limit) << L" 件の stage 差分があります。\n";
-        }
-    }
-}
-
-static void AppendManagedAbnormalExitCauseSummary(std::wstringstream& ss) {
-    if (ManagedAbnormalExitTriggerContains(L"note persistence record was not found")) {
-        if (IsEnglishUi()) {
-            ss << L"Predicted cause:\n";
-            ss << L"The internal persistence record for the current note may be missing.\n";
-            ss << L"This can prevent the app from matching the current note to its durable save history.\n";
-            ss << L"As a result, the same warning may repeat during save or stage preservation.\n";
-            ss << L"To avoid touching original files in an inconsistent state, the app preserved unsaved edits to stage and then closed.\n";
-        } else {
-            ss << L"予測される原因:\n";
-            ss << L"現在のノートについて、保存履歴を追跡する内部記録が見つからない可能性があります。\n";
-            ss << L"そのため、このノートを既存の保存履歴と正しく結び付けられず、保存や stage 退避のたびに同じ警告が再発した可能性があります。\n";
-            ss << L"原本を不整合な状態で触らないため、未保存分を stage に退避してから終了しました。\n";
-        }
-        return;
-    }
-
-    if (ManagedAbnormalExitTriggerContains(L"stage") &&
-        (ManagedAbnormalExitTriggerContains(L"failed") || ManagedAbnormalExitTriggerContains(L"失敗"))) {
-        if (IsEnglishUi()) {
-            ss << L"Predicted cause:\n";
-            ss << L"A stage save or stage integration problem was reported.\n";
-            ss << L"If the app kept running, repeated warnings or partial cleanup could have made the state harder to understand.\n";
-            ss << L"The app therefore closed through the abnormal-exit path after preserving what it could without overwriting originals.\n";
-        } else {
-            ss << L"予測される原因:\n";
-            ss << L"stage への保存または stage の統合で問題が発生した可能性があります。\n";
-            ss << L"このまま動かし続けると、警告の再発や状態の把握しづらさにつながるおそれがあるため、原本を上書きせずに異常終了経路へ入りました。\n";
-        }
-        return;
-    }
-
-    if (IsEnglishUi()) {
-        ss << L"Predicted cause:\n";
-        ss << L"A warning or error dialog indicated that the current editing state was no longer safe to continue normally.\n";
-        ss << L"To avoid data loss or writing inconsistent content to original files, the app preserved unsaved edits to stage and then closed.\n";
-    } else {
-        ss << L"予測される原因:\n";
-        ss << L"警告またはエラーにより、このまま通常動作を続けるのが安全ではない状態になったと判断しました。\n";
-        ss << L"データ消失や不整合な上書きを避けるため、未保存分を stage に退避してから終了しました。\n";
-    }
-}
-
 static std::wstring BuildManagedAbnormalExitReportText(bool noteHadDirty,
                                                        bool noteStageOk,
                                                        bool annotHadDirty,
                                                        bool annotStageOk) {
-    std::wstringstream ss;
-    const auto managedRoot = workspace_layout::Root(std::filesystem::path(g_workspaceRoot));
-    if (IsEnglishUi()) {
-        ss << L"This app performed a managed abnormal exit.\n";
-        ss << L"The main window has already been closed.\n\n";
-        AppendManagedAbnormalExitCauseSummary(ss);
-        ss << L"\nStage preservation:\n";
-        ss << L"- Note: " << ManagedAbnormalExitLabel(noteStageOk, noteHadDirty, L"", L"already clean") << L"\n";
-        ss << L"- Annotations: " << ManagedAbnormalExitLabel(annotStageOk, annotHadDirty, L"", L"already clean") << L"\n";
-        ss << L"- Staged diffs present: " << (file_output::HasAnyStagedDiffs() ? L"yes" : L"no") << L"\n";
-        ss << L"\nWhere your files are:\n";
-        AppendManagedAbnormalExitPathBlock(ss, L"Workspace", g_workspaceRoot, L"(none)");
-        AppendManagedAbnormalExitPathBlock(ss, L"Current note original", g_currentNotePath, L"(none)");
-        AppendManagedAbnormalExitPathBlock(ss, L"Current PDF original", CurrentLogicalPdfPath(), L"(none)");
-        AppendManagedAbnormalExitPathBlock(
-            ss,
-            L"Management folder (__pdf_note_workspace__)",
-            managedRoot.wstring(),
-            L"(not created)");
-        AppendManagedAbnormalExitStagePaths(ss);
-        ss << L"\nOriginal files were not overwritten by this abnormal-exit path.\n\n";
-        ss << L"Trigger dialog:\n";
-        ss << L"Title: "
-           << (s_managedAbnormalExit.triggerTitle.empty() ? L"(untitled)" : s_managedAbnormalExit.triggerTitle) << L"\n";
-        ss << L"Message:\n";
-        ss << L"  "
-           << (s_managedAbnormalExit.triggerMessage.empty() ? L"(no message)" : s_managedAbnormalExit.triggerMessage);
-    } else {
-        ss << L"管理された異常終了を実行しました。\n";
-        ss << L"メインウィンドウはすでに終了しています。\n\n";
-        AppendManagedAbnormalExitCauseSummary(ss);
-        ss << L"\nstage 保持状況:\n";
-        ss << L"- ノート: " << ManagedAbnormalExitLabel(noteStageOk, noteHadDirty, L"もともと未保存なし", L"") << L"\n";
-        ss << L"- 注釈: " << ManagedAbnormalExitLabel(annotStageOk, annotHadDirty, L"もともと未保存なし", L"") << L"\n";
-        ss << L"- stage 差分あり: " << (file_output::HasAnyStagedDiffs() ? L"はい" : L"いいえ") << L"\n";
-        ss << L"\n関連パスと退避先:\n";
-        AppendManagedAbnormalExitPathBlock(ss, L"ワークスペース", g_workspaceRoot, L"(なし)");
-        AppendManagedAbnormalExitPathBlock(ss, L"現在のノート原本", g_currentNotePath, L"(なし)");
-        AppendManagedAbnormalExitPathBlock(ss, L"現在の PDF 原本", CurrentLogicalPdfPath(), L"(なし)");
-        AppendManagedAbnormalExitPathBlock(
-            ss,
-            L"管理フォルダー (__pdf_note_workspace__)",
-            managedRoot.wstring(),
-            L"(未作成)");
-        AppendManagedAbnormalExitStagePaths(ss);
-        ss << L"\nこの異常終了経路では原本ファイルを上書きしていません。\n\n";
-        ss << L"きっかけになったダイアログ:\n";
-        ss << L"タイトル: "
-           << (s_managedAbnormalExit.triggerTitle.empty() ? L"(無題)" : s_managedAbnormalExit.triggerTitle) << L"\n";
-        ss << L"本文:\n";
-        ss << L"  "
-           << (s_managedAbnormalExit.triggerMessage.empty() ? L"(メッセージなし)" : s_managedAbnormalExit.triggerMessage);
-    }
-    return ss.str();
+    const bool hasStagedDiffs = file_output::HasAnyStagedDiffs();
+    const auto entries = file_output::ListStagedDiffEntries();
+    return managed_abnormal_exit::BuildReport({
+        IsEnglishUi(), {noteHadDirty, noteStageOk}, {annotHadDirty, annotStageOk},
+        hasStagedDiffs, g_workspaceRoot, g_currentNotePath, CurrentLogicalPdfPath(),
+        s_managedAbnormalExit.triggerTitle, s_managedAbnormalExit.triggerMessage, entries,
+    });
 }
 
 bool CanRequestManagedAbnormalExitFromDialog(HWND owner, SoftNoticeKind kind) {
@@ -8254,7 +5665,6 @@ void ReportMainOperationException(HWND owner, const wchar_t* operation) {
                           SoftNoticeKind::Error);
 }
 
-#include "features/automation/main_ui_automation.cppinc"
 
 
 static void RestorePreviousNoteAfterException(HWND owner, const std::wstring& previousNotePath) {
@@ -8283,7 +5693,6 @@ static void RestorePreviousNoteAfterException(HWND owner, const std::wstring& pr
 static void RestorePreviousPdfAfterException(HWND owner, const std::wstring& previousPdfPath) {
     try {
         if (!previousPdfPath.empty()) {
-            EndIntegratedPdfPreviewMode(owner, true);
             OpenPdfWithAnnotations(owner, previousPdfPath);
         } else {
             ClearPdfState();
@@ -8321,7 +5730,6 @@ static void RestoreLectureSessionStateAfterException(HWND owner,
 
         ReloadSessionsAndSelect(previousLecturePath, previousSessionPath, /*reopenFiles=*/false);
         if (!previousPdfPath.empty()) {
-            EndIntegratedPdfPreviewMode(owner, true);
             OpenPdfWithAnnotations(owner, previousPdfPath);
         }
         if (!previousNotePath.empty()) {
@@ -8356,33 +5764,6 @@ bool ConfirmMainYesNo(HWND owner, const std::wstring& title, const std::wstring&
     options.defaultResult = defaultResult;
     options.escapeResult = escapeResult;
     return ShowSilentDialog(MainDialogOwner(owner), options) == SilentDialogResult::Yes;
-}
-
-static bool HasExportablePdf() {
-    return CurrentLogicalPdfDocument() != nullptr;
-}
-
-static bool HasExportableNote() {
-    return !g_currentNotePath.empty();
-}
-
-static bool CanStartExportCommand(HWND hWnd, UINT id) {
-    const bool needPdf =
-        (id == ID_FILE_EXPORT_PDF || id == ID_FILE_EXPORT_PDF_QUICK ||
-         id == ID_FILE_EXPORT_PDF_PAGES || id == ID_FILE_EXPORT_PNG_PAGE);
-    const bool needNote =
-        (id == ID_FILE_EXPORT_NOTE_TEXT_QUICK || id == ID_FILE_EXPORT_NOTE_MARKDOWN_QUICK ||
-         id == ID_FILE_EXPORT_NOTE_HTML_QUICK || id == ID_FILE_EXPORT_NOTE_TEXT || id == ID_FILE_EXPORT_NOTE_MARKUP ||
-         id == ID_FILE_EXPORT_NOTE_HTML);
-    if (needPdf && !HasExportablePdf()) {
-        ShowSoftNotice(hWnd, localization::Text(L"workspace.file_ops.no_pdf"), SoftNoticeKind::Warning);
-        return false;
-    }
-    if (needNote && !HasExportableNote()) {
-        ShowSoftNotice(hWnd, localization::Text(L"workspace.file_ops.no_note"), SoftNoticeKind::Warning);
-        return false;
-    }
-    return true;
 }
 
 static void ArchiveWorkspaceLogFiles(HWND owner) {
@@ -8509,228 +5890,6 @@ static std::wstring BuildSaveStateStatusText() {
     return L"";
 }
 
-static std::wstring BuildOfficeConversionProgressStatusText() {
-    if (!s_officeConversionProgress.active) return L"";
-
-    const ULONGLONG now = GetTickCount64();
-    const ULONGLONG started = s_officeConversionProgress.startedTick ? s_officeConversionProgress.startedTick : now;
-    const unsigned long long elapsedSec = static_cast<unsigned long long>((now - started) / 1000);
-
-    const bool finishing = s_officeConversionProgress.finishingProcessTree;
-    std::wstring text = finishing
-        ? (localization::Text(L"main.ui.1dbc3c466305").c_str())
-        : (localization::Text(L"main.ui.abea31ab6b6f").c_str());
-    size_t current = s_officeConversionProgress.current;
-    size_t total = s_officeConversionProgress.total;
-    if (total > 0) {
-        if (current == 0) current = 1;
-        text += std::to_wstring(current) + L"/" + std::to_wstring(total);
-    } else {
-        text += L"-";
-    }
-    if (!s_officeConversionProgress.fileName.empty()) {
-        text += L" ";
-        std::wstring fileName = s_officeConversionProgress.fileName;
-        constexpr size_t kMaxProgressFileNameChars = 28;
-        if (fileName.size() > kMaxProgressFileNameChars) {
-            fileName = fileName.substr(0, kMaxProgressFileNameChars - 3) + L"...";
-        }
-        text += fileName;
-    }
-    text += L" ";
-    text += std::to_wstring(elapsedSec);
-    text += localization::Text(L"main.ui.ca7fc6a1fcc2").c_str();
-    if (finishing) {
-        text += localization::Text(L"main.ui.9734090a5c25").c_str();
-        if (s_officeConversionProgress.activeProcessCount > 0) {
-            text += L" (" + std::to_wstring(s_officeConversionProgress.activeProcessCount) +
-                    (localization::Text(L"main.ui.146f796dfc46").c_str());
-        }
-    }
-    return text;
-}
-
-static void RefreshOfficeConversionProgressWindowText() {
-    if (!s_officeConversionProgress.label) return;
-    std::wstring text = BuildOfficeConversionProgressStatusText();
-    text += localization::Text(L"main.ui.418b815fd3bc").c_str();
-    SetWindowTextW(s_officeConversionProgress.label, text.c_str());
-}
-
-void RequestOfficeConversionCancel(bool closeOwnerAfterEnd) {
-    if (!s_officeConversionProgress.active) return;
-    s_officeConversionProgress.cancelRequested = true;
-    s_officeConversionProgress.closeOwnerAfterEnd =
-        s_officeConversionProgress.closeOwnerAfterEnd || closeOwnerAfterEnd;
-    CancelOfficeConversionJobsForExit();
-    if (s_officeConversionProgress.cancelButton) {
-        EnableWindow(s_officeConversionProgress.cancelButton, FALSE);
-        SetWindowTextW(s_officeConversionProgress.cancelButton,
-                       localization::Text(L"main.ui.eccfe8f6b569").c_str());
-    }
-    if (s_officeConversionProgress.label) {
-        SetWindowTextW(s_officeConversionProgress.label,
-                       localization::Text(L"main.ui.561271a5877f").c_str());
-    }
-}
-
-bool IsOfficeConversionCancelRequested() {
-    return s_officeConversionProgress.active && s_officeConversionProgress.cancelRequested;
-}
-
-static LRESULT CALLBACK OfficeConversionProgressProc(HWND hWnd, UINT msg,
-                                                     WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_CREATE: {
-        s_officeConversionProgress.window = hWnd;
-        s_officeConversionProgress.label = CreateWindowExW(
-            0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
-            18, 16, 474, 48, hWnd, nullptr, g_hInst, nullptr);
-        s_officeConversionProgress.progress = CreateWindowExW(
-            0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE | PBS_MARQUEE,
-            18, 72, 474, 18, hWnd, nullptr, g_hInst, nullptr);
-        s_officeConversionProgress.cancelButton = CreateWindowExW(
-            0, L"BUTTON", localization::Text(L"main.ui.469c960d152d").c_str(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            392, 104, 100, 30, hWnd, reinterpret_cast<HMENU>(IDCANCEL), g_hInst, nullptr);
-        SetUIFont(s_officeConversionProgress.label);
-        SetUIFont(s_officeConversionProgress.cancelButton);
-        if (s_officeConversionProgress.progress) {
-            SendMessageW(s_officeConversionProgress.progress, PBM_SETMARQUEE, TRUE, 40);
-        }
-        RefreshOfficeConversionProgressWindowText();
-        ApplyThemeToDialog(hWnd);
-        SetFocus(s_officeConversionProgress.cancelButton);
-        return 0;
-    }
-    case WM_THEMECHANGED:
-        ApplyThemeToDialog(hWnd);
-        return 0;
-    case WM_ERASEBKGND: {
-        HDC hdc = reinterpret_cast<HDC>(wParam);
-        RECT rc{};
-        GetClientRect(hWnd, &rc);
-        HBRUSH bg = g_hThemeWindowBrush
-            ? g_hThemeWindowBrush
-            : reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        FillRect(hdc, &rc, bg);
-        return 1;
-    }
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN:
-        return ThemeCtlColorPanel(reinterpret_cast<HWND>(lParam),
-                                  reinterpret_cast<HDC>(wParam));
-    case WM_DRAWITEM:
-        if (DrawThemeButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam))) return TRUE;
-        break;
-    case WM_COMMAND:
-        if (LOWORD(wParam) == IDCANCEL) {
-            RequestOfficeConversionCancel();
-            return 0;
-        }
-        break;
-    case WM_CLOSE:
-        RequestOfficeConversionCancel();
-        return 0;
-    }
-    return DefWindowProcW(hWnd, msg, wParam, lParam);
-}
-
-static bool ShowOfficeConversionProgressWindow(HWND owner) {
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = OfficeConversionProgressProc;
-    wc.hInstance = g_hInst;
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"PdfNoteOfficeConversionProgress";
-    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        return false;
-    }
-
-    s_officeConversionProgress.owner = owner ? owner : g_hMainWnd;
-    HWND dialogOwner = s_officeConversionProgress.owner;
-    // This is deliberately a modeless progress window.  LibreOffice conversion
-    // runs in background workers, so editing and saving in the main window must
-    // remain available while a conversion is in flight.
-    s_officeConversionProgress.ownerWasEnabled = false;
-
-    constexpr int width = 530;
-    constexpr int height = 180;
-    int x = CW_USEDEFAULT;
-    int y = CW_USEDEFAULT;
-    RECT ownerRect{};
-    if (dialogOwner && GetWindowRect(dialogOwner, &ownerRect)) {
-        x = ownerRect.left + ((ownerRect.right - ownerRect.left) - width) / 2;
-        y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - height) / 2;
-    }
-    HWND window = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
-        wc.lpszClassName,
-        localization::Text(L"main.ui.ea91551e7c9f").c_str(),
-        WS_CAPTION | WS_POPUPWINDOW | WS_VISIBLE,
-        x, y, width, height, dialogOwner, nullptr, g_hInst, nullptr);
-    if (!window) {
-        s_officeConversionProgress.ownerWasEnabled = false;
-        return false;
-    }
-    ShowWindow(window, SW_SHOW);
-    UpdateWindow(window);
-    return true;
-}
-
-void UpdateOfficeConversionProgress(HWND owner, size_t current, size_t total,
-                                           const std::filesystem::path& source) {
-    const ULONGLONG now = GetTickCount64();
-    const bool wasActive = s_officeConversionProgress.active;
-    s_officeConversionProgress.active = true;
-    s_officeConversionProgress.current = current;
-    s_officeConversionProgress.total = total;
-    s_officeConversionProgress.fileName = source.filename().wstring();
-    s_officeConversionProgress.finishingProcessTree = false;
-    s_officeConversionProgress.activeProcessCount = 0;
-    if (!wasActive || s_officeConversionProgress.startedTick == 0) {
-        s_officeConversionProgress.startedTick = now;
-    }
-    s_officeConversionProgress.lastRefreshTick = now;
-    if (!wasActive && !ShowOfficeConversionProgressWindow(owner)) {
-        s_officeConversionProgress.cancelRequested = true;
-    }
-    RefreshOfficeConversionProgressWindowText();
-    RefreshStatusDisplay(owner ? owner : g_hMainWnd);
-}
-
-void BeginOfficeConversionProgress(HWND owner, size_t total,
-                                          const std::filesystem::path& source) {
-    s_officeConversionProgress = OfficeConversionProgressState{};
-    UpdateOfficeConversionProgress(owner, total > 0 ? 1 : 0, total, source);
-}
-
-void PulseOfficeConversionProgress(HWND owner) {
-    if (!s_officeConversionProgress.active) return;
-    const ULONGLONG now = GetTickCount64();
-    if (now - s_officeConversionProgress.lastRefreshTick < 1000) return;
-    s_officeConversionProgress.lastRefreshTick = now;
-    RefreshOfficeConversionProgressWindowText();
-    RefreshStatusDisplay(owner ? owner : g_hMainWnd);
-}
-
-void EndOfficeConversionProgress(HWND owner) {
-    if (!s_officeConversionProgress.active) return;
-    HWND window = s_officeConversionProgress.window;
-    HWND dialogOwner = s_officeConversionProgress.owner;
-    const bool ownerWasEnabled = s_officeConversionProgress.ownerWasEnabled;
-    const bool closeOwnerAfterEnd = s_officeConversionProgress.closeOwnerAfterEnd;
-    if (window) DestroyWindow(window);
-    if (dialogOwner && ownerWasEnabled) {
-        EnableWindow(dialogOwner, TRUE);
-        SetActiveWindow(dialogOwner);
-    }
-    s_officeConversionProgress = OfficeConversionProgressState{};
-    RefreshStatusDisplay(owner ? owner : g_hMainWnd);
-    if (closeOwnerAfterEnd && dialogOwner) {
-        PostMessageW(dialogOwner, WM_CLOSE, 0, 0);
-    }
-}
-
 void RefreshStatusDisplay(HWND hWnd) {
     const ULONGLONG startTick = preview_trace::TickNow();
     HMENU menu = GetMenu(hWnd);
@@ -8784,99 +5943,6 @@ void RefreshStatusDisplay(HWND hWnd) {
         L"end elapsed_ms=" + preview_trace::ElapsedMs(startTick));
 }
 
-static bool IsSameWindowOrChild(HWND hwnd, HWND root) {
-    return hwnd && root && (hwnd == root || IsChild(root, hwnd));
-}
-
-static bool IsSaveScrollTarget(HWND hwnd) {
-    if (!hwnd) return false;
-    const HWND roots[] = {
-        g_hPdfView,
-        g_hNoteEdit,
-        g_hLectureList,
-        g_hSessionList,
-        g_hPdfList,
-        g_hNoteList,
-        g_hAnnotList,
-        g_hAnnotSummary,
-        g_hBottomNote,
-        g_hBottomMath,
-        g_hBottomRight,
-    };
-    for (HWND root : roots) {
-        if (IsSameWindowOrChild(hwnd, root)) return true;
-    }
-    return false;
-}
-
-static bool IsSavePumpPaintTarget(HWND hwnd, HWND owner) {
-    HWND root = owner ? owner : g_hMainWnd;
-    return IsSameWindowOrChild(hwnd, root) || IsSaveScrollTarget(hwnd);
-}
-
-static HWND SavePumpWheelTarget(const MSG& msg) {
-    if (msg.message != WM_MOUSEWHEEL && msg.message != WM_MOUSEHWHEEL) return nullptr;
-    POINT screenPt{ GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam) };
-    if (screenPt.x == 0 && screenPt.y == 0) {
-        DWORD pos = GetMessagePos();
-        screenPt.x = GET_X_LPARAM(pos);
-        screenPt.y = GET_Y_LPARAM(pos);
-    }
-    HWND underCursor = WindowFromPoint(screenPt);
-    if (IsSaveScrollTarget(underCursor)) return underCursor;
-    return IsSaveScrollTarget(msg.hwnd) ? msg.hwnd : nullptr;
-}
-
-static bool IsSavePumpAllowedMessage(const MSG& msg, HWND owner) {
-    switch (msg.message) {
-    case WM_VSCROLL:
-    case WM_HSCROLL:
-        return IsSaveScrollTarget(msg.hwnd);
-    case WM_PAINT:
-    case WM_NCPAINT:
-    case WM_ERASEBKGND:
-        return IsSavePumpPaintTarget(msg.hwnd, owner);
-    case kMsgPdfVirtualRenderComplete:
-        return msg.hwnd == g_hPdfView;
-    default:
-        return false;
-    }
-}
-
-void PumpSaveScrollMessages(HWND owner) {
-    if (!IsSaveTransactionRunning()) return;
-    MSG msg{};
-    int processed = 0;
-    while (processed < 32 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-        if (msg.message == WM_QUIT) {
-            PostQuitMessage(static_cast<int>(msg.wParam));
-            break;
-        }
-        if (RouteWheelToComboListIfNeeded(msg)) {
-            ++processed;
-            continue;
-        }
-        if (HWND wheelTarget = SavePumpWheelTarget(msg)) {
-            SendMessageW(wheelTarget, msg.message, msg.wParam, msg.lParam);
-            ++processed;
-            continue;
-        }
-        if (IsSavePumpAllowedMessage(msg, owner)) {
-            DispatchMessageW(&msg);
-        }
-        ++processed;
-    }
-}
-
-static std::wstring NormalizePathKeyForList(const std::wstring& path) {
-    if (path.empty()) return L"";
-    std::filesystem::path p(path);
-    std::error_code ec;
-    auto canon = std::filesystem::weakly_canonical(p, ec);
-    std::wstring key = ec ? p.wstring() : canon.wstring();
-    std::transform(key.begin(), key.end(), key.begin(), ::towlower);
-    return key;
-}
 
 static bool IsOpenItemInList(HWND list, int index) {
     return list && index >= 0 && index == ui::OpenListIndex(list);
@@ -9015,6 +6081,8 @@ bool HandleAnnotToolShortcutInLoop(HWND owner, const MSG& msg) {
     if (ShouldSuppressAnnotToolShortcutForFocus(msg)) return false;
     if (binding.targetKind == AnnotToolShortcutTargetKind::Category) {
         SelectAnnotToolFamily(owner, binding.family, false, false);
+    } else if (binding.targetKind == AnnotToolShortcutTargetKind::ShapeGroup) {
+        (void)SelectLastShapeToolInGroup(owner, binding.mode);
     } else {
         SelectAnnotToolMode(owner, binding.mode, false, false, true);
     }
@@ -9118,3 +6186,43 @@ bool HandleMainPdfZoomShortcutInLoop(HWND owner, const MSG& msg) {
     return true;
 }
 
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
+// Test-only doors for main_ui_automation.cpp (declared in
+// features/automation/main_automation_access.h). Each forwards to the
+// file-local helper of the same name, which keeps internal linkage.
+namespace main_automation {
+bool SetListboxSelAndNotify(HWND list, int newSel) { return ::SetListboxSelAndNotify(list, newSel); }
+bool EnsureListboxSelection(HWND list) { return ::EnsureListboxSelection(list); }
+int ListboxItemCount(HWND list) { return ::ListboxItemCount(list); }
+std::wstring FirstOpenablePdfListPath() { return ::FirstOpenablePdfListPath(); }
+bool RestoreStartupLastOpenSelection(HWND hWnd) { return ::RestoreStartupLastOpenSelection(hWnd); }
+void SelectFirstSessionForInitialSample(HWND hWnd) { ::SelectFirstSessionForInitialSample(hWnd); }
+bool CloseFileDisplayFromContext(HWND owner, bool isNote, const std::wstring& path) {
+    return ::CloseFileDisplayFromContext(owner, isNote, path);
+}
+EmptyClroDeleteResult DeleteEmptyClroNoteFile(const std::filesystem::path& path, DWORD* outError) {
+    return ::DeleteEmptyClroNoteFile(path, outError);
+}
+bool RemoveTempExternalLecturePath(const std::wstring& lecturePath) {
+    return ::RemoveTempExternalLecturePath(lecturePath);
+}
+void OrganizeCurrentSessionFiles(HWND hWnd) { ::OrganizeCurrentSessionFiles(hWnd); }
+bool OpenNoteIfDifferent(HWND hWnd, const std::wstring& path) { return ::OpenNoteIfDifferent(hWnd, path); }
+bool InsertSnippetIntoNoteAt(size_t pos, const std::wstring& snippet) {
+    return ::InsertSnippetIntoNoteAt(pos, snippet);
+}
+std::wstring GetShortcutBodyInput() { return ::GetShortcutBodyInput(); }
+void FocusNoteEditAtNormalCaret() { ::FocusNoteEditAtNormalCaret(); }
+bool HandleNoteAssistShortcutInLoop(HWND owner, const MSG& msg) {
+    return ::HandleNoteAssistShortcutInLoop(owner, msg);
+}
+void DismissNoteInputAssistNotice(HWND owner) { ::DismissNoteInputAssistNotice(owner); }
+bool SelectAnnotToolMode(HWND hWnd, ToolMode mode, bool cycleOption, bool reverse, bool direct) {
+    return ::SelectAnnotToolMode(hWnd, mode, cycleOption, reverse, direct);
+}
+bool SelectLastShapeToolInGroup(HWND hWnd, ToolMode group) { return ::SelectLastShapeToolInGroup(hWnd, group); }
+bool ToolModeEnabledForCurrentPdfView(ToolMode mode) { return ::ToolModeEnabledForCurrentPdfView(mode); }
+bool EnsureToolbarPaletteButtons() { return ::EnsureToolbarPaletteButtons(); }
+bool CommitActiveEditsForAppExit(HWND hWnd) { return ::CommitActiveEditsForAppExit(hWnd); }
+} // namespace main_automation
+#endif

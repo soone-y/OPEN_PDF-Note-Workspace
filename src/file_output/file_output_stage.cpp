@@ -1,5 +1,7 @@
+#include "ui/listbox_presentation.h"
 #include "file_output/file_output.h"
 #include "core/workspace_layout.h"
+#include "ui/core/save_scroll_pump.h"
 
 #include "bridge/view_bridge.h"
 #include "clrop/bridge.h"
@@ -611,7 +613,7 @@ void AddIntegratedCurrentNoteToListIfNeeded(HWND owner,
       SendMessageW(g_hNoteList, LB_ADDSTRING, 0,
                    reinterpret_cast<LPARAM>(label.c_str()));
     }
-    SetListWide(g_hNoteList);
+    ui::UpdateListBoxHorizontalExtent(g_hNoteList);
   }
   SyncLeftPaneSelection();
   RefreshMainWindowUiState(owner ? owner : g_hMainWnd);
@@ -2117,7 +2119,10 @@ bool AtomicWriteVerified(const std::filesystem::path &destPath,
   write_checks::NormalOperation observation(observationRoot, destPath);
   write_checks::IgnoreNormalOperations ignore;
   std::wstring err;
-  if (!write_checks::ObservedWriteBytes(std::filesystem::path{}, destPath, bytes.data(), bytes.size(),
+  // The workspace root also bounds the write, so a note, PDF or annotation
+  // file published into a lecture folder is checked for reparse points below
+  // the root at write time, not only when the folder was listed.
+  if (!write_checks::ObservedWriteBytes(observationRoot, destPath, bytes.data(), bytes.size(),
                                       destPath.parent_path(),
                                       WorkspaceQuarantineRoot(), &err)) {
     if (outErr)
@@ -5072,6 +5077,7 @@ bool DiscardAllStagedDiffs(HWND owner) {
 }
 
 std::vector<StagedDiffEntry> ListStagedDiffEntries() {
+  open_work::Record(open_work::Kind::StagedDiffListRead);
   std::vector<StagedDiffEntry> entries;
   for (const auto &meta : LoadAllStageMeta()) {
     StagedDiffEntry entry;
@@ -5416,6 +5422,7 @@ bool LoadResolvedStagedAnnotations(const std::wstring &pdfPath,
                                    std::wstring *outErr) {
   if (!outAnnotations)
     return false;
+  open_work::Record(open_work::Kind::PdfStagedAnnotationsRead);
   StageMeta meta;
   if (!stagePath.empty()) {
     if (!LoadStageMetaFile(StageMetaPath(stagePath), &meta)) {

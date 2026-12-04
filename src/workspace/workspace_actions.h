@@ -1,4 +1,5 @@
 #pragma once
+#include "core/ui_automation_build.h"
 struct BlankPdfSpec {
     double widthPt = 595.0;
     double heightPt = 842.0;
@@ -61,7 +62,6 @@ bool ImportDirectoryAsSession(HWND hWnd);
 bool ValidateImportPdfFile(const std::filesystem::path& pdfPath, std::wstring* outErr);
 bool IsSameImportPath(const std::filesystem::path& lhs, const std::filesystem::path& rhs);
 bool IsCurrentOpenImportDestination(const std::filesystem::path& dest);
-std::wstring QuoteWindowsCommandLineArg(const std::wstring& arg);
 std::wstring FileUrlFromLocalPath(const std::filesystem::path& path);
 bool IsUsableLibreOfficeSofficeCandidate(const std::filesystem::path& cand);
 std::filesystem::path FindLibreOfficeSoffice();
@@ -90,7 +90,9 @@ void HandleOfficeConversionWorkerCompletion(HWND hWnd, LPARAM result);
 void CancelOfficeConversionJobsForExit();
 void PollOfficeConversionJobs(HWND owner);
 void ShutdownOfficeConversionJobs();
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 [[nodiscard]] bool RunOfficeWorkerFaultTests(HWND owner, std::wstring* error);
+#endif
 bool HasActiveOfficeConversionJobs();
 bool ImportDroppedFilesToCurrentSession(HWND hWnd, const std::vector<std::wstring>& paths);
 bool ImportFileToCurrentSession(HWND hWnd);

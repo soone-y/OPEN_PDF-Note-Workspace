@@ -13,7 +13,7 @@ bool s_shapeRotationAltConsumed=false;
 int ShapeRotationIndex() {
     if (s_shapeRotation.id.empty() || g_pdf.path!=s_shapeRotation.path ||
         g_pdf.renderGeneration!=s_shapeRotation.generation || !g_showAnnots ||
-        IsPdfPreviewReadOnlyActive() || IsSaveTransactionRunning()) return -1;
+        IsSaveTransactionRunning()) return -1;
     for(size_t i=0;i<g_annots.size();++i)
         if(g_annots[i].type==Annotation::Type::Shape && g_annots[i].id==s_shapeRotation.id) return static_cast<int>(i);
     return -1;
@@ -32,21 +32,21 @@ bool ShapeRotationHandleGeometry(int index,POINT& center,POINT& handle) {
 }
 }
 
-static void ResetShapeRotation(HWND hwnd) {
+void ResetShapeRotation(HWND hwnd) {
     if(s_shapeRotation.id.empty() && !s_shapeRotation.dragging)return;
     const bool captured=s_shapeRotation.dragging && GetCapture()==hwnd;
     s_shapeRotation={};
     if(captured)ReleaseCapture();
     if(hwnd)InvalidateRect(hwnd,nullptr,FALSE);
 }
-static void BindShapeRotation(HWND hwnd,int index) {
+void BindShapeRotation(HWND hwnd,int index) {
     ResetShapeRotation(hwnd);
     if(index<0 || index>=static_cast<int>(g_annots.size()) || g_annots[index].type!=Annotation::Type::Shape) return;
     s_shapeRotation.id=g_annots[index].id;s_shapeRotation.path=g_pdf.path;
     s_shapeRotation.generation=g_pdf.renderGeneration;
     if(HDC dc=GetDC(hwnd)){s_shapeRotation.dip=std::max(96,GetDeviceCaps(dc,LOGPIXELSX))/96.0;ReleaseDC(hwnd,dc);}
 }
-static const Annotation& ShapeRotationForPaint(const Annotation& view,Annotation& preview) {
+const Annotation& ShapeRotationForPaint(const Annotation& view,Annotation& preview) {
     const int index=s_shapeRotation.dragging && view.id==s_shapeRotation.id ? ShapeRotationIndex() : -1;
     if(index>=0 && AnnotationEquals(s_shapeRotation.before,g_annots[index])) {
         if(&preview!=&view)preview=view;
@@ -54,16 +54,16 @@ static const Annotation& ShapeRotationForPaint(const Annotation& view,Annotation
     }
     return view;
 }
-static bool IsShapeRotationHandle(HWND hwnd,const POINT& pt) {
+bool IsShapeRotationHandle(HWND hwnd,const POINT& pt) {
     (void)hwnd;
     const int index=ShapeRotationIndex();POINT center{},handle{};
     if(index<0 || !ShapeRotationHandleGeometry(index,center,handle))return false;
     const double radius=10*s_shapeRotation.dip;
     return std::hypot(double(pt.x-handle.x),double(pt.y-handle.y))<=radius;
 }
-static bool ShapeRotationPointerDown(HWND hwnd,const POINT& pt,bool ctrlDown) {
+bool ShapeRotationPointerDown(HWND hwnd,const POINT& pt,bool ctrlDown) {
     if(ctrlDown){ResetShapeRotation(hwnd);return false;}
-    if(IsPdfPreviewReadOnlyActive() || IsSaveTransactionRunning() || g_pdf.kind!=DocKind::Pdf || !g_showAnnots ||
+    if(IsSaveTransactionRunning() || g_pdf.kind!=DocKind::Pdf || !g_showAnnots ||
         g_pdf.editingText || g_pdf.drawingAnnot || g_pdf.movingAnnot || g_pdf.panning || g_linkPending.active) {
         ResetShapeRotation(hwnd);return false;
     }
@@ -85,7 +85,7 @@ static bool ShapeRotationPointerDown(HWND hwnd,const POINT& pt,bool ctrlDown) {
     }
     ResetShapeRotation(hwnd);return false; // same click continues its ordinary action
 }
-static bool ShapeRotationPointerMove(HWND hwnd,const POINT& pt) {
+bool ShapeRotationPointerMove(HWND hwnd,const POINT& pt) {
     if(!s_shapeRotation.dragging)return false;
     const int index=ShapeRotationIndex();POINT center{},handle{};
     if(index<0 || !AnnotationEquals(s_shapeRotation.before,g_annots[index]) || !ShapeRotationHandleGeometry(index,center,handle)) {
@@ -95,7 +95,7 @@ static bool ShapeRotationPointerMove(HWND hwnd,const POINT& pt) {
         pt.x-center.x,pt.y-center.y);
     InvalidateRect(hwnd,nullptr,FALSE);return true;
 }
-static bool ShapeRotationPointerUp(HWND hwnd,const POINT& pt) {
+bool ShapeRotationPointerUp(HWND hwnd,const POINT& pt) {
     if(!s_shapeRotation.dragging)return false;
     (void)ShapeRotationPointerMove(hwnd,pt);
     const int index=ShapeRotationIndex();
@@ -108,7 +108,7 @@ static bool ShapeRotationPointerUp(HWND hwnd,const POINT& pt) {
     if(GetCapture()==hwnd)ReleaseCapture();
     InvalidateRect(hwnd,nullptr,FALSE);return true;
 }
-static bool ShapeRotationMessage(HWND hwnd,UINT msg,WPARAM key,LPARAM value) {
+bool ShapeRotationMessage(HWND hwnd,UINT msg,WPARAM key,LPARAM value) {
     if(!s_shapeRotation.id.empty() && ShapeRotationIndex()<0) ResetShapeRotation(hwnd);
     if(msg==WM_SYSKEYDOWN && key==VK_MENU && !(value&(1LL<<30)))s_shapeRotationAltConsumed=false;
     if(msg==WM_SYSKEYUP && key==VK_MENU && s_shapeRotationAltConsumed){s_shapeRotationAltConsumed=false;return true;}
@@ -119,7 +119,7 @@ static bool ShapeRotationMessage(HWND hwnd,UINT msg,WPARAM key,LPARAM value) {
         ResetShapeRotation(hwnd);
     return false;
 }
-static void DrawShapeRotationHandles(HDC dc) {
+void DrawShapeRotationHandles(HDC dc) {
     const int index=ShapeRotationIndex();POINT center{},handle{};
     if(index<0 || !ShapeRotationHandleGeometry(index,center,handle))return;
     // Keep the visible affordance quiet; the independent 10-DIP hit radius stays generous.

@@ -16,6 +16,79 @@ static std::vector<std::wstring> FixtureDirs(const std::filesystem::path& exeDir
     };
 }
 
+static void CheckAnnotToolUiConfig() {
+    const auto defaults = DefaultAnnotToolModeUiStates();
+    const auto defaultJson = ReadAnnotToolUiConfig("{\n" + DefaultAnnotToolUiSetupJsonFields() + "}");
+    Expect(defaultJson.order == DefaultAnnotToolModeUiOrder() && defaultJson.states == defaults,
+           "default annotation settings did not round trip");
+
+    const auto candidate = ReadAnnotToolUiConfig(R"({
+        "readonlyViewer":{"annotToolModeOrder":["select"]},
+        "annotToolModeOrder":["pan","unknown","pan","select"],
+        "annotToolModeState":["pan:hide","pan=GREY","select:off","select:typo","unknown:on"]
+    })");
+    const std::vector<ToolMode> expectedOrder{ToolMode::Pan, ToolMode::Pan, ToolMode::Select};
+    auto expectedStates = defaults;
+    expectedStates[static_cast<size_t>(ToolMode::Pan)] = AnnotToolUiState::Disabled;
+    expectedStates[static_cast<size_t>(ToolMode::Select)] = AnnotToolUiState::Disabled;
+    Expect(candidate.order == expectedOrder && candidate.states == expectedStates,
+           "annotation key parsing or precedence changed");
+
+    auto completeOrder = DefaultAnnotToolModeUiOrder();
+    const auto defaultPan = std::find(completeOrder.begin(), completeOrder.end(), ToolMode::Pan);
+    Expect(defaultPan != completeOrder.end(), "default order is missing the pan tool");
+    completeOrder.erase(defaultPan);
+    completeOrder.insert(completeOrder.begin(), ToolMode::Pan);
+    const auto prepared = PrepareAnnotToolUiConfig(candidate);
+    Expect(prepared.order == completeOrder && prepared.states == expectedStates,
+           "preparing the display order changed states indexed by tool mode");
+
+    AnnotToolUiConfigCandidate hidden;
+    hidden.order = {static_cast<ToolMode>(-1), ToolMode::Pan, ToolMode::Pan};
+    hidden.states.fill(AnnotToolUiState::Hidden);
+    auto selectable = hidden.states;
+    selectable[static_cast<size_t>(ToolMode::Select)] = AnnotToolUiState::Enabled;
+    const auto preparedHidden = PrepareAnnotToolUiConfig(hidden);
+    Expect(preparedHidden.order == completeOrder && preparedHidden.states == selectable,
+           "invalid or duplicate modes changed the default order tail or the one-enabled-tool fallback");
+
+    const auto wrongTypes = ReadAnnotToolUiConfig(
+        R"({"annotToolModeOrder":["pan",42],"annotToolModeState":"pan:hidden"})");
+    Expect(wrongTypes.order.empty() && wrongTypes.states == defaults,
+           "wrong array element or field type was accepted");
+
+    std::string legacy = R"({
+  "workspaceRoot": "workspace",
+  "readonlyViewer": {"annotToolState": ["pan:on"], "sentinel":"keep $& ]"},
+  "annotToolUiStructure": "expanded",
+  "annotToolOrder": ["pan"],
+  "annotToolState": ["pan:hide"]
+})";
+    const auto legacyCandidate = ReadAnnotToolUiConfig(legacy);
+    Expect(legacyCandidate.order.empty() && legacyCandidate.states == defaults,
+           "legacy fields affected the current annotation settings");
+    Expect(UpdateAnnotToolUiSetupJson(legacy, expectedOrder, expectedStates) &&
+               ValidateSetupJsonForWrite(legacy),
+           "annotation update produced invalid setup JSON");
+    Expect(legacy.find("\"readonlyViewer\": {\"annotToolState\": [\"pan:on\"], \"sentinel\":\"keep $& ]\"}") !=
+               std::string::npos,
+           "annotation update changed unrelated settings");
+    Expect(CollectTopLevelJsonObjectKeys(legacy) ==
+               std::set<std::string>{"workspaceRoot", "readonlyViewer", "annotToolModeOrder", "annotToolModeState"},
+           "annotation update did not remove exactly the obsolete fields");
+    const auto updated = ReadAnnotToolUiConfig(legacy);
+    Expect(updated.order == expectedOrder && updated.states == expectedStates,
+           "annotation settings did not round trip");
+    const std::string saved = legacy;
+    Expect(!UpdateAnnotToolUiSetupJson(legacy, expectedOrder, expectedStates) && legacy == saved,
+           "unchanged annotation settings rewrote setup JSON");
+
+    std::string compact = R"({"annotToolUiStructure":"expanded","workspaceRoot":"workspace","annotToolOrder":["pan"]})";
+    Expect(UpdateAnnotToolUiSetupJson(compact, expectedOrder, expectedStates) &&
+               ValidateSetupJsonForWrite(compact),
+           "annotation migration left an extra comma in compact setup JSON");
+}
+
 int main(int argc, char** argv) {
     Expect(argc == 2, "mode required");
     const auto exeDir = CurrentExecutableDirectoryForSetup();
@@ -24,6 +97,21 @@ int main(int argc, char** argv) {
     const auto dirs = FixtureDirs(*exeDir);
     const std::string mode = argv[1];
     if (mode == "write") {
+        CheckAnnotToolUiConfig();
+        const auto inside = setup_workspace_path::ForStorage(*exeDir, *exeDir / L"日本語 workspace");
+        Expect(inside.relative && inside.path == L"日本語 workspace" && std::string_view(inside.Mode()) == "relative",
+               "subdirectory spelling or stored path mode changed");
+        const auto outside = setup_workspace_path::ForStorage(*exeDir, exeDir->parent_path() / L"separate");
+        Expect(!outside.relative && outside.path.is_absolute() && std::string_view(outside.Mode()) == "absolute",
+               "a path outside the executable directory must use absolute mode");
+        const auto same = setup_workspace_path::ForStorage(*exeDir, *exeDir);
+        Expect(same.relative && same.path == L".", "the executable directory uses dot-relative mode");
+        const auto fallback = *exeDir / L"actual" / L"relocated";
+        std::error_code fallbackCreationError;
+        std::filesystem::create_directories(fallback, fallbackCreationError);
+        Expect(!fallbackCreationError, "fallback fixture directory creation failed");
+        Expect(setup_workspace_path::FindFallback(*exeDir, exeDir->parent_path() / L"missing" / L"relocated") == fallback,
+               "a relocated workspace is still found by name beneath the executable");
         for (const auto& dir : dirs) {
             std::error_code error;
             std::filesystem::create_directories(dir, error);
@@ -84,7 +172,7 @@ int main(int argc, char** argv) {
             std::string("zero\0one\x01two", 12), controls, "",
         };
         for (const auto& value : values) {
-            const std::string quoted = "\"" + EscapeJsonStringValue(value) + "\"";
+            const std::string quoted = "\"" + json_string::Escape(value) + "\"";
             std::string decoded = "unchanged";
             size_t cursor = 0;
             Expect(ParseJsonStringToken(quoted, &cursor, &decoded) && decoded == value && cursor == quoted.size(), "string roundtrip lost data");
@@ -137,31 +225,31 @@ int main(int argc, char** argv) {
         theme.nameJp = L"日本語 \n\tテーマ";
         std::ostringstream themeJson;
         themeJson << "{\n";
-        WriteThemeObject(themeJson, "  ", theme);
+        theme::WriteThemeObject(themeJson, "  ", theme);
         themeJson << "}\n";
         Expect(IsSyntacticallyValidJsonLite(themeJson.str()), "theme writer produced invalid JSON");
         Expect(ParseJsonStringField(themeJson.str(), "name") == WideToUTF8(theme.name) &&
                ParseJsonStringField(themeJson.str(), "name_jp") == WideToUTF8(theme.nameJp), "theme names lost data");
         const std::string metadata = "{\"verified\":[{\"file\":\"theme_00AA7B.json\",\"display\":\"" +
-            EscapeJsonStringValue(WideToUTF8(theme.name)) + "\"}]}";
-        const auto verified = ParseVerifiedThemes(metadata);
+            json_string::Escape(WideToUTF8(theme.name)) + "\"}]}";
+        const auto verified = theme::ParseVerifiedThemes(metadata);
         Expect(verified.size() == 1 && verified[0].displayName == theme.name, "theme cache dropped escaped/bracketed names");
-        g_themeVerified = verified;
-        g_themeVerified[0].sha256 = "edited \" cache value";
+        auto verifiedForWrite = verified;
+        verifiedForWrite[0].sha256 = "edited \" cache value";
         const auto themeFile = *exeDir / L"theme_fixture.json";
-        Expect(WriteThemeConfig(themeFile, exeDir->wstring(), verified[0].file, g_themeVerified),
+        Expect(theme::WriteThemeConfig(themeFile, exeDir->wstring(), verified[0].file, verifiedForWrite),
                "theme configuration save failed");
-        const auto cached = ParseVerifiedThemes(ReadTextFileUtf8(themeFile));
+        const auto cached = theme::ParseVerifiedThemes(ReadTextFileUtf8(themeFile));
         Expect(cached.size() == 1 && cached[0].displayName == theme.name &&
-               cached[0].sha256 == g_themeVerified[0].sha256, "theme metadata writer lost data");
+               cached[0].sha256 == verifiedForWrite[0].sha256, "theme metadata writer lost data");
         const auto originalThemeJson = ReadTextFileUtf8(themeFile);
         HANDLE themeLock = CreateFileW(themeFile.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         Expect(themeLock != INVALID_HANDLE_VALUE, "theme lock fixture failed");
         std::string attemptedThemeJson;
         std::wstring themeError;
-        const bool themeSaved = WriteThemeConfig(themeFile, exeDir->wstring(), L"default",
-                                                 g_themeVerified, &themeError, &attemptedThemeJson);
+        const bool themeSaved = theme::WriteThemeConfig(themeFile, exeDir->wstring(), L"default",
+                                                 verifiedForWrite, &themeError, &attemptedThemeJson);
         CloseHandle(themeLock);
         Expect(!themeSaved && !attemptedThemeJson.empty(),
                "failed theme write did not return the attempted content");

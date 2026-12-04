@@ -295,37 +295,47 @@ void RecoverSelected() {
   const int index = SelectedRow();
   if (index < 0 || tool->reviewing)
     return;
-  const auto stage = tool->rows[static_cast<size_t>(index)].entry.stagePath;
   std::wstring error;
   WorkspaceOperationLock lock(tool->workspace, &error);
-  Review review;
-  if (!lock.acquired() || !file_output::PrepareStageRecovery(stage, &review)) {
+  if (!lock.acquired()) {
     SetStatus(S(L"open_failed"));
     return;
   }
-  OwnedHandle session(CreateFileW(
-      ToExtendedWin32PathIfAbsoluteLocal(review.directory / L"active.lock").c_str(),
-      GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-  if (session.value == INVALID_HANDLE_VALUE) {
-    SetStatus(S(L"open_failed"));
-    return;
-  }
+  std::vector<std::filesystem::path> targets;
+  for (const auto &row : tool->rows)
+    targets.emplace_back(row.entry.targetPath);
+  auto targetIndex = static_cast<size_t>(index);
   ReviewExit result = ReviewExit::Failed;
-  if (review.candidate.saved && file_output::CompleteStageRecovery(review)) {
-    result = ReviewExit::Saved;
-  } else {
-    tool->reviewing = true;
-    EnableWindow(tool->window, FALSE);
-    result = RunStageRecoveryWindow(review, tool->window);
-    EnableWindow(tool->window, TRUE);
-    tool->reviewing = false;
-    g_hMainWnd = tool->window;
-    SetForegroundWindow(tool->window);
-  }
-  tool->preferredStage.clear();
+  bool openFailed = false;
+  tool->reviewing = true;
+  EnableWindow(tool->window, FALSE);
+  do {
+    const auto &stage = tool->rows[targetIndex].entry.stagePath;
+    Review review;
+    if (!file_output::PrepareStageRecovery(stage, &review)) {
+      openFailed = true;
+      break;
+    }
+    OwnedHandle session(CreateFileW(
+        ToExtendedWin32PathIfAbsoluteLocal(review.directory / L"active.lock").c_str(),
+        GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (session.value == INVALID_HANDLE_VALUE) {
+      openFailed = true;
+      break;
+    }
+    result = review.candidate.saved && file_output::CompleteStageRecovery(review)
+                 ? ReviewExit::Saved
+                 : RunStageRecoveryWindow(review, tool->window, targets, targetIndex);
+  } while (result == ReviewExit::SwitchTarget);
+  EnableWindow(tool->window, TRUE);
+  tool->reviewing = false;
+  SetForegroundWindow(tool->window);
+  tool->preferredStage = result == ReviewExit::Saved ? std::filesystem::path{}
+                                                    : tool->rows[targetIndex].entry.stagePath;
   FillList();
-  SetStatus(S(result == ReviewExit::Saved      ? L"status_saved"
+  SetStatus(S(openFailed                     ? L"open_failed"
+              : result == ReviewExit::Saved      ? L"status_saved"
               : result == ReviewExit::Deferred ? L"status_deferred"
                                                : L"status_interrupted"));
 }

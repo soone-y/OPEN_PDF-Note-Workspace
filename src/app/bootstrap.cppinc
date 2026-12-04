@@ -368,7 +368,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     InstallGlobalBeepFilter();
     CaptureStartupDocumentPathFromCommandLine();
     const bool backgroundAutomation = IsBackgroundUiAutomationEnabled();
-    if (backgroundAutomation) {
+    if (IsUiAutomationEnabled()) {
         // The test runner owns this disposable workspace and instance. Never
         // activate a user's instance or silently use the normal setup fallback.
         std::wstring root, suffix;
@@ -465,9 +465,11 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     InitCommonControlsEx(&icc);
 
     LoadLibreOfficePrivateFontsForProcess();
-    g_hUIFont = CreateUIFont();
-    g_hNoteFont = CreateFontFromFaceName(g_noteFontName, g_noteFontPt);
-    g_hNoteRenderFont = CreateFontFromFaceName(g_noteRenderFontName, g_noteRenderFontPt);
+    ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::Interface, CreateUIFont());
+    ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteSource,
+                                CreateFontFromFaceName(g_noteFontName, g_noteFontPt));
+    ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteRender,
+                                CreateFontFromFaceName(g_noteRenderFontName, g_noteRenderFontPt));
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -558,8 +560,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     PublishSelfMainWindow(hWnd);
 
     HMENU menu = BuildMenuBar();
-    g_hMainMenu = menu;
-    SetMenu(hWnd, menu);
+    (void)AttachMainMenuBar(hWnd, menu);
     g_hAccel = BuildAccelerators();
     if (!backgroundAutomation) {
         int showCmd = (nCmdShow == SW_HIDE) ? SW_SHOW : nCmdShow;
@@ -568,10 +569,12 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
         SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         UpdateWindow(hWnd);
     }
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     if (IsUiAutomationEnabled()) {
         AppendUiAutomationTrace(backgroundAutomation ? L"automation:execution_background_hidden"
                                                     : L"automation:execution_foreground_allowed");
     }
+#endif
     if (g_hSingleInstanceReadyEvent && IsWindowVisible(hWnd)) {
         SetEvent(g_hSingleInstanceReadyEvent);
     }

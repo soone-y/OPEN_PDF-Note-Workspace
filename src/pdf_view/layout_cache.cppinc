@@ -16,7 +16,7 @@ static void ObservePdfScrollTravel(int viewH, int viewW, PdfFlowMode mode, ULONG
                                    vertical ? viewH : viewW, g_pdf.scale, static_cast<int>(mode));
 }
 
-static void ClampPdfScroll(int viewH, int viewW, bool observeTravel) {
+void ClampPdfScroll(int viewH, int viewW, bool observeTravel) {
     PdfFlowMode mode = CurrentFlowMode();
     double padX = FlowCrossPaddingX(mode);
     double padY = FlowCrossPaddingY(mode);
@@ -104,7 +104,7 @@ static void ClampPdfScroll(int viewH, int viewW, bool observeTravel) {
     SyncToolbarFontSizeCombo(g_pdf.editingText);
 }
 
-static void UpdatePageLayout(HWND pdfWnd) {
+void UpdatePageLayout(HWND pdfWnd) {
     g_pdf.pageRects.clear();
     g_pdf.contentWidth = 0.0;
     g_pdf.contentHeight = 0.0;
@@ -259,18 +259,6 @@ static bool RenderImageBitmap(int targetW, int targetH, std::vector<uint8_t>& ou
     return true;
 }
 
-struct PdfVirtualUpdateResult {
-    bool changed = false;
-    bool pending = false;
-    bool invalidated = false;
-    bool repaint = false;
-};
-
-enum class PdfVirtualUpdateMode {
-    Paint,
-    Timer,
-    Immediate
-};
 
 struct PdfVirtualRenderCandidate {
     size_t index = 0;
@@ -627,7 +615,7 @@ static bool EnsurePdfVirtualRenderWorker() {
     return true;
 }
 
-static void ShutdownPdfVirtualRenderWorker() {
+void ShutdownPdfVirtualRenderWorker() {
     ++g_pdfVirtualCancelEpoch;
     {
         std::lock_guard<std::mutex> lock(g_pdfVirtualWorkerMutex);
@@ -718,7 +706,7 @@ static bool QueuePdfVirtualRenderJob(HWND hwnd, const PdfVirtualRenderCandidate&
 // UI requests are lazy and deduplicated before entering the queue. Scroll-only
 // paints reuse the plane; zoom/rotation/document generations request a new one.
 // Worker input is a value snapshot and never references mutable page caches.
-static bool EnsurePdfPageTextCoverage(int pageIndex) {
+bool EnsurePdfPageTextCoverage(int pageIndex) {
     if (g_pdf.kind != DocKind::Pdf || pageIndex < 0 || pageIndex >= static_cast<int>(g_pdf.pages.size())) return false;
     auto& page = g_pdf.pages[static_cast<size_t>(pageIndex)];
     // Use display geometry, not the coarse/full page bitmap dimensions. This
@@ -741,7 +729,7 @@ static bool EnsurePdfPageTextCoverage(int pageIndex) {
     return false;
 }
 
-static PdfVirtualUpdateResult ApplyPdfVirtualRenderResults(HWND hwnd) {
+PdfVirtualUpdateResult ApplyPdfVirtualRenderResults(HWND hwnd) {
     PdfVirtualUpdateResult result;
     if (g_pdfVirtualWorkerFailed.exchange(false)) {
         ShutdownPdfVirtualRenderWorker();
@@ -861,7 +849,7 @@ static void FillPdfPageCoordinates(PageCache& cache, FPDF_PAGE page) {
     cache.geometryReady = cache.pdfWidthPt > 0 && cache.pdfHeightPt > 0;
 }
 
-static bool EnsurePdfPageCoordinates(int pageIndex) {
+bool EnsurePdfPageCoordinates(int pageIndex) {
     if (pageIndex < 0 || pageIndex >= static_cast<int>(g_pdf.pages.size())) return false;
     auto& cache = g_pdf.pages[static_cast<size_t>(pageIndex)];
     if (cache.geometryReady) return true;
@@ -875,7 +863,7 @@ static bool EnsurePdfPageCoordinates(int pageIndex) {
     return cache.geometryReady;
 }
 
-static page_rotation::Point PdfPointForView(const PageCache& page, double x, double y) {
+page_rotation::Point PdfPointForView(const PageCache& page, double x, double y) {
     return page_rotation::FromCanonical({x - page.pdfOriginX, y - page.pdfOriginY},
         page.pdfWidthPt, page.pdfHeightPt, page.intrinsicRotation + page.viewRotation);
 }
@@ -887,7 +875,7 @@ static void PdfBoxForView(const PageCache& page, double& left, double& right, do
     bottom = std::min(a.y, b.y); top = std::max(a.y, b.y);
 }
 
-static bool LoadPdfPageCharBoxes(int pageIndex, std::vector<PageCache::CharBox>& out) {
+bool LoadPdfPageCharBoxes(int pageIndex, std::vector<PageCache::CharBox>& out) {
     if (!g_pdf.doc || pageIndex < 0 || pageIndex >= g_pdf.pageCount) return false;
     std::lock_guard<std::recursive_mutex> pdfiumLock(g_pdfiumMutex);
     FPDF_PAGE page = FPDF_LoadPage(g_pdf.doc, pageIndex);
@@ -937,7 +925,7 @@ static COLORREF ColorRefFromPdfRgb(unsigned int r, unsigned int g, unsigned int 
                static_cast<BYTE>(std::min<unsigned int>(b, 255)));
 }
 
-static bool LoadPdfPageReadableGlyphs(int pageIndex, std::vector<PageCache::ReadableGlyph>& out) {
+bool LoadPdfPageReadableGlyphs(int pageIndex, std::vector<PageCache::ReadableGlyph>& out) {
     if (!g_pdf.doc || pageIndex < 0 || pageIndex >= g_pdf.pageCount) return false;
     std::lock_guard<std::recursive_mutex> pdfiumLock(g_pdfiumMutex);
     FPDF_PAGE page = FPDF_LoadPage(g_pdf.doc, pageIndex);
@@ -1015,7 +1003,7 @@ static PdfPointF TransformPdfPoint(const FS_MATRIX& m, float x, float y) {
     return p;
 }
 
-static bool LoadPdfPageReadablePaths(int pageIndex, std::vector<PageCache::ReadablePath>& out) {
+bool LoadPdfPageReadablePaths(int pageIndex, std::vector<PageCache::ReadablePath>& out) {
     if (!g_pdf.doc || pageIndex < 0 || pageIndex >= g_pdf.pageCount) return false;
     std::lock_guard<std::recursive_mutex> pdfiumLock(g_pdfiumMutex);
     FPDF_PAGE page = FPDF_LoadPage(g_pdf.doc, pageIndex);
@@ -1123,7 +1111,7 @@ static void EvictPageTextCoverage(PageCache& page) {
     page.textCoverageRequestedW = page.textCoverageRequestedH = 0;
 }
 
-static void EvictPageBitmap(PageCache& page) {
+void EvictPageBitmap(PageCache& page) {
     EvictPageTextCoverage(page);
     page.readableOverlayMemo = {};
     if (!page.pixels.empty()) {
@@ -1143,7 +1131,7 @@ static void EvictPageBitmap(PageCache& page) {
     page.bitmapRetryAfterTick = 0;
 }
 
-static void EvictPageCharBoxes(PageCache& page) {
+void EvictPageCharBoxes(PageCache& page) {
     if (!page.charBoxes.empty()) {
         std::vector<PageCache::CharBox>().swap(page.charBoxes);
     }
@@ -1191,14 +1179,22 @@ static int g_pdfVirtualLastViewH = 0;
 static PdfFlowMode g_pdfVirtualLastFlowMode = PdfFlowMode::V_TTB;
 static bool g_pdfVirtualWasScrollActive = false;
 static bool g_pdfVirtualNeedsSettleRepaint = false;
-static bool g_pdfVirtualRenderTimerArmed = false;
-static HWND g_pdfVirtualRenderTimerHwnd = nullptr;
+bool g_pdfVirtualRenderTimerArmed = false;
+HWND g_pdfVirtualRenderTimerHwnd = nullptr;
 static constexpr ULONGLONG kPdfBitmapRetentionMs = 2000;
 static constexpr ULONGLONG kPdfBitmapRetentionMinTimerMs = 125;
-static ULONGLONG g_pdfBitmapRetentionDeadline = 0;
-static HWND g_pdfBitmapRetentionTimerHwnd = nullptr;
+ULONGLONG g_pdfBitmapRetentionDeadline = 0;
+HWND g_pdfBitmapRetentionTimerHwnd = nullptr;
 
-static void StopPdfBitmapRetentionTimer() {
+bool HasQueuedPdfTextCoverageJob() {
+    std::lock_guard<std::mutex> lock(g_pdfVirtualWorkerMutex);
+    for (const auto& job : g_pdfVirtualJobs) {
+        if (job.textCoverage) return true;
+    }
+    return false;
+}
+
+void StopPdfBitmapRetentionTimer() {
     if (!g_pdfBitmapRetentionTimerHwnd) return;
     KillTimer(g_pdfBitmapRetentionTimerHwnd, kPdfBitmapRetentionTimerId);
     g_pdfBitmapRetentionTimerHwnd = nullptr;
@@ -1225,7 +1221,7 @@ static uint64_t PageBitmapBytes(const PageCache& page) {
     return bitmap + page.textCoverage.size();
 }
 
-static void InvalidatePdfRenderGeneration() {
+void InvalidatePdfRenderGeneration() {
     CancelPdfVirtualRenderJobs();
     g_pdfRecentScrollTravel.Reset();
     g_pdfVirtualViewportSignatureValid = false;
@@ -1237,7 +1233,7 @@ static void InvalidatePdfRenderGeneration() {
     }
 }
 
-static void MarkPdfVirtualScrollInput() {
+void MarkPdfVirtualScrollInput() {
     if (g_pdf.editingText) g_pdfTextEditViewFollow.Suspend();
     ULONGLONG now = preview_trace::TickNow();
     g_pdfVirtualLastScrollInputTick = now;
@@ -1245,7 +1241,7 @@ static void MarkPdfVirtualScrollInput() {
     g_pdfVirtualNeedsSettleRepaint = true;
 }
 
-static void MarkPdfVirtualViewportChange() {
+void MarkPdfVirtualViewportChange() {
     g_pdfVirtualLastViewportChangeTick = preview_trace::TickNow();
     g_pdfVirtualNeedsSettleRepaint = true;
 }
@@ -1507,15 +1503,14 @@ static void RefreshPdfVirtualJobPriorities(std::deque<PdfVirtualRenderJob>& jobs
     }
 }
 
-static PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches(HWND pdfWnd,
-                                                           PdfVirtualUpdateMode mode = PdfVirtualUpdateMode::Immediate) {
+PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches(HWND pdfWnd, PdfVirtualUpdateMode mode) {
     PdfVirtualUpdateResult result;
     const ULONGLONG startTick = preview_trace::TickNow();
     if (!pdfWnd || g_pdf.pages.empty()) return result;
     if (g_pendingInitialFitWidth || g_pendingInitialFitHeight ||
         g_pdfInitialViewportUpdateDepth != 0) return result;
     open_work::Record(open_work::Kind::PdfViewportCacheUpdate);
-    if (g_pendingPdfRestore) open_work::Record(open_work::Kind::PdfCacheBeforeRestore);
+    if (HasPendingPdfRestore()) open_work::Record(open_work::Kind::PdfCacheBeforeRestore);
     PdfVirtualViewport viewport = ComputePdfVirtualViewport(pdfWnd);
     if (!viewport.valid) return result;
     const ULONGLONG now = preview_trace::TickNow();
@@ -1757,7 +1752,7 @@ static PdfVirtualUpdateResult UpdatePdfVirtualScrollCaches(HWND pdfWnd,
     return result;
 }
 
-void BuildPageCaches(HWND pdfWnd) {
+static void BuildPageCachesImpl(HWND pdfWnd, bool initialPdfLayout) {
     const ULONGLONG startTick = preview_trace::TickNow();
     InvalidatePdfRenderGeneration();
     g_pdf.pages.clear();
@@ -1826,9 +1821,21 @@ void BuildPageCaches(HWND pdfWnd) {
     // Fast Page Layout: Only query page dimensions without full rendering or text extraction
     for (int i = 0; i < g_pdf.pageCount; ++i) {
         double widthPt = 0, heightPt = 0;
+        open_work::Record(open_work::Kind::PdfPageSizeQuery);
         {
             std::lock_guard<std::recursive_mutex> pdfiumLock(g_pdfiumMutex);
             if (!FPDF_GetPageSizeByIndex(g_pdf.doc, i, &widthPt, &heightPt)) continue;
+        }
+        if (initialPdfLayout && i == 0) {
+            // Seed the initial fit from the same dimensions used by the
+            // layout. The fit is refined below using the rotated page extents.
+            if (FlowIsVertical(CurrentFlowMode())) {
+                g_pendingInitialFitWidth = widthPt > 0.0;
+                if (g_pendingInitialFitWidth) g_pendingInitialFitWidthPt = widthPt;
+            } else {
+                g_pendingInitialFitHeight = heightPt > 0.0;
+                if (g_pendingInitialFitHeight) g_pendingInitialFitHeightPt = heightPt;
+            }
         }
         
         PageCache cache;
@@ -1865,4 +1872,12 @@ void BuildPageCaches(HWND pdfWnd) {
         L"end pdf pageCount=" + std::to_wstring(g_pdf.pageCount) +
         L" cachedPages=" + std::to_wstring(g_pdf.pages.size()) +
         L" elapsed_ms=" + preview_trace::ElapsedMs(startTick));
+}
+
+void BuildPageCaches(HWND pdfWnd) {
+    BuildPageCachesImpl(pdfWnd, false);
+}
+
+void BuildInitialPdfPageCaches(HWND pdfWnd) {
+    BuildPageCachesImpl(pdfWnd, true);
 }

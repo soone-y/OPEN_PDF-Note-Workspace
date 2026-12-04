@@ -19,11 +19,8 @@ static bool RunPdfAnnotationDisplayProbe(std::wstring* trace, std::wstring* outE
     const auto bytes=page.textCoverage.size();
     for(int i=0;i<2;++i) if(!EnsurePdfPageTextCoverage(0) || page.textCoverage.data()!=plane)
         return fail(L"Repeated display requests rebuilt text coverage.");
-    {
-        std::lock_guard<std::mutex> lock(g_pdfVirtualWorkerMutex);
-        for(const auto& job:g_pdfVirtualJobs) if(job.textCoverage)
-            return fail(L"Cached coverage left duplicate worker requests.");
-    }
+    if (HasQueuedPdfTextCoverageJob())
+        return fail(L"Cached coverage left duplicate worker requests.");
     if(page.w<=0 || page.h<=0 || static_cast<uint64_t>(page.w)*page.h>pdf_text_coverage::kMaxPixels)
         return fail(L"Display fixture dimensions exceed the probe budget.");
     HDC dc=CreateCompatibleDC(nullptr);void* bits=nullptr;

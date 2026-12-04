@@ -35,6 +35,10 @@ std::wstring CommonOverview(const std::vector<AnnotToolShortcutBinding>& binding
 
 std::wstring TargetLabel(AnnotToolShortcutTargetKind kind,
                          AnnotToolFamily family, ToolMode mode, ShapeDrawMode shapeDrawMode) {
+    if (kind == AnnotToolShortcutTargetKind::ShapeGroup) {
+        return localization::Text(mode == ToolMode::Line
+            ? L"settings.shortcut.target.linear_shapes" : L"settings.shortcut.target.rotatable_shapes");
+    }
     if (kind == AnnotToolShortcutTargetKind::Category) {
         switch (family) {
         case AnnotToolFamily::Select: return localization::Text(L"settings.shortcut.target.category_select");

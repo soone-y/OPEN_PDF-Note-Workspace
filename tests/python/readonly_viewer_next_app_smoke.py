@@ -160,7 +160,7 @@ def main():
     scope.add_argument('--pdf-layout-only', action='store_true',
                        help='Run PDF wheel, layout and tab-position regressions; not the full UI suite.')
     scope.add_argument('--pdf-selection-only', action='store_true',
-                       help='Check visible PDF frame/character selection without using the clipboard.')
+                       help='Check direct PDF character selection without using the clipboard.')
     scope.add_argument('--pdf-grayscale-only', action='store_true',
                        help='Check the formal PDF menu, grayscale pixels, and process-only setting.')
     scope.add_argument('--pdf-rotation-only', action='store_true',
@@ -174,7 +174,7 @@ def main():
     scope.add_argument('--navigation-only', action='store_true',
                        help='Check folder navigation and independent next-startup registrations, including ON with zero targets.')
     args = parser.parse_args()
-    protect_entry_point(interactive=not (args.pdf_rotation_only or args.file_range_only or args.focus_only or args.navigation_only))
+    protect_entry_point(interactive=not (args.pdf_rotation_only or args.pdf_selection_only or args.file_range_only or args.focus_only or args.navigation_only))
     exe = args.exe.resolve(strict=True)
     global WINDOW_CLASS
     WINDOW_CLASS = 'PdfReadonlyViewerWindow' if args.variant == 'standard' else 'PdfReadonlyViewerNextWindow'
@@ -813,8 +813,7 @@ def main():
             def drag(a, b):
                 pack = lambda p: (p[0] & 0xffff) | ((p[1] & 0xffff) << 16)
                 send(panel, 0x0201, 1, pack(a)); send(panel, 0x0200, 1, pack(b)); send(panel, 0x0202, 0, pack(b))
-            drag(point(195, 335), point(390, 375))
-            frame = capture_panel(hwnd, f'selection-{intrinsic}-{turns}-frame.png')
+            unselected = capture_panel(hwnd, f'selection-{intrinsic}-{turns}-unselected.png')
             with fitz.open(fixtures[intrinsic]) as document:
                 chars = [char for block in document[0].get_text('rawdict')['blocks'] if 'lines' in block
                          for line in block['lines'] for span in line['spans'] for char in span['chars']]
@@ -822,11 +821,10 @@ def main():
                 first, last = chars[start]['bbox'], chars[start+3]['bbox']
             drag(point(first[0]+2, (first[1]+first[3])/2), point(last[2]-2, (last[1]+last[3])/2))
             selected = capture_panel(hwnd, f'selection-{intrinsic}-{turns}-text.png')
-            require(selected.tobytes() != frame.tobytes(), 'rotated second-stage character highlight visible')
+            require(selected.tobytes() != unselected.tobytes(), 'rotated direct character highlight visible')
             send(panel, 0x0100, 0x1b)
-            require(capture_panel(hwnd, 'selection-cleared.png').tobytes() == frame.tobytes(),
-                    'first Escape clears only characters in rotated frame')
-            send(panel, 0x0100, 0x1b)
+            require(capture_panel(hwnd, 'selection-cleared.png').tobytes() == unselected.tobytes(),
+                    'one Escape clears the rotated character selection')
 
         def rotation_check(hwnd, intrinsic):
             for turns in range(4):
@@ -1832,8 +1830,7 @@ def main():
         def drag(a, b):
             pack = lambda p: (p[0] & 0xffff) | ((p[1] & 0xffff) << 16)
             send(panel, 0x0201, 1, pack(a)); send(panel, 0x0200, 1, pack(b)); send(panel, 0x0202, 0, pack(b))
-        drag(point(95, 755), point(290, 670))
-        frame = panel_capture(hwnd, panel, 'pdf-selection-frame.png')
+        unselected = panel_capture(hwnd, panel, 'pdf-selection-unselected.png')
         # Points on the B and final A of BETA, obtained independently from the fixture.
         with fitz.open(selection_pdf) as source:
             chars = [char for block in source[0].get_text('rawdict')['blocks'] if 'lines' in block
@@ -1844,12 +1841,10 @@ def main():
         b = point(last[2] - (last[2]-last[0])*0.15, 842-(last[1]+last[3])/2)
         drag(a, b)
         selected = panel_capture(hwnd, panel, 'pdf-selection-characters.png')
-        require(selected != frame, 'second-stage character selection changes the visible highlight')
+        require(selected != unselected, 'direct character selection changes the visible highlight')
         send(panel, 0x0100, 0x1b)
-        require(panel_capture(hwnd, panel, 'pdf-selection-clear-text.png') == frame,
-                'first Escape restores the original frame without removing it')
-        send(panel, 0x0100, 0x1b)
-        require(panel_capture(hwnd, panel, 'pdf-selection-clear-frame.png') != frame, 'second Escape removes the frame')
+        require(panel_capture(hwnd, panel, 'pdf-selection-clear-text.png') == unselected,
+                'one Escape clears the character selection')
     if args.pdf_selection_only: run(selection_pdf, pdf_selection)
     else: run(zoom_pdf, pdf_wheel_zoom)
     if not args.pdf_wheel_zoom_only and not args.pdf_selection_only:

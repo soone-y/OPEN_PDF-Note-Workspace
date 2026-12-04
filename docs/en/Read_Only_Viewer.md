@@ -57,11 +57,13 @@ An open PDF is protected against external editing, deletion, renaming and replac
 
 The main application's `Tools → Find PDF / CLROP candidates` can open a dedicated candidate preview. This read-only, unconfirmed overlay can include mismatched annotations for inspection. It is separate from normal pairing acceptance and saves no viewer settings or pairing information. See [finding PDF candidates](CLROP_Annotation_Format.md#find-pdf-candidates) for the two search modes.
 
-## Select a PDF region and its text
+## Select PDF text and inspect URLs
 
-Drag across the PDF to frame a region. Then drag inside that frame to select text and press `Ctrl+C` to copy it. Dragging beyond the frame never includes text outside it. With no text selected, copying still takes all text in the frame.
+In Select mode, drag directly across PDF text and press `Ctrl+C` to copy the selected characters. There is no preliminary rectangle. Press `Esc` once to clear the selection. Image-only PDFs have no selectable text; OCR is not provided.
 
-`Esc` clears the text selection; press it again to clear the frame. Start a drag outside the frame to define another region. Selection exists only while viewing and does not write to the PDF or annotations.
+In Select or Pan mode, hover over an embedded PDF link to show its URL. Click the same link three times quickly to copy the entire target URL rather than its displayed label. Links attached to text or images are supported. Hovering and clicking never open a browser or contact the target.
+
+PDF copy restrictions apply to both text and URLs. Selection is temporary and never writes to the PDF or annotations. To copy annotation text, click the annotation and press `Ctrl+C`.
 
 While viewing a PDF, choose **View → Grayscale** to switch to grayscale; choose it again to restore color. This display choice resets when the viewer exits and is not saved to the PDF or preferences.
 

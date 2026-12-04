@@ -45,7 +45,11 @@ If protected edits cannot be applied to an original, review the final content in
 
 Even when the application cannot start, you can open the recovery tool directly by running `pdf_note_workspace.exe --recovery` in the application folder and choosing the workspace. It lists every stage in the workspace, including those whose original is not found. The application cannot start while the recovery tool runs, and the recovery tool asks you to exit the application while it runs. Conflicts and unreadable data use the same screen. Saving a readable portion requires explicit confirmation when some content could not be recovered.
 
-For PDFs, drag an annotation group from a failed file into the original group to append it. Existing annotations remain. Check the finished PDF in the center and the type/page lists; individual annotations are not edited here. If the target is wrong, choose a PDF and check the annotation overlay before saving. For notes, edit the final text while consulting read-only source versions.
+Choose a target on the left of the recovery window, then browse the recorded times. Select an annotation or note version to inspect its type, page or text below the tree. Switching targets protects the candidate you were editing.
+
+- For a **PDF**, drag an annotation or group from the left onto the PDF in the center, or choose **Add selected**. Recovered annotations keep their recorded pages and positions. To enter new text, choose **Add text box** and select a position on the PDF. To change the underlying PDF, choose **Choose target PDF** and review the result.
+- For a **note**, drag a version into the editor or choose **Insert source text** to add it at the caret. You can also type directly in the center.
+- In **Recovery actions** at the lower right, mark the selected version or annotation **Resolved** or **Needs review**. Choose **Unreviewed** to clear a label. Labels record review progress. Use the save commands to apply changes to the document.
 
 The review screen returns to the recovery tool list when you choose **Save and finish** or **Keep for later and finish**. The window close button offers save, defer, or continue. Deferring protects the candidate for resumption without updating the original. Failed saves or protection leave the screen open. **Save as a new file and finish** can rescue work when the original destination is missing; existing files are never overwritten by this action.
 

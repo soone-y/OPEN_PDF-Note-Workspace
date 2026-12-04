@@ -3,7 +3,6 @@
 #include "core/empty_note_file.h"
 #include "note/note_file_policy.h"
 
-enum class EmptyClroDeleteResult { Deleted, NeedsSave, NotEligible, Failed };
 
 static bool IsEmptyClroNoteEligibleForDeletion(const std::filesystem::path& path) {
     return !path.empty() && note::NoteFileExtension(path) == L".clro" &&
@@ -53,8 +52,8 @@ static bool ShowPdfListContextMenu(HWND list, LPARAM lParam) {
         : std::filesystem::path(g_currentSessionPath);
     if (hierarchyRoot.empty() || !IsPathUnderRoot(selectedPath, hierarchyRoot))
         hierarchyRoot = selectedPath.parent_path();
-    const std::wstring label = FilenameOrPath(selectedPath);
-    const std::wstring hierarchyLabel = FilenameOrPath(hierarchyRoot);
+    const std::wstring label = workspace_display::FilenameOrPath(selectedPath);
+    const std::wstring hierarchyLabel = workspace_display::FilenameOrPath(hierarchyRoot);
     const bool canShowHierarchy = !hierarchyRoot.empty();
     const bool officeFile = !isNoteList && IsOfficeFileListPath(file.path);
     const bool canRename = isNoteList || (!officeFile && file.isPdf);

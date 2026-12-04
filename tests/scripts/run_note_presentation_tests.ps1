@@ -30,6 +30,7 @@ $cppArgs = @(
     "-Isrc",
     $src,
     "src/note/note_presentation.cpp",
+    "src/note/note_visible_text.cpp",
     "-o",
     $exe
 )

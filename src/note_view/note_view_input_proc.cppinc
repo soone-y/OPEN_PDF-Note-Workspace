@@ -367,9 +367,7 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             // A ticket left after synchronous native dispatch was not
             // accepted by EN_CHANGE. Never leave a no-op Backspace ticket
             // available for an unrelated later notification or save.
-            if (g_expectedNoteTextEdit.active && g_expectedNoteTextEdit.hEdit == window) {
-                g_expectedNoteTextEdit = {};
-            }
+            g_noteUndo.DiscardExpectedEdit(window);
             if (!FinalRenderRouteEnabled(window) ||
                 (FinalFrameCanUseCustomPaint(window) && (!refreshNavigation ||
                  GetViewContext(window).finalRenderState.frame() != initialFrame))) return;
@@ -745,7 +743,7 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (wParam == L'\n' && !g_noteImeComposing) {
             return 0;
         }
-        if (g_noteSearchHitActive) {
+        if (g_noteFind.CurrentHit()) {
             ClearSearchHitHighlight(false);
         }
         if (!g_noteImeComposing && TryHandleNoteAutoPairBracket(hWnd, static_cast<wchar_t>(wParam))) {
@@ -907,7 +905,7 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             g_noteSuppressNextAutoBulletEnterChar = true;
             return 0;
         }
-        if (g_noteSearchHitActive) {
+        if (g_noteFind.CurrentHit()) {
             if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN ||
                 wParam == VK_HOME || wParam == VK_END || wParam == VK_PRIOR || wParam == VK_NEXT ||
                 wParam == VK_DELETE) {
@@ -959,9 +957,9 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             }
             if (wParam == VK_F3 && !ctrlDown && !altDown) {
-                if (g_noteLastSearchPattern.empty()) {
+                if (g_noteFind.LastPattern().empty()) {
                     (void)BeginNoteSearchFromInsertMode(hWnd, shiftDown);
-                } else if (!JumpToNoteSearchResult(GetParent(hWnd), g_noteLastSearchPattern,
+                } else if (!JumpToNoteSearchResult(GetParent(hWnd), g_noteFind.LastPattern(),
                                                    !shiftDown, false, true)) {
                     ShowSoftNotice(GetParent(hWnd),
                                    localization::Text(L"note.input_proc.ded3b61668bf"),
@@ -1001,15 +999,15 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (!g_noteNormalMode) {
             WPARAM navKey = 0;
             wchar_t suppressedChar = 0;
-            if (ResolveCtrlInsertNavKey(hWnd, wParam, &navKey, &suppressedChar)) {
+            if (note_view::ResolveCtrlInsertNavKey(hWnd, wParam, &navKey, &suppressedChar)) {
                 g_pendingCtrlInsertNavChar = suppressedChar;
                 if (g_noteImeComposing) {
-                    ForwardImeNavigationKey(hWnd, navKey);
+                    note_view::ForwardImeNavigationKey(hWnd, navKey);
                     return 0;
                 }
                 InvalidateRect(hWnd, nullptr, FALSE);
                 if (MoveNoteCaretInFinalVerticalLayout(hWnd, navKey, lParam, shiftDown)) return 0;
-                MoveEditCaretForInsertNav(hWnd, navKey);
+                note_view::MoveEditCaretForInsertNav(hWnd, navKey);
                 return 0;
             }
         }
@@ -1440,7 +1438,7 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     preview_trace::Append(L"NoteClipboard", L"operation=paste clipboard=empty");
                     return 0;
                 }
-                const size_t normalizedLen = NormalizeTextForNoteIndexing(*clip).size();
+                const size_t normalizedLen = note::NormalizeNoteIndexingText(*clip).size();
                 const DWORD insertedLen = static_cast<DWORD>(
                     std::min<size_t>(normalizedLen,
                                      static_cast<size_t>(std::numeric_limits<DWORD>::max() - start)));
@@ -1567,7 +1565,7 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_LBUTTONDOWN: {
         g_ignoreNextLeftKeyUntilTick = 0;
         MaybeReleaseNoteChangeSuppression(hWnd);
-        if (g_noteSearchHitActive) {
+        if (g_noteFind.CurrentHit()) {
             ClearSearchHitHighlight(false);
         }
         if (HandleNoteLineSelectionMouseDown(hWnd, lParam)) {
@@ -1597,7 +1595,7 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 editorIdx = pointerHit.editor_index.has_value()
                     ? pointerHit.editor_index
                     : MapCanonicalNoteOffsetToEditorTransportForInput(hWnd, *idx);
-            } else if (!FinalRenderRouteEnabled(hWnd) && IsRichEditControl(hWnd)) {
+            } else if (!FinalRenderRouteEnabled(hWnd) && note_view::IsRichEditControl(hWnd)) {
                 POINTL pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 LRESULT res = SendMessageW(hWnd, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&pt));
                 if (res >= 0) {
@@ -2113,6 +2111,7 @@ LRESULT CALLBACK NoteEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
     case WM_NCDESTROY:
         g_noteVisualAssistMarginByHwnd.erase(hWnd);
+        ForgetNoteUndoHistoryForWindow(hWnd);
         ForgetNoteViewState(hWnd);
         forgetViewContextAfterDefault = true;
         break;

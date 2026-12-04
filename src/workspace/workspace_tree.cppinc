@@ -33,7 +33,7 @@ void LoadLectures() {
     }
 
     std::unordered_set<std::wstring> seenCanon;
-    seenCanon.reserve(g_tempExternalLectures.size() + 128);
+    seenCanon.reserve(temp_external_lectures::Current().size() + 128);
 
     auto addLectureItem = [&](const std::wstring& path, const std::wstring& displayName) {
         if (path.empty()) return;
@@ -43,15 +43,15 @@ void LoadLectures() {
     };
 
     std::vector<std::wstring> externalLecturePaths;
-    externalLecturePaths.reserve(g_tempExternalLectures.size());
+    externalLecturePaths.reserve(temp_external_lectures::Current().size());
 
     // Add temporary external lectures first (top of list).
-    if (!g_tempExternalLectures.empty()) {
+    if (!temp_external_lectures::Current().empty()) {
         std::vector<TempExternalLecture> kept;
-        kept.reserve(g_tempExternalLectures.size());
+        kept.reserve(temp_external_lectures::Current().size());
         bool tempChanged = false;
         HWND owner = g_hLectureList ? GetParent(g_hLectureList) : nullptr;
-        for (const auto& item : g_tempExternalLectures) {
+        for (const auto& item : temp_external_lectures::Current()) {
             if (item.path.empty()) {
                 tempChanged = true;
                 continue;
@@ -96,15 +96,15 @@ void LoadLectures() {
                 tempChanged = true;
             }
         }
-        if (kept.size() != g_tempExternalLectures.size()) tempChanged = true;
-        g_tempExternalLectures.swap(kept);
+        if (kept.size() != temp_external_lectures::Current().size()) tempChanged = true;
+        temp_external_lectures::Publish(std::move(kept));
         if (tempChanged) {
             PersistTempExternalLecturesToSetup();
         }
     }
 
     std::vector<std::filesystem::path> identityRoots;
-    for (const auto& lecture : g_tempExternalLectures) identityRoots.emplace_back(lecture.path);
+    for (const auto& lecture : temp_external_lectures::Current()) identityRoots.emplace_back(lecture.path);
     note::SetRuntimeNoteIdentityExternalRoots(identityRoots);
 
     std::vector<std::pair<std::wstring, std::wstring>> lectures;
@@ -176,7 +176,7 @@ void LoadLectures() {
     for (size_t index = 0; index < orderedLecturePaths.size(); ++index) {
         addLectureItem(orderedLecturePaths[index], labels[index]);
     }
-    SetListWide(g_hLectureList);
+    ui::UpdateListBoxHorizontalExtent(g_hLectureList);
     int curIdx = CurrentLectureIndex();
     ui::RememberOpenListIndex(g_hLectureList, curIdx);
     if (curIdx >= 0) SendMessageW(g_hLectureList, LB_SETCURSEL, curIdx, 0);
@@ -193,7 +193,7 @@ void RefreshRegisteredExternalLectures(const std::vector<std::wstring>& previous
     std::vector<std::wstring> paths;
     std::unordered_set<std::wstring> seen;
     std::vector<std::filesystem::path> roots;
-    for (const auto& item : g_tempExternalLectures) {
+    for (const auto& item : temp_external_lectures::Current()) {
         roots.emplace_back(item.path);
         if (seen.insert(item.path).second) paths.push_back(item.path);
     }
@@ -213,7 +213,7 @@ void RefreshRegisteredExternalLectures(const std::vector<std::wstring>& previous
     ui::RememberOpenListIndex(g_hLectureList, selected);
     if (selected >= 0) SendMessageW(g_hLectureList, LB_SETCURSEL, selected, 0);
     note::SetRuntimeNoteIdentityExternalRoots(roots);
-    SetListWide(g_hLectureList);
+    ui::UpdateListBoxHorizontalExtent(g_hLectureList);
     RefreshLectureOrderWindow();
 }
 
@@ -312,7 +312,7 @@ void LoadSessions(const std::wstring& lecturePath) {
         SendMessageW(g_hSessionList, LB_ADDSTRING, 0,
                      reinterpret_cast<LPARAM>(name.c_str()));
     }
-    SetListWide(g_hSessionList);
+    ui::UpdateListBoxHorizontalExtent(g_hSessionList);
     int curIdx = CurrentSessionIndex();
     ui::RememberOpenListIndex(g_hSessionList, curIdx);
     if (curIdx >= 0) SendMessageW(g_hSessionList, LB_SETCURSEL, curIdx, 0);
@@ -394,7 +394,7 @@ void LoadFiles(const SessionEntry& session, std::wstring& preferredPdf, std::wst
         std::optional<std::filesystem::file_time_type> latestTime;
         for (const auto& f : files) {
             std::filesystem::path p(f.path);
-            auto t = TryLastWriteTime(p);
+            auto t = workspace::TryLastWriteTime(p);
             if (!t) continue;
             if (latestPath.empty() || *t > *latestTime) {
                 latestPath = f.path;
@@ -450,8 +450,8 @@ void LoadFiles(const SessionEntry& session, std::wstring& preferredPdf, std::wst
         SendMessageW(g_hNoteList, LB_ADDSTRING, 0,
                      reinterpret_cast<LPARAM>(name.c_str()));
     }
-    SetListWide(g_hPdfList);
-    SetListWide(g_hNoteList);
+    ui::UpdateListBoxHorizontalExtent(g_hPdfList);
+    ui::UpdateListBoxHorizontalExtent(g_hNoteList);
     int pdfIdx = CurrentPdfIndex();
     ui::RememberOpenListIndex(g_hPdfList, pdfIdx);
     if (pdfIdx >= 0) SendMessageW(g_hPdfList, LB_SETCURSEL, pdfIdx, 0);
@@ -583,9 +583,7 @@ void OnWorkspaceLoaded(HWND hWnd) {
     std::wstring identityError;
     if (!note::ConfigureRuntimeNoteIdentityStore(std::filesystem::path(g_workspaceRoot), &identityError))
         ShowSoftNotice(hWnd, localization::Text(L"ui.layout.a1495b07a2ac"), SoftNoticeKind::Warning);
-    g_lastNoteBySession.clear();
-    g_lastPdfBySession.clear();
-    g_lastStartupTargetSaved.clear();
+    ClearStartupLastOpenCache();
     LoadSessionLastOpenMap();
     ResetSessionAndFiles();
     LoadLectures();

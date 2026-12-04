@@ -16,7 +16,6 @@ import uuid
 import argparse
 import json
 import re
-from datetime import datetime
 from pathlib import Path
 
 
@@ -149,6 +148,10 @@ def run_git(*args: str) -> str | None:
 
 
 RELEASE_TAG_PATTERN = "v[0-9]*"
+PRESENTATION_SOURCES = (
+    "site/github/scripts/build_public_site.py",
+    "site/github/scripts/render_human_docs.py",
+)
 
 
 def release_version_for_commit(commit: str, version_source: str) -> dict[str, str]:
@@ -177,9 +180,8 @@ def collect_page_updates(markdown_sources: dict[str, Path], version_source: str,
                          current_version: str) -> dict[str, dict[str, str]]:
     """Map each staged Markdown page to the date and release of its source's last change.
 
-    Only sources whose content changed get a new date. The release comes from
-    release_version_for_commit. A source with uncommitted changes is dated now
-    and given the current version as "at".
+    Source dates and shared presentation dates are separate commit dates.
+    Uncommitted inputs are explicitly undated, never dated by build time.
     """
     updates: dict[str, dict[str, str]] = {}
     versions: dict[str, dict[str, str]] = {}
@@ -187,6 +189,17 @@ def collect_page_updates(markdown_sources: dict[str, Path], version_source: str,
         # A shallow clone would date every page by its newest commit.
         print("Public-site build: full git history unavailable; page update lines omitted", file=sys.stderr)
         return {}
+    presentation: dict[str, str] = {}
+    presentation_dirty = run_git("status", "--porcelain", "--", *PRESENTATION_SOURCES)
+    if presentation_dirty is None:
+        print("Public-site build: git status unavailable; page update lines omitted", file=sys.stderr)
+        return {}
+    if presentation_dirty.strip():
+        presentation["presentation_state"] = "uncommitted"
+    else:
+        presentation_stamp = run_git("log", "-1", "--format=%cI", "--", *PRESENTATION_SOURCES)
+        if presentation_stamp and presentation_stamp.strip():
+            presentation["presentation_datetime"] = presentation_stamp.strip()
     for staged, source in sorted(markdown_sources.items()):
         repo_relative = source.relative_to(REPO_ROOT).as_posix()
         dirty = run_git("status", "--porcelain", "--", repo_relative)
@@ -195,9 +208,9 @@ def collect_page_updates(markdown_sources: dict[str, Path], version_source: str,
             return {}
         if dirty.strip():
             updates[staged] = {
-                "datetime": datetime.now().astimezone().isoformat(timespec="minutes"),
+                "state": "uncommitted",
                 "version": current_version,
-                "version_kind": "at",
+                **presentation,
             }
             continue
         log = run_git("log", "-1", "--format=%H%x09%cI", "--", repo_relative)
@@ -206,7 +219,7 @@ def collect_page_updates(markdown_sources: dict[str, Path], version_source: str,
         commit, committed_at = log.strip().split("\t", 1)
         if commit not in versions:
             versions[commit] = release_version_for_commit(commit, version_source)
-        updates[staged] = {"datetime": committed_at, **versions[commit]}
+        updates[staged] = {"datetime": committed_at, **versions[commit], **presentation}
     return updates
 
 

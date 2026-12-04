@@ -3,6 +3,7 @@
 #include "ui/toolbar_scroll.h"
 
 #include "core/app_core.h"
+#include "ui/annot_tool_presentation.h"
 #include "core/preview_trace.h"
 #include "bridge/view_bridge.h"
 
@@ -123,7 +124,7 @@ static void RedrawLayoutRegion(HWND hWnd, const RECT* dirtyRect) {
 }
 
 static void RedrawChangedLayout(HWND hWnd, const LayoutApplyResult& result,
-                                const std::vector<HWND>& changedControls) {
+                                const std::vector<HWND>& changedControls, LayoutPass pass) {
     // Keep existing child pixels until their new contents are painted. Broad
     // child-tree erasure makes text disappear between erase and child paint.
     RedrawWindow(hWnd, result.hasRootDirtyRect ? &result.rootDirtyRect : nullptr, nullptr,
@@ -136,13 +137,16 @@ static void RedrawChangedLayout(HWND hWnd, const LayoutApplyResult& result,
         RedrawWindow(g_hPdfToolbar, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
+    const bool deferShortcutPaint = pass == LayoutPass::Live && result.shortcutPanelBoundsChanged;
     for (const HWND control : changedControls) {
         if (redrawToolbar && (control == g_hPdfToolbar || GetParent(control) == g_hPdfToolbar)) continue;
-        // The owner-drawn annotation list paints its rows. The listbox must
-        // erase the client area below them after a move or resize.
+        // Keep erasure for the native annotation-list fallback. Buffered
+        // painting handles both the empty area and the rows in one pass.
         const UINT erase = control == g_hAnnotList ? RDW_ERASE : RDW_NOERASE;
-        RedrawWindow(control, nullptr, nullptr,
-                     RDW_INVALIDATE | erase | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        // Let the message loop coalesce dirty regions for the input assist.
+        // During live layout all its moves are already in place when it paints.
+        const UINT updateNow = deferShortcutPaint && IsShortcutControl(control) ? 0 : RDW_UPDATENOW;
+        RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | erase | RDW_FRAME | RDW_ALLCHILDREN | updateNow);
     }
 }
 
@@ -1031,7 +1035,7 @@ LayoutApplyResult ApplyLayout(HWND hWnd, LayoutPass pass) {
     EnsureInactiveCachedNoteEditWindowsParked();
     UpdateLayoutDependentViews(result, pass);
     if (result.anyBoundsChanged || result.anyVisibilityChanged) {
-        RedrawChangedLayout(hWnd, result, changedControls);
+        RedrawChangedLayout(hWnd, result, changedControls, pass);
     }
 
     // Bottom-left area currently contains only shortcut buttons, so we don't need a container window.

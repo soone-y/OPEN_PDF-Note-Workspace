@@ -21,7 +21,7 @@ try {
     $process = Start-Process -FilePath $exe -WorkingDirectory $output -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $output 'test.log') -RedirectStandardError (Join-Path $output 'errors.log')
     $ownedHandle = $process.Handle
-    if (-not $process.WaitForExit(45000)) {
+    if (-not $process.WaitForExit(90000)) {
         $process.Kill(); $process.WaitForExit()
         throw 'Document source protection test timed out; only its owned process was stopped.'
     }

@@ -2,6 +2,10 @@
 // Public API for the workspace tree (lecture / session / file lists).
 #pragma once
 
+#include "app/startup_last_open_store.h"
+#include "workspace/session_last_open_store.h"
+#include "workspace/directory_labels.h"
+#include "workspace/file_labels.h"
 #include "workspace/session_order.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -63,25 +67,11 @@ int CurrentNoteIndex();
 
 // Session file management
 void AutoOpenSingleSessionFiles(HWND hWnd);
-[[nodiscard]] bool SaveStartupLastOpenTarget();
-void LoadSessionLastOpenMap();
 void ApplySessionAutoOpenPreference(const struct SessionEntry& session,
                                     std::wstring& preferredPdf,
                                     std::wstring& preferredNote);
 bool RecoverPendingFileOperationTransactionsForSession(
     HWND owner, const std::filesystem::path& sessionRoot);
-
-// Display labels
-[[nodiscard]] std::vector<std::wstring> LectureDisplayLabelsForPaths(const std::vector<std::wstring>& paths);
-[[nodiscard]] std::vector<std::wstring> SessionDisplayLabelsForEntries(const std::vector<struct SessionEntry>& sessions,
-                                                       const std::wstring& lecturePath);
-[[nodiscard]] std::vector<std::wstring> FileDisplayLabelsForPaths(const std::vector<struct FileEntry>& files);
-std::wstring DirectFilesSessionLabel();
-std::wstring LectureDisplayLabelForPath(const std::wstring& lecturePath,
-                                        const std::vector<std::wstring>& allPaths);
-std::wstring SessionDisplayLabelForEntry(const struct SessionEntry& session,
-                                         const std::vector<struct SessionEntry>& sessions,
-                                         const std::wstring& lecturePath);
 
 // Sort / rank
 LectureSortMode ParseLectureSortMode(const std::wstring& mode);
@@ -91,16 +81,5 @@ std::filesystem::path LectureLastOpenFilePath();
 std::unordered_map<std::wstring, long long> LoadLectureOpenTimes(
     const std::filesystem::path& path);
 
-// Filesystem helpers
-std::optional<std::filesystem::file_time_type> TryLastWriteTime(
-    const std::filesystem::path& p);
-
-// File display labels (also used by main.cpp / workspace_actions)
-std::wstring FileDisplayLabelForPath(const std::wstring& filePath,
-                                     const std::vector<struct FileEntry>& files);
-
 // Globals accessed by workspace_tree.cpp (defined in main.cpp)
 extern const wchar_t kLectureSettingsDirName[];
-extern std::unordered_map<std::wstring, std::wstring> g_lastNoteBySession;
-extern std::unordered_map<std::wstring, std::wstring> g_lastPdfBySession;
-extern std::wstring g_lastStartupTargetSaved;

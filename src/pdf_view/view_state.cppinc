@@ -1,18 +1,9 @@
-struct PdfViewRestorePoint {
-    std::wstring path;
-    int pageIndex = 0;
-    double xPt = 0.0;
-    double yPt = 0.0;
-    std::wstring flowMode;
-    double scale = 0.0; // Optional in older position records; zero means unknown.
-    std::vector<int> pageRotations; // Additional clockwise quarter turns, before fit/anchor restoration.
-};
 
-static std::optional<PdfViewRestorePoint> g_pendingPdfRestore;
-static bool g_usePdfOpeningPreference = true;
-static bool g_restorePdfOpeningAnchor = true;
+std::optional<PdfViewRestorePoint> g_pendingPdfRestore;
+bool g_usePdfOpeningPreference = true;
+bool g_restorePdfOpeningAnchor = true;
 
-static std::filesystem::path LastPdfViewFilePath() {
+std::filesystem::path LastPdfViewFilePath() {
     if (g_workspaceRoot.empty()) return {};
     return workspace_layout::Recent(std::filesystem::path(g_workspaceRoot)) / L"pdf_view_positions.txt";
 }
@@ -35,11 +26,21 @@ static std::wstring NormalizePathKey(const std::filesystem::path& p) {
 #include "core/preview_trace.h"
 #include "core/workspace_relocation.h"
 
-void UpdateScrollDirectionMenuChecks(); // settings.cpp; avoid settings.h from pdf_view TU
 
-static std::unordered_map<std::wstring, PdfViewRestorePoint> LoadPdfViewRecordMap(bool* complete = nullptr) try {
+using PdfViewRecordMap = std::unordered_map<std::wstring, PdfViewRestorePoint>;
+
+[[nodiscard]] static double RestorablePdfViewScale(double scale) {
+    return std::isfinite(scale) && scale >= kMinScale && scale <= kMaxScale ? scale : 0.0;
+}
+
+[[nodiscard]] static std::wstring StoredPdfViewFlow(const PdfViewRestorePoint& record) {
+    return record.flowMode.empty() ? NormalizeFlowModeString(g_config.pdfFlowMode) : record.flowMode;
+}
+
+static PdfViewRecordMap LoadPdfViewRecordMap(bool* complete = nullptr) try {
+    open_work::Record(open_work::Kind::PdfViewRecordMapRead);
     if (complete) *complete = false;
-    std::unordered_map<std::wstring, PdfViewRestorePoint> out;
+    PdfViewRecordMap out;
     auto path = LastPdfViewFilePath();
     if (path.empty()) return out;
     std::error_code ec;
@@ -95,8 +96,7 @@ static std::unordered_map<std::wstring, PdfViewRestorePoint> LoadPdfViewRecordMa
         if (!flow.empty()) {
             rec.flowMode = UTF8ToWide(flow);
             double scale = 0.0;
-            if ((iss >> scale) && std::isfinite(scale) && scale >= kMinScale && scale <= kMaxScale)
-                rec.scale = scale;
+            if (iss >> scale) rec.scale = RestorablePdfViewScale(scale);
             if (iss.fail() && !iss.eof()) { valid = false; continue; }
             if (!iss.fail()) {
                 std::string rotations;
@@ -117,7 +117,7 @@ static std::unordered_map<std::wstring, PdfViewRestorePoint> LoadPdfViewRecordMa
     return {};
 }
 
-static bool WritePdfViewRecordMap(const std::unordered_map<std::wstring, PdfViewRestorePoint>& entries) try {
+static bool WritePdfViewRecordMap(const PdfViewRecordMap& entries) try {
     auto path = LastPdfViewFilePath();
     if (path.empty()) return false;
     std::error_code ec;
@@ -134,7 +134,7 @@ static bool WritePdfViewRecordMap(const std::unordered_map<std::wstring, PdfView
     std::ostringstream oss;
     for (const auto& kv : ordered) {
         const auto& rec = kv.second;
-        std::wstring flow = rec.flowMode.empty() ? NormalizeFlowModeString(g_config.pdfFlowMode) : rec.flowMode;
+        const std::wstring flow = StoredPdfViewFlow(rec);
         oss << std::quoted(WideToUTF8(workspace_relocation::ToRecordPath(
                    std::filesystem::path(kv.first), std::filesystem::path(g_workspaceRoot))))
             << "\t" << rec.pageIndex << "\t"
@@ -157,18 +157,23 @@ static bool WritePdfViewRecordMap(const std::unordered_map<std::wstring, PdfView
     return false;
 }
 
-static bool ReadPdfViewRecordForPath(const std::wstring& path, PdfViewRestorePoint& out) {
+[[nodiscard]] static bool FindPdfViewRecord(const PdfViewRecordMap& entries,
+                                            const std::wstring& key, PdfViewRestorePoint& out) {
     out = {};
-    std::wstring key = NormalizePathKey(std::filesystem::path(path));
-    if (key.empty()) return false;
-    auto entries = LoadPdfViewRecordMap();
     auto it = entries.find(key);
     if (it == entries.end()) return false;
     out = it->second;
     return true;
 }
 
-static bool BuildCurrentPdfViewRecord(PdfViewRestorePoint& out) {
+bool ReadPdfViewRecordForPath(const std::wstring& path, PdfViewRestorePoint& out) {
+    out = {};
+    const std::wstring key = NormalizePathKey(std::filesystem::path(path));
+    if (key.empty()) return false;
+    return FindPdfViewRecord(LoadPdfViewRecordMap(), key, out);
+}
+
+bool BuildCurrentPdfViewRecord(PdfViewRestorePoint& out) {
     out = {};
     if (g_pdf.kind != DocKind::Pdf || g_pdf.pages.empty() || g_pdf.pages.size() != g_pdf.pageRects.size() ||
         g_pdf.pages.size() != static_cast<size_t>(g_pdf.pageCount)) return false;
@@ -229,7 +234,7 @@ static bool BuildCurrentPdfViewRecord(PdfViewRestorePoint& out) {
     return true;
 }
 
-static bool ApplyPdfViewAnchor(HWND pdfWnd, int pageIndex, double xPt, double yPt) {
+bool ApplyPdfViewAnchor(HWND pdfWnd, int pageIndex, double xPt, double yPt) {
     if (!pdfWnd) return false;
     if (g_pdf.pages.empty() || g_pdf.pageRects.empty()) return false;
     pageIndex = std::clamp(pageIndex, 0, static_cast<int>(g_pdf.pages.size()) - 1);
@@ -274,20 +279,42 @@ static bool ApplyPdfViewAnchor(HWND pdfWnd, int pageIndex, double xPt, double yP
     return true;
 }
 
-static void QueuePendingPdfRestoreForPath(const std::wstring& path, bool useOpeningPreference = true) {
+bool HasPendingPdfRestore() {
+    return g_pendingPdfRestore.has_value();
+}
+
+void ClearPendingPdfRestore() {
+    g_pendingPdfRestore.reset();
+}
+
+static void QueuePdfRestore(const std::wstring& path, bool useOpeningPreference,
+                            const PdfViewRecordMap* savedRecords) {
     g_pendingPdfRestore.reset();
     g_usePdfOpeningPreference = useOpeningPreference;
     g_restorePdfOpeningAnchor = !(useOpeningPreference &&
         (g_config.pdfOpenViewMode == L"width" || g_config.pdfOpenViewMode == L"page"));
     PdfViewRestorePoint record;
-    if (!ReadPdfViewRecordForPath(path, record)) return;
+    const std::wstring key = NormalizePathKey(std::filesystem::path(path));
+    if (key.empty()) return;
+    if (savedRecords && std::filesystem::path(key).is_absolute()) {
+        if (!FindPdfViewRecord(*savedRecords, key, record)) return;
+        // Legacy records may have gained the current flow when we wrote them.
+        record.flowMode = StoredPdfViewFlow(record);
+        record.scale = RestorablePdfViewScale(record.scale);
+    } else if (!FindPdfViewRecord(LoadPdfViewRecordMap(), key, record)) {
+        return;
+    }
     if (record.path.empty()) return;
-    g_pendingPdfRestore = record;
+    g_pendingPdfRestore = std::move(record);
+}
+
+void QueuePendingPdfRestoreForPath(const std::wstring& path, bool useOpeningPreference) {
+    QueuePdfRestore(path, useOpeningPreference, nullptr);
 }
 
 // Metadata is applied before BuildPageCaches, so both fit modes and saved
 // scale/position restoration see the final rotated page geometry.
-static void RestorePendingPdfPageRotations() {
+void RestorePendingPdfPageRotations() {
     const auto pageCount = static_cast<size_t>(std::max(0, g_pdf.pageCount));
     g_pdf.savedPageRotations.assign(pageCount, 0);
     if (g_pendingPdfRestore && NormalizePathKey(g_pdf.path) == NormalizePathKey(g_pendingPdfRestore->path)) {
@@ -297,7 +324,7 @@ static void RestorePendingPdfPageRotations() {
     g_pdf.pageViewRotations = g_pdf.savedPageRotations;
 }
 
-static bool ApplyPendingPdfRestore(HWND pdfWnd) {
+bool ApplyPendingPdfRestore(HWND pdfWnd) {
     if (!g_pendingPdfRestore) return false;
     if (!g_restorePdfOpeningAnchor) { g_pendingPdfRestore.reset(); return false; }
     if (!pdfWnd) {
@@ -338,7 +365,8 @@ static bool ApplyPendingPdfRestore(HWND pdfWnd) {
     return true;
 }
 
-[[nodiscard]] static bool TrySaveLastPdfViewInfo(const std::vector<int>& savedTurns) {
+[[nodiscard]] static bool TrySavePdfViewInfo(const std::vector<int>& savedTurns,
+                                            PdfViewRecordMap* savedRecords) {
     const ULONGLONG startTick = preview_trace::TickNow();
     SaveOperationGuard guard;
     PdfViewRestorePoint record;
@@ -371,11 +399,24 @@ static bool ApplyPendingPdfRestore(HWND pdfWnd) {
         L"SaveLastPdfViewInfo",
         L"end saved=" + std::to_wstring(saved ? 1 : 0) + L" path=" + record.path +
         L" elapsed_ms=" + preview_trace::ElapsedMs(startTick));
+    if (saved && savedRecords) *savedRecords = std::move(entries);
     return saved;
+}
+
+bool TrySaveLastPdfViewInfo(const std::vector<int>& savedTurns) {
+    return TrySavePdfViewInfo(savedTurns, nullptr);
 }
 
 void SaveLastPdfViewInfo() {
     (void)TrySaveLastPdfViewInfo(g_pdf.savedPageRotations);
+}
+
+void SaveLastPdfViewInfoAndQueueRestore(const std::wstring& path, bool useOpeningPreference) {
+    PdfViewRecordMap savedRecords;
+    // Reuse only a committed record map, and only for this switch. A failed or
+    // skipped save still restores from the file through the normal read path.
+    const bool saved = TrySavePdfViewInfo(g_pdf.savedPageRotations, &savedRecords);
+    QueuePdfRestore(path, useOpeningPreference, saved ? &savedRecords : nullptr);
 }
 
 bool MovePdfViewInfoPath(const std::wstring& oldPath, const std::wstring& newPath) {
@@ -406,7 +447,7 @@ void ClearLastPdfViewInfo() {
     std::filesystem::remove(path, ec);
 }
 
-static SelectionStyleMode GetSelectionStyleMode() {
+SelectionStyleMode GetSelectionStyleMode() {
     std::wstring style = g_config.selectionStyle;
     std::transform(style.begin(), style.end(), style.begin(), ::towlower);
     if (style == L"theme" || style == L"themed" || style == L"tone") return SelectionStyleMode::Theme;
@@ -414,15 +455,13 @@ static SelectionStyleMode GetSelectionStyleMode() {
     return SelectionStyleMode::Windows;
 }
 
-static COLORREF SelectionFillColor() {
+COLORREF SelectionFillColor() {
     return (GetSelectionStyleMode() == SelectionStyleMode::Theme)
         ? g_theme.selectionBg
         : kPdfSelectionColor;
 }
 // NOTE: Timer IDs must be unique per HWND to avoid collisions in PdfViewProc.
 // Keep this in sync with the PdfViewProc timer registry in core/constants.h.
-static constexpr UINT_PTR kZoomTimerId = 0x2005;
-static constexpr UINT_PTR kPdfBitmapRetentionTimerId = 0x2004;
 static_assert(AllUniqueValues(std::array<UINT_PTR, 6>{
     kScrollTimerId,
     kPdfVirtualRenderTimerId,
@@ -431,24 +470,16 @@ static_assert(AllUniqueValues(std::array<UINT_PTR, 6>{
     kZoomTimerId,
     kAutoScrollTimerId,
 }));
-static constexpr int kZoomTimerIntervalMs = 24; // debounce heavy rerender after direct zoom feedback
-static bool g_zoomAnimating = false;
-static double g_zoomTargetScale = 1.0;
-struct ZoomAnchor {
-    bool valid = false;
-    int pageIndex = -1;
-    double xPt = 0.0;
-    double yPt = 0.0;
-    POINT focusClient{};
-};
-static ZoomAnchor g_zoomAnchor{};
+bool g_zoomAnimating = false;
+double g_zoomTargetScale = 1.0;
+ZoomAnchor g_zoomAnchor{};
 
-static double NormalizeZoomScaleValue(double scale) {
+double NormalizeZoomScaleValue(double scale) {
     if (!std::isfinite(scale) || scale <= 0.0) return 1.0;
     return std::clamp(scale, kMinScale, kMaxScale);
 }
 
-static double ZoomInputBaseScale() {
+double ZoomInputBaseScale() {
     double base = g_zoomAnimating ? g_zoomTargetScale : g_pdf.scale;
     if (!std::isfinite(base) || base <= 0.0) {
         base = (g_pdf.scale > 0.0) ? g_pdf.scale : 1.0;
@@ -456,7 +487,7 @@ static double ZoomInputBaseScale() {
     return NormalizeZoomScaleValue(base);
 }
 
-static void StopPdfZoomAnimation(HWND pdfWnd) {
+void StopPdfZoomAnimation(HWND pdfWnd) {
     g_zoomAnimating = false;
     if (pdfWnd) {
         KillTimer(pdfWnd, kZoomTimerId);
@@ -466,24 +497,24 @@ static void StopPdfZoomAnimation(HWND pdfWnd) {
 static constexpr double kPanAxisAngleDeg = 6.0;
 static constexpr int kPanAxisLockDeadPx = 3;
 
-static inline int PtToLayoutPx(double pt) {
+int PtToLayoutPx(double pt) {
     return static_cast<int>(std::lround(pt * kTextBoxLayoutDpi / 72.0));
 }
 
-static inline double LayoutPxToPt(int px) {
+double LayoutPxToPt(int px) {
     return static_cast<double>(px) * 72.0 / kTextBoxLayoutDpi;
 }
 
-static inline double LayoutToClientScale() {
+double LayoutToClientScale() {
     const double scale = (g_pdf.scale > 0.0) ? g_pdf.scale : 1.0;
     return (kDpi * scale) / kTextBoxLayoutDpi;
 }
 
-static inline int LayoutPadPx() {
+int LayoutPadPx() {
     return std::max(1, static_cast<int>(std::lround(kTextPadPx * kTextBoxLayoutDpi / kDpi)));
 }
 
-static double ComputePdfRenderScale(double displayScale) {
+double ComputePdfRenderScale(double displayScale) {
     if (displayScale <= 0.0) return 1.0;
     double renderScale = displayScale;
     if (displayScale < 1.0) {
@@ -494,12 +525,12 @@ static double ComputePdfRenderScale(double displayScale) {
     return renderScale;
 }
 
-static bool g_pendingInitialFitWidth = false;
-static double g_pendingInitialFitWidthPt = 0.0;
-static bool g_pendingInitialFitHeight = false;
-static double g_pendingInitialFitHeightPt = 0.0;
+bool g_pendingInitialFitWidth = false;
+double g_pendingInitialFitWidthPt = 0.0;
+bool g_pendingInitialFitHeight = false;
+double g_pendingInitialFitHeightPt = 0.0;
 
-static std::optional<double> CalcFitWidthScale(HWND pdfWnd, double pageWidthPt) {
+std::optional<double> CalcFitWidthScale(HWND pdfWnd, double pageWidthPt) {
     if (!pdfWnd) return std::nullopt;
     if (pageWidthPt <= 0.0) return std::nullopt;
 
@@ -519,7 +550,7 @@ static std::optional<double> CalcFitWidthScale(HWND pdfWnd, double pageWidthPt) 
     return std::clamp(scale, kMinScale, kMaxScale);
 }
 
-static std::optional<double> CalcFitHeightScale(HWND pdfWnd, double pageHeightPt) {
+std::optional<double> CalcFitHeightScale(HWND pdfWnd, double pageHeightPt) {
     if (!pdfWnd) return std::nullopt;
     if (pageHeightPt <= 0.0) return std::nullopt;
 
@@ -544,7 +575,7 @@ static int ClampPageIndex(int index) {
     return std::clamp(index, 0, static_cast<int>(g_pdf.pages.size()) - 1);
 }
 
-static double MaxPageWidthPtAround(int centerIndex, int radius = 1) {
+double MaxPageWidthPtAround(int centerIndex, int radius) {
     if (g_pdf.pages.empty()) return 0.0;
     centerIndex = ClampPageIndex(centerIndex);
     int start = std::max(0, centerIndex - radius);
@@ -556,7 +587,7 @@ static double MaxPageWidthPtAround(int centerIndex, int radius = 1) {
     return maxW;
 }
 
-static double MaxPageHeightPtAround(int centerIndex, int radius = 1) {
+double MaxPageHeightPtAround(int centerIndex, int radius) {
     if (g_pdf.pages.empty()) return 0.0;
     centerIndex = ClampPageIndex(centerIndex);
     int start = std::max(0, centerIndex - radius);
@@ -568,12 +599,12 @@ static double MaxPageHeightPtAround(int centerIndex, int radius = 1) {
     return maxH;
 }
 
-static double PrimaryPageScrollAmount(int viewH, int viewW) {
+double PrimaryPageScrollAmount(int viewH, int viewW) {
     int primarySpan = FlowIsVertical(CurrentFlowMode()) ? viewH : viewW;
     return static_cast<double>(std::max(0, primarySpan)) * 0.9;
 }
 
-static void AddPrimaryScroll(double delta, int viewH, int viewW) {
+void AddPrimaryScroll(double delta, int viewH, int viewW) {
     if (FlowIsVertical(CurrentFlowMode())) {
         g_pdf.scrollY += delta;
     } else {
@@ -582,7 +613,7 @@ static void AddPrimaryScroll(double delta, int viewH, int viewW) {
     ClampPdfScroll(viewH, viewW);
 }
 
-static void UpdatePendingFitSizeFromPages() {
+void UpdatePendingFitSizeFromPages() {
     if (g_pdf.pages.empty()) return;
     int centerIndex = 0;
     if (g_pendingInitialFitWidth) {
@@ -595,7 +626,7 @@ static void UpdatePendingFitSizeFromPages() {
     }
 }
 
-static int MeasureTextLineHeightPx(double fontPt, const std::wstring& fontName, double scale) {
+int MeasureTextLineHeightPx(double fontPt, const std::wstring& fontName, double scale) {
     if (scale <= 0.0) scale = 1.0;
     if (!g_hPdfView) return 0;
     HDC hdc = GetDC(g_hPdfView);
@@ -617,18 +648,13 @@ static int MeasureTextLineHeightPx(double fontPt, const std::wstring& fontName, 
     return ok ? static_cast<int>(tm.tmHeight) : 0;
 }
 
-struct AdaptiveTextPreset {
-    double fontPt = 14.0;
-    double widthPt = kDefaultTextWidthPt;
-    double heightPt = kDefaultTextHeightPt;
-};
 
 static double ResolveTextToolBaseFontPt(double preferredPt) {
     constexpr double kFallbackTextFontPt = 14.0;
     return (preferredPt > 0.0) ? preferredPt : kFallbackTextFontPt;
 }
 
-static AdaptiveTextPreset ComputeAdaptiveTextPresetForPage(int pageIndex, double preferredBasePt) {
+AdaptiveTextPreset ComputeAdaptiveTextPresetForPage(int pageIndex, double preferredBasePt) {
     AdaptiveTextPreset preset;
     const double baseFontPt = ResolveTextToolBaseFontPt(preferredBasePt);
     preset.fontPt = baseFontPt;
@@ -661,17 +687,17 @@ static AdaptiveTextPreset ComputeAdaptiveTextPresetForPage(int pageIndex, double
     return preset;
 }
 
-static double ResolveAdaptiveTextFontPtForPage(int pageIndex, double preferredBasePt) {
+double ResolveAdaptiveTextFontPtForPage(int pageIndex, double preferredBasePt) {
     return ComputeAdaptiveTextPresetForPage(pageIndex, preferredBasePt).fontPt;
 }
 
-static int CaretThicknessForLineHeight(int lineHeightClient) {
+int CaretThicknessForLineHeight(int lineHeightClient) {
     int h = std::max(1, lineHeightClient);
     int thickness = (h + 7) / 12;
     return std::clamp(thickness, 1, 5);
 }
 
-static double NewTextBoxTopFromClickY(double clickYpt, double fontPt, const std::wstring& fontName, double scale) {
+double NewTextBoxTopFromClickY(double clickYpt, double fontPt, const std::wstring& fontName, double scale) {
     if (scale <= 0.0) scale = 1.0;
     int lineHeightPx = MeasureTextLineHeightPx(fontPt, fontName, scale);
     if (lineHeightPx <= 0) {
@@ -686,13 +712,8 @@ static double NewTextBoxTopFromClickY(double clickYpt, double fontPt, const std:
     return clickYpt + offsetPt;
 }
 
-struct TextBoxClickPlacement {
-    AdaptiveTextPreset preset;
-    double left = 0.0, top = 0.0;
-    TextWritingMode mode = TextWritingMode::Horizontal;
-};
 
-[[nodiscard]] static TextBoxClickPlacement NewTextBoxPlacement(int pageIndex, double x, double y) {
+[[nodiscard]] TextBoxClickPlacement NewTextBoxPlacement(int pageIndex, double x, double y) {
     TextBoxClickPlacement result;
     result.preset = ComputeAdaptiveTextPresetForPage(pageIndex, g_textFontPt);
     const double scale = g_pdf.scale > 0.0 ? g_pdf.scale : 1.0;
@@ -718,7 +739,7 @@ static double PanAxisAngleTan() {
     return tanValue;
 }
 
-static PanAxisLock DetectPanAxisLock(int dx, int dy) {
+PanAxisLock DetectPanAxisLock(int dx, int dy) {
     double absDx = std::abs(static_cast<double>(dx));
     double absDy = std::abs(static_cast<double>(dy));
     if (absDx < kPanAxisLockDeadPx && absDy < kPanAxisLockDeadPx) {
@@ -785,7 +806,7 @@ static bool TryComputeBgraLayout(UINT width,
     return true;
 }
 
-static bool LoadImagePixelsWic(const std::wstring& path,
+bool LoadImagePixelsWic(const std::wstring& path,
                                std::vector<uint8_t>& pixels,
                                int& outW,
                                int& outH,
@@ -879,7 +900,7 @@ static bool LoadImagePixelsWic(const std::wstring& path,
     return true;
 }
 
-static bool ScaleImagePixelsWic(const uint8_t* src,
+bool ScaleImagePixelsWic(const uint8_t* src,
                                 int srcW,
                                 int srcH,
                                 int srcStride,

@@ -1,6 +1,7 @@
 #pragma once
 #include "diagnostics/write_checks.h"
 #include "core/atomic_write.h"
+#include "core/workspace_write_boundary.h"
 #include <atomic>
 
 namespace write_checks {
@@ -70,6 +71,8 @@ inline bool ObservedWriteBytes(const Root& root,
     const std::filesystem::path& temp, const std::filesystem::path& quarantine,
     std::wstring* error) {
     NormalOperation observation(root, dest);
+    // A write into the workspace never passes through a reparse point inside it.
+    if (!workspace_write_boundary::Allows(std::filesystem::path(root), dest, temp, quarantine, error)) return false;
     const bool ok = atomic_write::AtomicWriteBytes(dest, bytes, size, temp, quarantine, error);
     if (ok) observation.Success();
     return ok;

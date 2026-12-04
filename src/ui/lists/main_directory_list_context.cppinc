@@ -6,33 +6,21 @@ static void PopulateDirectoryHierarchyList(DirectoryHierarchyPopupData& data) {
     for (const auto& item : data.items) {
         SendMessageW(data.hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.text.c_str()));
     }
-    SetListWide(data.hList);
+    ui::UpdateListBoxHorizontalExtent(data.hList);
 }
 
 // Read only the chosen folder. A failed navigation leaves the current page
 // and selection in place, and the parent row never leads outside the root.
 static bool BrowseDirectoryHierarchyFolder(HWND popup, DirectoryHierarchyPopupData& data,
                                            const std::filesystem::path& directory) {
-    const auto root = identity_path_scope::LocalPath(data.root.wstring());
-    const auto target = identity_path_scope::LocalPath(directory.wstring());
-    std::vector<DirectoryHierarchyItem> items;
-    std::vector<bool> ancestors;
-    if (!root || !target || (*target != *root && !identity_path_scope::Below(*target, *root)) ||
-        !identity_path_scope::NoReparseAncestors(*target) ||
-        !AppendDirectoryHierarchyChildren(directory, 1, ancestors, items, false)) {
+    auto items = ReadDirectoryHierarchyFolder(data.root, directory);
+    if (!items) {
         ShowSoftNotice(popup, localization::Text(L"ui.directory_list.folder_read_failed"), SoftNoticeKind::Warning);
         return false;
     }
-    if (items.empty()) {
-        AddDirectoryHierarchyInfo(items, ancestors, localization::Text(L"main.ui.508876dcd97e"));
-    }
-    if (*target != *root) {
-        items.insert(items.begin(), {localization::Text(L"ui.directory_list.parent_folder"),
-                                    directory.parent_path().wstring(), DirectoryHierarchyItemKind::ParentFolder});
-    }
     const auto previous = data.directory.wstring();
     data.directory = directory;
-    data.items = std::move(items);
+    data.items = std::move(*items);
     const auto title = localization::Text(L"ui.directory_list.314dd7223127") +
         DirectoryHierarchyDisplayName(directory);
     data.title = title;

@@ -280,7 +280,7 @@ HMENU BuildMenuBarForState(const MainMenuStateSnapshot& menuState) {
 
     const std::wstring initialStatusText = BuildStatusDisplayText();
     AppendMenuW(bar, MF_STRING | MF_DISABLED | MFT_RIGHTJUSTIFY, ID_STATUS_DISPLAY, initialStatusText.c_str());
-    if (g_config.ownerDrawUi) ApplyMenuOwnerDraw(bar, true);
+    if (g_config.ownerDrawUi) ApplyMenuOwnerDraw(bar);
     UpdateBottomPaneMenuChecks();
     UpdateScrollDirectionMenuChecks();
     UpdatePdfSinglePageModeMenuCheck();

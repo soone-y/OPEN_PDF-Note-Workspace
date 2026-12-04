@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateSet("ja", "en")][string]$Locale = "ja", [ValidateRange(30, 300)][int]$TimeoutSeconds = 120)
+param([ValidateSet("ja", "en")][string]$Locale = "ja", [ValidateRange(30, 600)][int]$TimeoutSeconds = 240)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'app_test_desktop.ps1')

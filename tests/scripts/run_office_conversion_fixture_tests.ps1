@@ -2,7 +2,7 @@
 param(
     [string]$SampleDir = "tests\fixtures\office_conversion",
     [string]$Soffice = "third_party\libreoffice\custom_runtime\instdir\program\soffice.com",
-    [int]$TimeoutSec = 180,
+    [int]$TimeoutSec = 360,
     [switch]$Keep
 )
 

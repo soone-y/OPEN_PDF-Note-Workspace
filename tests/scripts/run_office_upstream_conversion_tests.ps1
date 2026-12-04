@@ -4,7 +4,7 @@ param(
     [string]$Soffice = "third_party\libreoffice\custom_runtime\instdir\program\soffice.com",
     [string]$BaselineSoffice = "",
     [string]$OutputDir = "",
-    [int]$TimeoutSec = 180,
+    [int]$TimeoutSec = 360,
     [string]$Group = "",
     [string[]]$Sample = @(),
     [switch]$Acceptance,

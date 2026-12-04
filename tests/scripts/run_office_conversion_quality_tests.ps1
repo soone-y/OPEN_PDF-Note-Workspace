@@ -3,7 +3,7 @@ param(
     [string]$InputDir = ".local\修正版_変換検証ファイル一式",
     [string]$Soffice = "third_party\libreoffice\custom_runtime\instdir\program\soffice.com",
     [string]$OutputDir = "",
-    [int]$TimeoutSec = 180,
+    [int]$TimeoutSec = 360,
     [int]$Dpi = 144,
     [int]$PixelThreshold = 8,
     [switch]$PreserveHostHome

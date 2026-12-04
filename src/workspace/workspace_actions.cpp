@@ -1,4 +1,6 @@
 #include "ui/core/main_window_api.h"
+#include "workspace/temp_external_lectures.h"
+#include "ui/office_conversion_progress.h"
 #include "workspace/workspace_config_io.h"
 #include "core/app_core.h"
 #include "core/workspace_layout.h"
@@ -8,12 +10,14 @@
 #include "core/ui_notify.h"
 #include "ui/dialogs/pending_write_retry.h"
 #include "core/atomic_write.h"
+#include "core/windows_command_line.h"
 #include "bridge/view_bridge.h"
 #include <fpdfview.h>
 #include <fpdf_save.h>
 #include <fpdf_edit.h>
 #include "app/main_escape_backup.h"
 #include "workspace/workspace_actions.h"
+#include "workspace/session_file_organization.h"
 #include "workspace/workspace_tree.h"
 #include "workspace/temp_path_worker.h"
 #include "workspace/workspace_write_lock.h"
@@ -378,7 +382,7 @@ std::unique_ptr<TempPathAddition> s_tempPathAddition;
         job->owner = owner;
         job->workspace = input.workspace;
         job->classes = input.classes;
-        job->before = g_tempExternalLectures;
+        job->before = temp_external_lectures::Current();
         job->savedBefore = std::move(savedBefore);
         job->completion = std::move(completion);
         job->worker = std::make_unique<temp_paths::Worker>(std::move(input),
@@ -428,7 +432,7 @@ static void RememberTempExternalSaveFailure(
     attempt.retryable = retryable;
     attempt.retryAsync = [workspace, beforePaths, desiredPaths, savedBefore](TempPathCompletion complete) {
         if (g_workspaceRoot != workspace ||
-            TempExternalPaths(g_tempExternalLectures) != beforePaths ||
+            TempExternalPaths(temp_external_lectures::Current()) != beforePaths ||
             LoadSetupTempExternalLectureDirs() != savedBefore) {
             complete(pending_write_retry::Result::Conflict, localization::Text(L"write_retry.target_changed"));
             return;
@@ -466,7 +470,7 @@ void PollTempPathAddition(HWND owner) {
     auto& active = *s_tempPathAddition;
     const bool changed = active.workspace != g_workspaceRoot ||
         active.classes != WorkspaceClassesPath(g_workspaceRoot, g_config).wstring() ||
-        TempExternalPaths(active.before) != TempExternalPaths(g_tempExternalLectures);
+        TempExternalPaths(active.before) != TempExternalPaths(temp_external_lectures::Current());
     if (changed) active.worker->Cancel();
     if (!active.worker->ready()) return;
     auto job = std::move(s_tempPathAddition);
@@ -489,7 +493,7 @@ void PollTempPathAddition(HWND owner) {
             entries.reserve(result.desired.size());
             for (const auto& path : result.desired) entries.push_back({path});
             if (PersistSetupTempExternalLectureDirs(result.desired, &result.error)) {
-                g_tempExternalLectures = std::move(entries);
+                temp_external_lectures::Publish(std::move(entries));
                 // A completion only updates the folder rows. It must not rescan all
                 // roots or reset the active PDF, note, annotation list or selection.
                 struct RestoreSelectionNotifications {
@@ -533,7 +537,7 @@ void AddTempExternalLectures(HWND owner, const std::vector<std::wstring>& lectur
     temp_paths::Input input;
     input.workspace = g_workspaceRoot;
     input.classes = WorkspaceClassesPath(g_workspaceRoot, g_config).wstring();
-    input.before = TempExternalPaths(g_tempExternalLectures);
+    input.before = TempExternalPaths(temp_external_lectures::Current());
     input.listed = g_lectures;
     input.requested = lectureDirs;
     if (!StartTempPathAddition(owner, std::move(input), LoadSetupTempExternalLectureDirs()))
@@ -772,11 +776,11 @@ bool SessionFilesUseRootDirectory() {
 }
 
 std::filesystem::path NoteDirectoryForSession(const std::filesystem::path& sessionRoot) {
-    return SessionFilesUseRootDirectory() ? sessionRoot : sessionRoot / L"note";
+    return session_files::NoteDirectory(sessionRoot, SessionFilesUseRootDirectory());
 }
 
 std::filesystem::path PdfDirectoryForSession(const std::filesystem::path& sessionRoot) {
-    return SessionFilesUseRootDirectory() ? sessionRoot : sessionRoot / L"pdf";
+    return session_files::PdfDirectory(sessionRoot, SessionFilesUseRootDirectory());
 }
 
 std::optional<std::filesystem::path> PromptBlankPdfPath(HWND owner,
@@ -2052,29 +2056,6 @@ ImportOneResult ImportPreparedFileToDestination(HWND hWnd,
     return ImportOneResult::Imported;
 }
 
-std::wstring QuoteWindowsCommandLineArg(const std::wstring& arg) {
-    std::wstring out = L"\"";
-    size_t slashCount = 0;
-    for (wchar_t ch : arg) {
-        if (ch == L'\\') {
-            ++slashCount;
-            continue;
-        }
-        if (ch == L'"') {
-            out.append(slashCount * 2 + 1, L'\\');
-            out.push_back(ch);
-            slashCount = 0;
-            continue;
-        }
-        out.append(slashCount, L'\\');
-        slashCount = 0;
-        out.push_back(ch);
-    }
-    out.append(slashCount * 2, L'\\');
-    out.push_back(L'"');
-    return out;
-}
-
 bool ValidateLibreOfficeCommandLineBudget(const std::wstring& command,
                                          const std::filesystem::path& soffice,
                                          std::wstring* outErr) {
@@ -2468,7 +2449,7 @@ void PumpOfficeConversionWaitMessages() {
             PostQuitMessage(static_cast<int>(msg.wParam));
             break;
         }
-        HWND progressWindow = s_officeConversionProgress.window;
+        HWND progressWindow = GetOfficeConversionProgressWindow();
         const bool isProgressMessage =
             progressWindow &&
             (msg.hwnd == progressWindow || (msg.hwnd && IsChild(progressWindow, msg.hwnd)));
@@ -3067,7 +3048,10 @@ struct OfficeBackgroundJob {
     OfficeConversionWorkerControl control;
     std::filesystem::path source, sessionRoot, tempRoot, tempDir, generatedPdf;
     std::wstring failure;
-    bool canceled = false, workerFailed = false, injectFailure = false;
+    bool canceled = false, workerFailed = false;
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
+    bool injectFailure = false;
+#endif
     std::atomic_bool done{false};
     std::thread worker;
     ~OfficeBackgroundJob() { if (worker.joinable()) worker.join(); }
@@ -3085,13 +3069,25 @@ constexpr size_t kMaxParallelOfficeConversions = 2;
 static bool s_officeSecurityCheckNoticeShown = false;
 static bool s_officeCompletionInProgress = false; // UI reentrancy guard across import dialogs
 // Opt-in isolated automation only; worker input is captured in each job.
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 struct OfficeWorkerProbe { bool enabled = false, failLaunch = false, failWork = false; ImportBatchStats result; size_t completed = 0; };
 static OfficeWorkerProbe s_officeWorkerProbe;
+#endif
+
+static bool IsOfficeWorkerProbeEnabled() {
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
+    return s_officeWorkerProbe.enabled;
+#else
+    return false;
+#endif
+}
 
 static void RunOfficeBackgroundJob(OfficeBackgroundJob* job) noexcept {
     if (!job) return;
     try {
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
         if (job->injectFailure) throw std::bad_alloc();
+#endif
         if (job->control.cancelRequested.load()) {
             job->canceled = true;
             job->done.store(true, std::memory_order_release);
@@ -3129,7 +3125,9 @@ static void StartMoreOfficeBackgroundJobs() {
         OfficeBackgroundJob* raw = job.get();
         s_officeBackgroundBatch->active.push_back(std::move(job));
         try {
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
             if (s_officeWorkerProbe.enabled && s_officeWorkerProbe.failLaunch) throw std::bad_alloc();
+#endif
             raw->worker = std::thread(RunOfficeBackgroundJob, raw);
         } catch (...) {
             raw->workerFailed = true;
@@ -3154,15 +3152,17 @@ static bool StartOfficeBackgroundBatch(HWND hWnd, const std::filesystem::path& s
     for (const auto& source : sources) {
         auto job = std::make_unique<OfficeBackgroundJob>(); job->source = source; job->sessionRoot = sessionRoot;
         job->tempRoot = office::work_paths::Root(std::filesystem::path(g_workspaceRoot));
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
         job->injectFailure = s_officeWorkerProbe.enabled && s_officeWorkerProbe.failWork;
+#endif
         batch->pending.push_back(std::move(job));
     }
     // Install completion polling before launching. No pointer payload, lost
     // message, or allocation at completion can strand an active job.
     if (!hWnd || !SetTimer(hWnd, kOfficeWorkerPollTimerId, 50, nullptr)) return false;
     s_officeBackgroundBatch = std::move(batch);
-    if (!s_officeWorkerProbe.enabled) BeginOfficeConversionProgress(hWnd, sources.size(), sources.front());
-    if (!s_officeWorkerProbe.enabled && !s_officeSecurityCheckNoticeShown) {
+    if (!IsOfficeWorkerProbeEnabled()) BeginOfficeConversionProgress(hWnd, sources.size(), sources.front());
+    if (!IsOfficeWorkerProbeEnabled() && !s_officeSecurityCheckNoticeShown) {
         s_officeSecurityCheckNoticeShown = true;
         ShowSoftNotice(hWnd, localization::Text(L"workspace.actions.office_first_security_check").c_str(),
                        SoftNoticeKind::Info);
@@ -3269,7 +3269,7 @@ void HandleOfficeConversionWorkerCompletion(HWND hWnd, LPARAM payload) {
         }
     } else StartMoreOfficeBackgroundJobs();
     if (batch.completedCount < batch.selectedCount) {
-        if (!s_officeWorkerProbe.enabled) UpdateOfficeConversionProgress(hWnd, batch.completedCount + 1, batch.selectedCount,
+        if (!IsOfficeWorkerProbeEnabled()) UpdateOfficeConversionProgress(hWnd, batch.completedCount + 1, batch.selectedCount,
             !batch.active.empty() ? batch.active.front()->source : std::filesystem::path{});
         // Publish each completed import instead of waiting for the slowest
         // conversion. Do not retain batch references across the UI refresh.
@@ -3280,10 +3280,12 @@ void HandleOfficeConversionWorkerCompletion(HWND hWnd, LPARAM payload) {
     const auto kind = batch.kind; const auto stats = batch.stats; const size_t total = batch.selectedCount;
     KillTimer(hWnd, kOfficeWorkerPollTimerId);
     s_officeBackgroundBatch.reset();
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
     if (s_officeWorkerProbe.enabled) {
         s_officeWorkerProbe.result = stats; s_officeWorkerProbe.completed = total;
         return;
     }
+#endif
     EndOfficeConversionProgress(hWnd);
     if (stats.imported > 0 || stats.skipped > 0) RefreshCurrentSessionFiles();
     if (kind == OfficeBackgroundBatchKind::OpenMissing) ShowOfficeOpenConversionResult(hWnd, stats, total);
@@ -3311,6 +3313,7 @@ void ShutdownOfficeConversionJobs() {
     s_officeBackgroundBatch.reset();
 }
 
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 bool RunOfficeWorkerFaultTests(HWND owner, std::wstring* error) {
     if (!IsUiAutomationEnabled() || !owner || s_officeBackgroundBatch) return false;
     struct Scope {
@@ -3376,6 +3379,7 @@ bool RunOfficeWorkerFaultTests(HWND owner, std::wstring* error) {
     }
     return true;
 }
+#endif
 
 ImportOneResult ImportOfficeFileAsPdfToCurrentSession(HWND hWnd,
                                                              const std::filesystem::path& sessionRoot,
@@ -3389,7 +3393,7 @@ ImportOneResult ImportOfficeFileAsPdfToCurrentSession(HWND hWnd,
         }
     };
 
-    const bool ownsProgress = !s_officeConversionProgress.active;
+    const bool ownsProgress = !IsOfficeConversionProgressActive();
     if (ownsProgress) {
         BeginOfficeConversionProgress(hWnd, 1, src);
     }

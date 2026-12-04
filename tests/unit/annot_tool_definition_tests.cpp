@@ -1,4 +1,7 @@
 #include "core/annot_tool_definition.h"
+#include "core/annot_tool_shortcuts.h"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -160,13 +163,86 @@ void CheckShapes() {
     Check(ShapeDetailForLegacyState(M::Shape, static_cast<K>(999)) == D::Rectangle, "unknown legacy kind");
     Check(ShapeDetailForLegacyState(M::Select, K::Star) == D::Line, "non-shape fallback");
 }
+
+void CheckShortcuts() {
+    AnnotToolShortcutBinding binding;
+    const std::string legacy = "  control + MENU + Shift + f024\t";
+    const std::wstring editor(legacy.begin(), legacy.end());
+    Check(ParseAnnotToolShortcutKey(legacy, binding) && binding.key == editor &&
+          binding.vk == VK_F24 && binding.ctrl && binding.alt && binding.shift, "legacy modifiers and key");
+    AnnotToolShortcutBinding fromEditor;
+    Check(ParseAnnotToolShortcutKeyForUser(editor, fromEditor) &&
+          AnnotToolShortcutChordId(binding) == AnnotToolShortcutChordId(fromEditor),
+          "saved text and editor resolve the same chord");
+    for (const char* key : {"NumPad5", "nPaD_5"}) {
+        Check(ParseAnnotToolShortcutKey(key, binding) &&
+              binding.vk == VK_NUMPAD5 && !binding.ctrl && !binding.alt, "unmodified numpad alias");
+    }
+    Check(ParseAnnotToolShortcutKey("ctrl+ArrowUp", binding) &&
+          IsReservedAnnotToolShortcut(binding) && !IsFixedAnnotToolNavigationShortcut(binding),
+          "reserve color cycling while accepting the legacy arrow alias");
+    Check(ParseAnnotToolShortcutKey("ctrl+alt+left", binding) &&
+          IsReservedAnnotToolShortcut(binding) && IsFixedAnnotToolNavigationShortcut(binding),
+          "reserve fixed tool navigation");
+    for (const char* key : {"", "A", "Shift+A", "Ctrl++A", "Ctrl+A+B", "Ctrl+F25", "nPaD5",
+                           "Ctrl+F99999999999999999999", "Ctrl+\xff"}) {
+        Check(!ParseAnnotToolShortcutKey(key, binding), "reject malformed or unavailable chord");
+    }
+    Check(!ParseAnnotToolShortcutKeyForUser(L"Ctrl+\uFF21", binding), "reject non-ASCII key name");
+    for (const auto& [wide, utf8] : {
+             std::pair{L"NPAD\u00E95", u8"NPAD\u00E95"},
+             std::pair{L"NPAD\u30425", u8"NPAD\u30425"},
+             std::pair{L"Ctrl+NPAD\u30425", u8"Ctrl+NPAD\u30425"}}) {
+        Check(!ParseAnnotToolShortcutKeyForUser(wide, binding), "reject non-ASCII numpad alias in editor");
+        Check(!ParseAnnotToolShortcutKey(utf8, binding), "reject non-ASCII numpad alias on load");
+        binding.key = wide;
+        Check(!NormalizeAnnotToolShortcutBindings({binding}), "reject non-ASCII numpad alias before save");
+    }
+    Check(!ParseAnnotToolShortcutKey("NPAD\xFF" "5", binding), "reject malformed UTF-8 numpad alias");
+
+    const auto defaults = DefaultAnnotToolShortcuts();
+    const auto valid = NormalizeAnnotToolShortcutBindings(defaults);
+    Check(defaults.size() == 34 && valid && valid->size() == defaults.size(), "validate all defaults");
+    for (const auto& [key, mode] : {std::pair{L"Ctrl+8", ToolMode::Line}, {L"Ctrl+9", ToolMode::Shape},
+                                    {L"Numpad8", ToolMode::Line}, {L"Numpad9", ToolMode::Shape}}) {
+        const auto it = std::find_if(defaults.begin(), defaults.end(), [key = key](const auto& candidate) {
+            return candidate.key == key;
+        });
+        Check(it != defaults.end() && it->targetKind == AnnotToolShortcutTargetKind::ShapeGroup &&
+              it->mode == mode, "shape group shortcut default");
+    }
+    const auto empty = NormalizeAnnotToolShortcutBindings({});
+    Check(empty && empty->empty(), "empty list disables all bindings");
+    auto proposed = defaults.front();
+    proposed.key = L"Control+1";
+    proposed.vk = VK_F12;
+    proposed.family = AnnotToolFamily::Eraser;
+    const auto repaired = NormalizeAnnotToolShortcutBindings({proposed});
+    Check(repaired && repaired->front().vk == '1' && repaired->front().family == AnnotToolFamily::Select &&
+          repaired->front().key == proposed.key, "normalize from key text and detail mode");
+    Check(!NormalizeAnnotToolShortcutBindings({proposed, defaults.front()}), "reject equivalent chord aliases");
+    proposed.key = L"Ctrl+S";
+    Check(!NormalizeAnnotToolShortcutBindings({proposed}), "reject reserved chord when saving");
+    proposed.key = L"Ctrl+1";
+    proposed.mode = static_cast<ToolMode>(kToolModeCount);
+    Check(!NormalizeAnnotToolShortcutBindings({proposed}), "reject invalid detail target");
+    proposed.targetKind = AnnotToolShortcutTargetKind::Category;
+    proposed.family = static_cast<AnnotToolFamily>(kAnnotToolFamilyCount);
+    Check(!NormalizeAnnotToolShortcutBindings({proposed}), "reject invalid category target");
+    proposed.targetKind = AnnotToolShortcutTargetKind::ShapeGroup;
+    proposed.mode = ToolMode::Arrow;
+    Check(!NormalizeAnnotToolShortcutBindings({proposed}), "reject a detail as a shape group target");
+}
 }
 
 int main() {
     try {
         CheckTools();
         CheckShapes();
-        std::cout << "PASS annotation tool definitions: " << checks << " checks\n";
+        const int definitionChecks = checks;
+        CheckShortcuts();
+        std::cout << "PASS annotation tool definitions: " << definitionChecks << " checks\n";
+        std::cout << "PASS annotation shortcut rules: " << checks - definitionChecks << " checks\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL check " << checks << ": " << error.what() << '\n';

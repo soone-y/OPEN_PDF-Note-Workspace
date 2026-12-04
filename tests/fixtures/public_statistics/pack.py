@@ -25,7 +25,8 @@ def main():
         (directory / "lo/fixture.txt").write_text("fixture runtime", encoding="utf-8")
     for executable in ("pdf_note_workspace.exe", "readonly_viewer.exe"):
         text = f"format\tpdf-note-build-info-v1\nversion\t1.2.3\nlocale\t{args.locale}\n"
-        if executable == "pdf_note_workspace.exe": text += f"edition\t{args.edition}\n"
+        if executable == "pdf_note_workspace.exe":
+            text += f"edition\t{args.edition}\nui_automation\t0\n"
         for artifact in (executable, "pdfium.dll"):
             text += f"artifact\t{artifact}\t{hashlib.sha256((directory / artifact).read_bytes()).hexdigest()}\n"
         (directory / (executable + ".buildinfo.txt")).write_text(text, encoding="utf-8")

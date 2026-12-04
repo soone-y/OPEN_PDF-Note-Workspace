@@ -17,7 +17,7 @@ if ($LASTEXITCODE -ne 0) { throw "Local path browser tests compilation failed." 
 $process = Start-Process -FilePath $testExe -WorkingDirectory $outputDir -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $outputDir "stdout.log") -RedirectStandardError (Join-Path $outputDir "stderr.log")
 $ownedHandle = $process.Handle
-if (-not $process.WaitForExit(30000)) {
+if (-not $process.WaitForExit(60000)) {
     $process.Kill()
     $process.WaitForExit()
     throw "Local path browser tests timed out; only the owned fixture was stopped."

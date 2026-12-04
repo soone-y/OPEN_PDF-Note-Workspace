@@ -112,7 +112,7 @@ class ApplicationShortcutContractTests(unittest.TestCase):
             self.assertIn(token, reference)
 
     def test_native_policy_cases_are_required_by_the_runner(self):
-        native = read("src/features/automation/annotation_shortcut_tests.cppinc")
+        native = read("src/features/automation/annotation_shortcut_tests.cpp")
         self.assertIn("application_shortcuts::Resolve", native)
         self.assertIn("application_shortcuts::MayRun", native)
         self.assertIn("application_shortcuts:policy_ok cases=26", read("tests/scripts/run_ui_automation_fault_tests.ps1"))

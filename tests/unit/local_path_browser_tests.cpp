@@ -41,11 +41,6 @@ std::wstring ToLowerAscii(std::wstring text) {
     for (auto& ch : text) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
     return text;
 }
-std::wstring TrimWhitespace(const std::wstring& text) {
-    const auto first = text.find_first_not_of(L" \t\r\n");
-    if (first == std::wstring::npos) return {};
-    return text.substr(first, text.find_last_not_of(L" \t\r\n") - first + 1);
-}
 std::filesystem::path ResolveDialogInitialFolder(const std::filesystem::path& path) { return path; }
 static std::filesystem::path testDownloads;
 static std::filesystem::path testDocuments;
@@ -59,7 +54,31 @@ std::wstring Format(std::wstring_view id, const std::vector<std::pair<std::wstri
     return std::wstring(id);
 }
 }
-#include "ui/lists/main_local_path_browser.cppinc"
+// This fixture drives the private dialog state through real Win32 messages.
+#include "ui/lists/local_path_browser.cpp"
+
+using namespace local_path_browser;
+
+static Host TestBrowserHost() {
+    return {
+        g_hInst,
+        g_config.useNativeFileDialogs,
+        ResolveDialogInitialFolder,
+        DialogKnownFolderInitialFolder,
+        MainDialogOwner,
+        PlaceOwnedPopupAtAppTopLeft,
+        ShouldSkipImeMessageInLoop,
+        [] { return g_hThemeWindowBrush; },
+        ApplyThemeToDialog,
+        ThemeCtlColorPanel,
+        DrawThemeButton,
+        [] {
+            g_config.useNativeFileDialogs = true;
+            if (!g_workspaceRoot.empty()) SaveWorkspaceConfig(g_workspaceRoot, g_config);
+        },
+        CopyPathToClipboard
+    };
+}
 
 static int scenario = 0;
 static bool operated = false;
@@ -367,7 +386,7 @@ static void CALLBACK Operate(HWND, UINT, UINT_PTR, DWORD) {
 static SavePathPromptSelection Run(int id, HWND owner, const std::filesystem::path& root) {
     scenario = id; operated = false;
     const UINT_PTR timer = SetTimer(nullptr, kBrowserAutomationTimer, 10, Operate); assert(timer);
-    const auto result = PromptSavePath(owner, L"Browser save test", root, L"default.pdf", L"pdf");
+    const auto result = PromptSavePath(TestBrowserHost(), owner, L"Browser save test", root, L"default.pdf", L"pdf");
     KillTimer(nullptr, timer);
     assert(operated && IsWindowEnabled(owner));
     assert(!FindWindowW(L"LocalPathBrowserDlg", nullptr));
@@ -414,7 +433,7 @@ int wmain() {
     result = Run(4, owner, root);
     assert(result.action == SavePathPromptResult::OpenSystemDialog && result.directory == destination &&
            result.fileName == L"選んだ 出力" && g_config.useNativeFileDialogs && configSaves == 1);
-    result = PromptSavePath(owner, L"Native direct", root, L"direct.pdf", L"pdf");
+    result = PromptSavePath(TestBrowserHost(), owner, L"Native direct", root, L"direct.pdf", L"pdf");
     assert(result.action == SavePathPromptResult::OpenSystemDialog && result.directory == root &&
            result.fileName == L"direct.pdf" && !FindWindowW(L"LocalPathBrowserDlg", nullptr));
     std::ifstream original(root / L"existing.pdf", std::ios::binary);
@@ -426,19 +445,22 @@ int wmain() {
            result.fileName == L"上段の出力.pdf");
     assert(!std::filesystem::exists(result.directory / result.fileName, ec) && !ec);
     assert(Run(16, owner, root).action == SavePathPromptResult::Cancel);
-    const auto longFolder = root / std::wstring(70, L'階') / std::wstring(70, L'層') / L"末尾の保存先";
+    // Force breadcrumb elision while leaving space for a nested worktree path.
+    const auto longFolder = root / std::wstring(45, L'階') / std::wstring(45, L'層') / L"末尾の保存先";
     assert(std::filesystem::create_directories(longFolder, ec) && !ec);
     assert(Run(17, owner, longFolder).action == SavePathPromptResult::Cancel);
     for (const int id : {8, 9, 10}) {
         scenario = id; operated = false;
         const UINT_PTR timer = SetTimer(nullptr, kBrowserAutomationTimer, 10, Operate); assert(timer);
         if (id == 10) {
-            const auto picked = PromptExistingLocalFilesAppFirst(owner, root, L"Existing files test", true, L"Convert");
+            const auto picked = PromptExistingPaths(TestBrowserHost(), owner, root, L"Existing files test",
+                                                    false, true, {}, L"Convert");
             assert(picked.size() == 1 && picked.front() == (root / L"existing.pdf").wstring());
         } else {
-            const auto picked = PromptExistingLocalPath(owner, root, L"Existing path test", id == 9, {},
-                                                        id == 8 ? L"取り込む" : L"Select destination");
-            assert(picked && *picked == (id == 9 ? destination : root / L"existing.pdf").wstring());
+            const auto picked = PromptExistingPaths(TestBrowserHost(), owner, root, L"Existing path test",
+                                                    id == 9, false, {},
+                                                    id == 8 ? L"取り込む" : L"Select destination");
+            assert(picked.size() == 1 && picked.front() == (id == 9 ? destination : root / L"existing.pdf").wstring());
         }
         KillTimer(nullptr, timer);
         assert(operated && IsWindowEnabled(owner));
@@ -447,18 +469,20 @@ int wmain() {
         scenario = id; operated = false;
         const UINT_PTR timer = SetTimer(nullptr, kBrowserAutomationTimer, 10, Operate); assert(timer);
         if (id == 12) {
-            const auto picked = PromptExistingLocalFolders(owner, root, L"Folder suggestions test", true, {});
+            const auto picked = PromptExistingPaths(TestBrowserHost(), owner, root, L"Folder suggestions test",
+                                                    true, true, {}, {});
             assert(picked.size() == 2 && picked[0] == (root / L"授業_候補").wstring() &&
                    picked[1] == (root / L"A_ordinary").wstring());
         } else if (id == 13) {
-            const auto picked = PromptExistingLocalPath(owner, root, L"File suggestions test", false, {}, {});
-            assert(picked && *picked == (root / L"授業_候補" / L"existing.pdf").wstring());
+            const auto picked = PromptExistingPaths(TestBrowserHost(), owner, root, L"File suggestions test",
+                                                    false, false, {}, {});
+            assert(picked.size() == 1 && picked.front() == (root / L"授業_候補" / L"existing.pdf").wstring());
         } else if (id == 14) {
-            assert(PromptLocalPathBrowser(owner, root, L"Browse suggestions test", false, false, true, {}).empty());
+            assert(PromptLocalPathBrowser(TestBrowserHost(), owner, root, L"Browse suggestions test", false, false, true, {}).empty());
         } else {
-            const auto picked = PromptExistingLocalPath(owner, root, L"Current workspace suggestions test", true,
-                                                        root / L"A_ordinary", {});
-            assert(picked && *picked == (root / L"A_ordinary").wstring());
+            const auto picked = PromptExistingPaths(TestBrowserHost(), owner, root, L"Current workspace suggestions test",
+                                                    true, false, root / L"A_ordinary", {});
+            assert(picked.size() == 1 && picked.front() == (root / L"A_ordinary").wstring());
         }
         KillTimer(nullptr, timer);
         assert(operated && IsWindowEnabled(owner));
@@ -468,7 +492,7 @@ int wmain() {
         const auto downloads = testDownloads;
         if (id == 20) testDownloads.clear();
         const UINT_PTR timer = SetTimer(nullptr, kBrowserAutomationTimer, 10, Operate); assert(timer);
-        const auto picked = PromptLocalPathBrowser(owner, root, L"Import tools test", false, true, false,
+        const auto picked = PromptLocalPathBrowser(TestBrowserHost(), owner, root, L"Import tools test", false, true, false,
             root / (id == 18 ? L"授業.txt" : L"existing.pdf"), nullptr, {}, L"Import", true);
         KillTimer(nullptr, timer);
         assert(operated && IsWindowEnabled(owner));

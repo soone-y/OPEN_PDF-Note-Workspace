@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/ui_automation_build.h"
+
 #include <windows.h>
 
 #include <string>

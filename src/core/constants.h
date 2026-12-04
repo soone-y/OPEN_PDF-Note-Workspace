@@ -68,7 +68,7 @@ inline constexpr int    kMinListHeight   = 60;
 //   0x505  kAutoIntegrateTimerId
 //   0x506  kNoteStageSaveTimerId
 //   0x507  kAutoSaveExecuteTimerId
-//   0x508  kSetupJsonExistenceVerifyTimerId (defined in main/main_window_proc.cppinc)
+//   0x508  ui::setup_file_verification::kTimerId (ui/core/setup_file_verification.h)
 //   0x509  kNoteOverlayRefreshTimerId
 //   0x50A  kNoteFullReparseTimerId
 //   0x50C  kProcessShutdownObserveTimerId (main.cpp; only while exit confirmation is pending)

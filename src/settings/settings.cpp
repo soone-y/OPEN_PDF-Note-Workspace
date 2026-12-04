@@ -9,12 +9,15 @@
 #include "ui/color_gradient.h"
 
 #include "core/app_core.h"
+#include "core/line_tool_styles.h"
+#include "theme/theme_calculation.h"
 #include "core/atomic_write.h"
 #include "core/font_list.h"
 #include "core/localization.h"
 #include "core/path_safety.h"
 #include "diagnostics/bounded_log.h"
 #include "diagnostics/artifact_usage.h"
+#include "ui/theme_presentation.h"
 #include "ui/window_corners.h"
 #include <atomic>
 #include <process.h>

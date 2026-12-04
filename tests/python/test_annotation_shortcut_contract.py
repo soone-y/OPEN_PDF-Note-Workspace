@@ -12,10 +12,10 @@ def source(path: str) -> str:
 
 class AnnotationShortcutContractTests(unittest.TestCase):
     def test_ctrl_digits_name_stable_tools_and_zero_selects_eraser(self):
-        core = source("src/core/app_core.cpp")
-        rows = re.findall(r'\{ "Ctrl\+([0-9])", AnnotToolShortcutTargetKind::Detail, '
+        core = source("src/core/annot_tool_shortcuts.cpp")
+        rows = re.findall(r'\{ "Ctrl\+([0-9])", AnnotToolShortcutTargetKind::(Detail|ShapeGroup), '
                           r'AnnotToolFamily::\w+, ToolMode::(\w+) \}', core)
-        self.assertEqual(rows, list(zip("1234567890", (
+        self.assertEqual(rows, list(zip("1234567890", ["Detail"] * 7 + ["ShapeGroup"] * 2 + ["Detail"], (
             "Select", "Pan", "Magnifier", "TextBox", "MarkerText", "MarkerFree",
             "Freehand", "Line", "Shape", "Eraser"))))
         reserved = core.split("bool IsReservedAnnotToolShortcut(", 1)[1].split(
@@ -32,8 +32,11 @@ class AnnotationShortcutContractTests(unittest.TestCase):
         policy = main.split("static bool ToolModeAvailableForCurrentPdfView(", 1)[1].split(
             "static bool ToolModeEnabledForCurrentPdfView", 1)[0]
         self.assertNotIn("AnnotToolModeUiStateFor", policy)
-        for restriction in ("DocKind::Image", "IsSaveTransactionRunning", "IsPdfPreviewReadOnlyActive"):
-            self.assertIn(restriction, policy)
+        self.assertIn("if (g_pdf.kind == DocKind::Image && !ImageViewAllowsPdfTool(mode)) return false;", policy)
+        self.assertIn("if (IsSaveTransactionRunning()) return false;", policy)
+        image_policy = main.split("static bool ImageViewAllowsPdfTool(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("return mode == ToolMode::Select || mode == ToolMode::Pan || mode == ToolMode::Magnifier;",
+                      image_policy)
         self.assertIn("SelectAnnotToolMode(owner, binding.mode, false, false, true)", main)
         self.assertIn("ShouldSuppressAnnotToolShortcutForFocus(msg)", main)
         self.assertIn("if (!ToolModeAvailableForCurrentPdfView(g_toolMode))",
@@ -55,18 +58,28 @@ class AnnotationShortcutContractTests(unittest.TestCase):
 
     def test_persistence_keeps_empty_lists_and_commits_runtime_after_disk(self):
         core = source("src/core/app_core.cpp")
+        store = source("src/workspace/annot_tool_shortcut_store.cpp")
         sync = core.split("void SyncUserToolShortcutsToRuntime()", 1)[1].split(
-            "static const char* AnnotToolUiStateKey", 1)[0]
-        self.assertNotIn("loaded.push_back", sync)
-        self.assertIn("return entries.empty() || !out.empty()", core)
-        replace = core.split("bool ReplaceAnnotToolShortcutBindings(", 1)[1].split(
-            "static double ThemeContrastRatio", 1)[0]
-        self.assertNotIn("if (normalized.empty())", replace)
-        self.assertIn("ParseAnnotToolShortcutKeyForUser(binding.key, parsed)", replace)
-        self.assertIn("IsReservedAnnotToolShortcut(binding)", replace)
-        self.assertLess(replace.index("AtomicWriteUtf8WithWorkspaceDirs"),
-                        replace.index("g_annotToolShortcuts ="))
-        self.assertIn("json.size() > kMaxUserToolShortcutBytes", replace)
+            "bool ReplaceAnnotToolShortcutBindings", 1)[0]
+        self.assertIn("annot_tool_shortcut_store::LoadOrDefault", sync)
+        self.assertIn("return entries.empty() || !out.empty()", store)
+        self.assertIn("if (LoadUserToolShortcuts(path, defaults, loaded)) return loaded;", store)
+        save = store.split("std::optional<std::vector<AnnotToolShortcutBinding>> Save(", 1)[1]
+        self.assertNotIn("if (normalized.empty())", save)
+        write = "if (!workspace_config::AtomicWriteUtf8WithWorkspaceDirs(path, json, root, &err)) return std::nullopt;"
+        self.assertLess(save.index("NormalizeAnnotToolShortcutBindings(bindings)"), save.index(write))
+        self.assertLess(save.index("if (!normalized) return std::nullopt"), save.index(write))
+        self.assertLess(save.index(write), save.index("return normalized;"))
+        self.assertIn("json.size() > kMaxUserToolShortcutBytes", save)
+        replace = core.split("bool ReplaceAnnotToolShortcutBindings(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(replace.index("annot_tool_shortcut_store::Save("),
+                        replace.index("if (!accepted) return false;"))
+        self.assertLess(replace.index("if (!accepted) return false;"),
+                        replace.index("annot_tool_shortcut_runtime::Publish("))
+        # The runtime owner only holds and looks up bindings; it never reads, writes or validates.
+        runtime = source("src/core/annot_tool_shortcut_runtime.cpp")
+        for io in ("filesystem", "AtomicWrite", "ReadFile", "Normalize", "GetKeyState"):
+            self.assertNotIn(io, runtime)
 
     def test_editor_selects_keys_and_validates_drafts_without_replacing_runtime(self):
         editor = source("src/settings/settings_shortcut_editor.cppinc")
@@ -84,7 +97,8 @@ class AnnotationShortcutContractTests(unittest.TestCase):
             self.assertIn(check, validation)
         self.assertNotIn("ReplaceAnnotToolShortcutBindings", validation)
         self.assertEqual(editor.count("ReplaceAnnotToolShortcutBindings("), 1)
-        self.assertIn("!other.alt && !other.shift", editor.split("if (id == kShortcutEditorAdd)", 1)[1])
+        self.assertIn("AnnotToolShortcutChordId(other) == AnnotToolShortcutChordId(binding)",
+                      editor.split("if (id == kShortcutEditorAdd)", 1)[1])
 
     def test_capture_precedes_dialog_and_workspace_actions_and_drains_releases(self):
         editor = source("src/settings/settings_shortcut_editor.cppinc")
@@ -107,9 +121,9 @@ class AnnotationShortcutContractTests(unittest.TestCase):
         model = source("src/settings/shortcut_key_model.h")
         for name in ("digits", "letters", "function", "numpad", "navigation", "symbols"):
             self.assertIn("settings.shortcut.group." + name, model)
-        for vk in set(re.findall(r'outVk = (VK_\w+);', source("src/core/app_core.cpp"))):
+        for vk in set(re.findall(r'outVk = (VK_\w+);', source("src/core/annot_tool_shortcuts.cpp"))):
             self.assertIn(vk, model, f"selector must expose parser key {vk}")
-        probe = source("src/features/automation/annotation_shortcut_tests.cppinc")
+        probe = source("src/features/automation/annotation_shortcut_tests.cpp")
         for check in ("mask < 8", "shortcut_key_model::Find(key.vk) != &key",
                       "ParseAnnotToolShortcutKeyForUser(chord, parsed)", "parsed.vk != key.vk"):
             self.assertIn(check, probe)
@@ -122,7 +136,7 @@ class AnnotationShortcutContractTests(unittest.TestCase):
     def test_native_probe_is_wired_to_both_pdf_and_full_suites(self):
         automation = source("src/features/automation/main_ui_automation.cppinc")
         self.assertEqual(automation.count("RunUiAutomationAnnotationShortcutScenario(owner, outError)"), 2)
-        probe = source("src/features/automation/annotation_shortcut_tests.cppinc")
+        probe = source("src/features/automation/annotation_shortcut_tests.cpp")
         for check in ("AnnotToolUiState::Hidden", "AnnotToolUiState::Disabled", "std::reverse",
                       "DocKind::Image", "ReplaceAnnotToolShortcutBindings({})", "SyncUserToolShortcutsToRuntime()",
                       "FILE_SHARE_READ", "before != after", "Ctrl+S", "duplicates"):

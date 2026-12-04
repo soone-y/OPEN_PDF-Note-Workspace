@@ -243,7 +243,7 @@ static bool HandleNoteShortcutCommand(HWND hWnd, int id, UINT code) {
         std::wstring text = GetNoteEditTextForIndexing(g_hNoteEdit);
 
         size_t rawSelStart = static_cast<size_t>(std::min(selStartRaw, selEndRaw));
-        size_t basePos = NormalizeInsertPosForEditControlText(text, rawSelStart);
+        size_t basePos = note::NormalizeInsertPosForEditControlText(text, rawSelStart);
         basePos = std::min(basePos, text.size());
 
         size_t noteAnchorPos = basePos;
@@ -267,7 +267,7 @@ static bool HandleNoteShortcutCommand(HWND hWnd, int id, UINT code) {
         if (!linkPointAdded) {
             size_t insertPos = basePos;
             if (rawStyleLinkInsert) {
-                if (auto token = FindMarkupTagTokenAtPos(text, insertPos)) {
+                if (auto token = note::FindMarkupTagTokenAtPos(text, insertPos)) {
                     if (token->closing) {
                         insertPos = std::min(text.size(), token->open);
                     } else {
@@ -279,13 +279,13 @@ static bool HandleNoteShortcutCommand(HWND hWnd, int id, UINT code) {
                     }
                 }
             } else {
-                insertPos = NormalizeInsertPosOutsideMarkupTagToken(text, insertPos);
+                insertPos = note::NormalizeInsertPosOutsideMarkupTagToken(text, insertPos);
             }
 
-            insertPos = NormalizeInsertPosForEditControlText(text, insertPos);
+            insertPos = note::NormalizeInsertPosForEditControlText(text, insertPos);
             insertPos = std::min(insertPos, text.size());
 
-            if (IsInsertPosInsideMarkupTagToken(text, insertPos)) {
+            if (note::IsInsertPosInsideMarkupTagToken(text, insertPos)) {
                 if (hWnd) {
                     ShowSoftNotice(hWnd, localization::Text(L"app.command.0bf909f19d78"));
                 }
@@ -294,7 +294,7 @@ static bool HandleNoteShortcutCommand(HWND hWnd, int id, UINT code) {
             }
 
             const bool needPrefixBreak =
-                (insertPos > 0 && !IsLinkTokenBoundaryForInsert(text[insertPos - 1]));
+                (insertPos > 0 && !note::IsLinkTokenBoundaryForInsert(text[insertPos - 1]));
 
             std::wstring snippet = BuildNoteClickLinkSnippet(needPrefixBreak, rawStyleLinkInsert);
             snippet.erase(std::remove(snippet.begin(), snippet.end(), L'\r'), snippet.end());
@@ -372,7 +372,7 @@ static bool AdvanceComboSelection(HWND combo, bool reverse) {
     return true;
 }
 
-static bool ApplyShapeDetailSelection(HWND hWnd, ShapeDetail detail);
+static bool ApplyShapeDetailSelection(HWND hWnd, ShapeDetail detail, bool direct = false);
 static bool CycleShapeToolFamilyOption(HWND hWnd, bool reverse);
 
 static bool CyclePrimaryAnnotOptionForMode(HWND hWnd, ToolMode mode, bool reverse) {
@@ -650,9 +650,9 @@ static bool SelectAnnotToolMode(HWND hWnd, ToolMode mode, bool cycleOption, bool
     return true;
 }
 
-static bool ApplyShapeDetailSelection(HWND hWnd, ShapeDetail detail) {
+static bool ApplyShapeDetailSelection(HWND hWnd, ShapeDetail detail, bool direct) {
     ToolMode nextMode = ToolModeForShapeDetail(detail);
-    if (!ToolModeEnabledForCurrentPdfView(nextMode)) return false;
+    if (!(direct ? ToolModeAvailableForCurrentPdfView(nextMode) : ToolModeEnabledForCurrentPdfView(nextMode))) return false;
     if (g_toolMode == nextMode && g_shapeDetail == detail) return true;
 
     if (!CommitActiveNoteEditBoundary(hWnd)) return false;
@@ -672,6 +672,13 @@ static bool ApplyShapeDetailSelection(HWND hWnd, ShapeDetail detail) {
         SetFocus(g_hPdfView);
     }
     return true;
+}
+
+[[nodiscard]] static bool SelectLastShapeToolInGroup(HWND hWnd, ToolMode group) {
+    const ShapeDetail detail = group == ToolMode::Line
+        ? g_config.lastLinearShapeDetail
+        : ShapeDetailForLegacyState(ToolMode::Shape, g_shapeKind);
+    return ApplyShapeDetailSelection(hWnd, detail, true);
 }
 
 static bool CycleShapeToolFamilyOption(HWND hWnd, bool reverse) {
@@ -931,105 +938,22 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
     case ID_EDIT_REDO:
         ExecuteFocusedUndoRedo(hWnd, false);
         break;
-    case ID_FILE_EXPORT_PDF_QUICK: {
-        if (!CanStartExportCommand(hWnd, id)) break;
-        ExportDialogResult result{};
-        result.kind = ExportDialogKind::PdfAll;
-        // Snapshot only the live document's temporary angles, never persist them in settings.
-        for (size_t page = 0; page < g_pdf.pages.size(); ++page) {
-            file_output::PdfPageSpec spec{static_cast<int>(page), true};
-            spec.rotation = g_config.quickPdfKeepPageRotation ? g_pdf.pages[page].viewRotation : 0;
-            result.pages.push_back(spec);
-        }
-        result.standardTextAnnots = g_config.quickPdfStandardTextAnnots;
-        result.embedEditableData = g_config.quickPdfEmbedEditableData;
-        result.matchPdfPaneTextLayout = g_config.quickPdfMatchPdfPaneTextLayout;
-        result.textColor.mode = static_cast<pdf_annotation_export::TextColorMode>(g_config.quickPdfTextColorMode);
-        result.textColor.background = g_config.quickPdfTextColorBackground;
-        result.pdfScale = static_cast<double>(std::clamp(g_config.quickPdfScalePercent, 13, 800)) / 100.0;
-        ExecuteUnifiedExports(hWnd, {result});
-        break;
-    }
-    case ID_FILE_EXPORT_NOTE_TEXT_QUICK: {
-        if (!CanStartExportCommand(hWnd, id)) break;
-        ExportDialogResult result{};
-        result.kind = ExportDialogKind::NoteText;
-        result.textOptions.mathMode = g_config.quickNoteMathPlaceholder
-                                          ? file_output::MathMode::Placeholder
-                                          : file_output::MathMode::Raw;
-        if (g_config.quickNoteMathPlaceholder) {
-            std::wstring placeholder = TrimWhitespace(g_config.quickNoteMathPlaceholderText);
-            if (placeholder.empty()) placeholder = L"[math]";
-            result.textOptions.mathPlaceholder = WideToUTF8(placeholder);
-        }
-        result.textOptions.markupMode = g_config.quickNoteStripMarkup
-                                            ? file_output::MarkupMode::Simplified
-                                            : file_output::MarkupMode::Raw;
-        result.textOptions.includeCommentLines = g_config.quickNoteIncludeComments;
-        ExecuteUnifiedExports(hWnd, {result});
-        break;
-    }
-    case ID_FILE_EXPORT_NOTE_MARKDOWN_QUICK: {
-        if (!CanStartExportCommand(hWnd, id)) break;
-        ExportDialogResult result{};
-        result.kind = ExportDialogKind::NoteMarkup;
-        result.noteMarkupOptions.format = file_output::NoteMarkupExportOptions::Format::Markdown;
-        result.noteMarkupOptions.mathMode = file_output::NoteMarkupExportOptions::MathMode::Format;
-        result.noteMarkupOptions.includeCommentLines = true;
-        result.noteMarkupOptions.includeTitleHeading = false;
-        result.noteMarkupOptions.shiftHeadingLevels = true;
-        ExecuteUnifiedExports(hWnd, {result});
-        break;
-    }
-    case ID_FILE_EXPORT_NOTE_HTML_QUICK: {
-        if (!CanStartExportCommand(hWnd, id)) break;
-        ExportDialogResult result{};
-        result.kind = ExportDialogKind::NoteMarkup;
-        result.noteMarkupOptions.format = file_output::NoteMarkupExportOptions::Format::Html;
-        result.noteMarkupOptions.mathMode = file_output::NoteMarkupExportOptions::MathMode::Format;
-        result.noteMarkupOptions.includeCommentLines = true;
-        result.noteMarkupOptions.includeTitleHeading = true;
-        result.noteMarkupOptions.shiftHeadingLevels = true;
-        ExecuteUnifiedExports(hWnd, {result});
-        break;
-    }
+    case ID_FILE_EXPORT_PDF_QUICK:
+    case ID_FILE_EXPORT_NOTE_TEXT_QUICK:
+    case ID_FILE_EXPORT_NOTE_MARKDOWN_QUICK:
+    case ID_FILE_EXPORT_NOTE_HTML_QUICK:
     case ID_FILE_EXPORT_PDF:
     case ID_FILE_EXPORT_COMBINED:
     case ID_FILE_EXPORT_PDF_PAGES:
     case ID_FILE_EXPORT_PNG_PAGE:
     case ID_FILE_EXPORT_NOTE_TEXT:
     case ID_FILE_EXPORT_NOTE_MARKUP:
-    case ID_FILE_EXPORT_NOTE_HTML: {
-        if (!CanStartExportCommand(hWnd, id)) break;
-        ExportDialogKind preset = ExportDialogKind::PdfAll;
-        switch (id) {
-        case ID_FILE_EXPORT_PDF_PAGES:
-            preset = ExportDialogKind::PdfPages;
-            break;
-        case ID_FILE_EXPORT_PNG_PAGE:
-            preset = ExportDialogKind::PdfPng;
-            break;
-        case ID_FILE_EXPORT_NOTE_TEXT:
-            preset = ExportDialogKind::NoteText;
-            break;
-        case ID_FILE_EXPORT_NOTE_MARKUP:
-            preset = ExportDialogKind::NoteMarkup;
-            break;
-        case ID_FILE_EXPORT_NOTE_HTML:
-            // Legacy path: start at markup export, default to HTML.
-            preset = ExportDialogKind::NoteMarkup;
-            break;
-        case ID_FILE_EXPORT_PDF:
-        case ID_FILE_EXPORT_COMBINED:
-        default:
-            preset = ExportDialogKind::PdfAll;
-            break;
+    case ID_FILE_EXPORT_NOTE_HTML:
+        if (export_commands::Run(hWnd, id, g_config, g_pdf.pages,
+                                 CurrentLogicalPdfDocument() != nullptr, !g_currentNotePath.empty())) {
+            RefreshMainMenuBar(hWnd);
         }
-        std::vector<ExportDialogResult> dialogResults;
-        if (ShowUnifiedExportDialog(hWnd, preset, dialogResults)) ExecuteUnifiedExports(hWnd, dialogResults);
-        RefreshMainMenuBar(hWnd);
         break;
-    }
     case ID_WRITE_CHECKS:
         ShowWriteChecksDialog(hWnd);
         break;
@@ -1182,9 +1106,7 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
     case ID_TOOLS_PDF_PAIR_CLROP:
         ShowPdfPairFinder(hWnd, id == ID_TOOLS_PDF_PAIR_DIRECTORY
             ? clrop::discovery::Mode::Directory : clrop::discovery::Mode::ForClrop,
-            CurrentPdfDirectory(), [](HWND owner, const std::filesystem::path& pdf, const std::filesystem::path& clrop) {
-                return LaunchReadOnlyViewerWithParams(owner, L"--pair-preview " + QuoteProcessArg(pdf.wstring()) + L" " + QuoteProcessArg(clrop.wstring()));
-            });
+            CurrentPdfDirectory(), LaunchReadOnlyViewerForPair);
         break;
     case ID_OP_LAUNCH_READONLY_VIEWER:
         LaunchReadOnlyViewerEmpty(hWnd);
@@ -1358,8 +1280,8 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
             ShowMainMessageDialog(hWnd, ui.menuResetPdfPosition, err, SoftNoticeKind::Warning);
             break;
         }
-        if (deleteOld && !oldBackups.empty()) {
-            DeleteBackupFiles(oldBackups, backup);
+        if (deleteOld && !oldBackups.empty() && !DeleteBackupFiles(oldBackups, backup)) {
+            ShowMainSoftNotice(hWnd, localization::Text(L"app.command.9631772b0346"), SoftNoticeKind::Warning);
         }
         ClearLastPdfViewInfo();
         RefreshMainMenuBar(hWnd);
@@ -1396,16 +1318,15 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
             ShowMainMessageDialog(hWnd, ui.menuResetLectureLastOpen, err, SoftNoticeKind::Warning);
             break;
         }
-        if (deleteOld && !oldBackups.empty()) {
-            DeleteBackupFiles(oldBackups, backup);
-        }
+        const bool cleaned = !deleteOld || oldBackups.empty() || DeleteBackupFiles(oldBackups, backup);
         s_ignoreLectureSelChange = true;
         LoadLectures();
         s_ignoreLectureSelChange = false;
         RefreshStatusDisplay(hWnd);
         UpdateWindowTitle(hWnd);
         const std::wstring done = localization::Text(L"app.command.42f7324e0ed8");
-        ShowSoftNotice(hWnd, done);
+        if (cleaned) ShowSoftNotice(hWnd, done);
+        else ShowMainSoftNotice(hWnd, localization::Text(L"app.command.9631772b0346"), SoftNoticeKind::Warning);
         RefreshMainMenuBar(hWnd);
         break;
     }
@@ -1442,13 +1363,12 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
             ShowMainMessageDialog(hWnd, ui.menuResetSessionLastOpen, err, SoftNoticeKind::Warning);
             break;
         }
-        if (deleteOld && !oldBackups.empty()) {
-            DeleteBackupFiles(oldBackups, backup);
-        }
+        const bool cleaned = !deleteOld || oldBackups.empty() || DeleteBackupFiles(oldBackups, backup);
         const std::wstring done = localization::Text(g_config.studentMode
             ? L"app.command.history.reset_session_done.student"
             : L"app.command.history.reset_session_done.parent");
-        ShowSoftNotice(hWnd, done);
+        if (cleaned) ShowSoftNotice(hWnd, done);
+        else ShowMainSoftNotice(hWnd, localization::Text(L"app.command.9631772b0346"), SoftNoticeKind::Warning);
         RefreshMainMenuBar(hWnd);
         break;
     }
@@ -1549,9 +1469,7 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
             }
             break;
         }
-        std::error_code rmEc;
-        std::filesystem::remove(selected, rmEc);
-        if (rmEc) {
+        if (!DeleteBackupFiles({selected}, {})) {
             const std::wstring msg = localization::Text(L"app.command.9631772b0346");
             ShowMainMessageDialog(hWnd, title, msg, SoftNoticeKind::Warning);
             break;
@@ -1879,7 +1797,7 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
                 }
             }
         } else if ((id == ID_TOOL_BLEND_NORMAL || id == ID_TOOL_BLEND_MULTIPLY) && code == BN_CLICKED) {
-            if (!ToolbarHasBlendModeOptions(g_toolMode) || IsSaveTransactionRunning() || IsPdfPreviewReadOnlyActive()) return;
+            if (!ToolbarHasBlendModeOptions(g_toolMode) || IsSaveTransactionRunning()) return;
             const bool multiply = id == ID_TOOL_BLEND_MULTIPLY;
             if (g_toolMode == ToolMode::Shape)
                 g_config.newShapeBlendMode = multiply ? AnnotationBlendMode::Multiply : AnnotationBlendMode::Normal;
@@ -1948,7 +1866,7 @@ static void OnCommand(HWND hWnd, int id, UINT code, HWND from) {
                 }
             }
         } else if (id == ID_TOOL_LINE_DASH_STYLE && code == CBN_SELCHANGE) {
-            if (IsSaveTransactionRunning() || IsPdfPreviewReadOnlyActive()) return;
+            if (IsSaveTransactionRunning()) return;
             int sel = static_cast<int>(SendMessageW(g_hComboLineDashStyle, CB_GETCURSEL, 0, 0));
             if (sel >= 0) {
                 LRESULT data = SendMessageW(g_hComboLineDashStyle, CB_GETITEMDATA, sel, 0);

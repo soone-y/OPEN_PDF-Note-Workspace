@@ -370,13 +370,13 @@ static LRESULT CALLBACK BottomMathInputEditProc(HWND hWnd, UINT msg, WPARAM wPar
         g_bottomMathPendingCtrlInsertNavChar = 0;
         WPARAM navKey = 0;
         wchar_t suppressedChar = 0;
-        if (ResolveCtrlInsertNavKey(hWnd, wParam, &navKey, &suppressedChar)) {
+        if (note_view::ResolveCtrlInsertNavKey(hWnd, wParam, &navKey, &suppressedChar)) {
             g_bottomMathPendingCtrlInsertNavChar = suppressedChar;
-            if (IsImeComposingOnEditWindow(hWnd)) {
-                ForwardImeNavigationKey(hWnd, navKey);
+            if (note_view::IsImeComposingOnEditWindow(hWnd)) {
+                note_view::ForwardImeNavigationKey(hWnd, navKey);
                 return 0;
             }
-            MoveEditCaretForInsertNav(hWnd, navKey);
+            note_view::MoveEditCaretForInsertNav(hWnd, navKey);
             return 0;
         }
     }

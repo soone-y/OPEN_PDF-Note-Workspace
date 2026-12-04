@@ -32,7 +32,7 @@ INT_CONSTANT_RE_TEMPLATE = r"\b(?:inline\s+)?constexpr\s+int\s+{name}\s*=\s*(?P<
 
 BASELINE_ALLOWED_THROWING_FS = {
     "src/core/app_core.cpp:if (std::filesystem::exists(setup)) return true;",
-    "src/core/app_core.cpp:if (std::filesystem::exists(wsjson)) {",
+    "src/workspace/setup_json_store.cpp:if (std::filesystem::exists(wsjson)) {",
     "src/core/app_core.cpp:if (!std::filesystem::exists(setup)) {",
     "src/core/app_core.cpp:if (!std::filesystem::exists(setup)) return result;",
     "src/core/app_core.cpp:if (std::filesystem::exists(setup)) {",
@@ -352,12 +352,12 @@ def find_font_combo_display_regressions() -> list[str]:
 
 def find_textbox_position_regressions() -> list[str]:
     errors: list[str] = []
-    path = REPO_ROOT / "src" / "pdf_view" / "navigation.cppinc"
+    path = REPO_ROOT / "src" / "pdf_view" / "view_constants.h"
     text = path.read_text(encoding="utf-8", errors="ignore")
     expected = "static constexpr int kTextClickLeftOffsetPx = 2;"
     if expected not in text:
         errors.append(
-            "src/pdf_view/navigation.cppinc: kTextClickLeftOffsetPx must stay at 2px "
+            "src/pdf_view/view_constants.h: kTextClickLeftOffsetPx must stay at 2px "
             "so new text annotations are not placed too far left of the click point"
         )
     return errors
@@ -535,31 +535,43 @@ def find_debug_resource_monitor_regressions() -> list[str]:
 def find_annotation_shortcut_regressions() -> list[str]:
     errors: list[str] = []
     required_by_file = {
-        "src/core/app_core.cpp": {
+        "src/core/annot_tool_shortcuts.cpp": {
             'token == "UP" || token == "ARROWUP"': "shortcut parser must accept Ctrl+Up for color cycling/config validation",
             'token == "DOWN" || token == "ARROWDOWN"': "shortcut parser must accept Ctrl+Down for color cycling/config validation",
             'token.rfind("NUMPAD", 0) == 0': "shortcut parser must accept numpad keys explicitly",
             "ShortcutKeyAllowsNoModifier": "plain shortcuts must be limited to the approved no-modifier key class",
+            '{ "Numpad7", AnnotToolShortcutTargetKind::Detail, AnnotToolFamily::Pen, ToolMode::Freehand }': "default annotation shortcuts must include standalone numpad tool switching",
+        },
+        "src/workspace/annot_tool_shortcut_store.cpp": {
             "IsFixedAnnotToolNavigationShortcut": "fixed annotation navigation keys must be reserved from user bindings",
+            "chordSeen.insert(AnnotToolShortcutChordId(binding)).second": "shortcut loading must reject duplicate chords",
+        },
+        "src/workspace/workspace_config_json.cpp": {
             "shapeDetail": "canonical Shape detail state must persist",
             "ShapeDetailForLegacyState": "legacy Shape selection must migrate to canonical detail state",
-            '{ "Numpad7", AnnotToolShortcutTargetKind::Detail, AnnotToolFamily::Pen, ToolMode::Freehand }': "default annotation shortcuts must include standalone numpad tool switching",
-            "std::set<UINT> chordSeen": "shortcut loading must reject duplicate chords",
         },
         "src/pdf_view/document_io.cppinc": {
             'ShouldPromptForPdfPassword()': "startup-driven PDF opens must not enter a password dialog loop",
             'password_prompt_suppressed_for_startup_open': "suppressed automatic password opens must leave trace evidence",
             'ShouldPromptForPdfPassword() && reloadPromptCount++ < 3': "startup-driven PDF failures must not open retry dialogs",
         },
-        "src/note_view/note_view_note_ops.cppinc": {
+        "src/note/note_load_candidate.cpp": {
             # Recovery policy from 348090f8: resume this process's stage without
             # a prompt, but ask before adopting a stage from an earlier process.
             'IsNoteStageCreatedDuringCurrentProcess(storageSnapshot.stagePath)': "note recovery must distinguish stages created during the current process",
             'return !ec && writeTime >= g_noteRecoveryProcessStartTime;': "note recovery must classify stage age only after a successful timestamp read",
-            'if (hasCachedEditForTarget || stageCreatedDuringCurrentProcess)': "current-session note edits must resume without a recovery prompt",
+            '{diskOk, stageResolved, stageMatchesDisk, hasCachedEditForTarget, stageCreatedInProcess}': "the note loader must pass cache and stage age to the recovery policy",
+        },
+        "src/note_view/note_view_note_ops.cppinc": {
+            'note::ChooseNoteLoadSourceFromStorage(storageSnapshot, hasCachedEditForTarget)': "the note loader must use the shared stage selection policy",
+            'loadChoice == note::NoteLoadChoice::Stage': "current-session note edits must resume without a recovery prompt",
+            'loadChoice == note::NoteLoadChoice::AskAboutStage': "the note loader must ask only when the recovery policy requires consent",
             'ShowSilentDialog(hWnd, options) == SilentDialogResult::Yes': "adopting an earlier note stage must require explicit confirmation",
             'options.defaultResult = SilentDialogResult::No;': "note recovery must preserve the original by default",
             'ShouldNotifyDocumentOpenLockFailure()': "startup-driven note errors must remain silent",
+        },
+        "src/note/note_load_policy.cpp": {
+            'if (!facts.diskReadable || facts.cachedEditor || facts.stageCreatedInProcess) return NoteLoadChoice::Stage;': "the recovery policy must use the stage without consent when it is the only copy or is from the current session",
         },
         "src/main.cpp": {
             "HandleAnnotColorCycleShortcutInLoop": "main loop must handle Ctrl+Up/Ctrl+Down annotation color cycling",
@@ -596,7 +608,7 @@ def find_annotation_shortcut_regressions() -> list[str]:
 def find_palette_regressions() -> list[str]:
     errors: list[str] = []
     required_by_file = {
-        "src/core/app_core.cpp": {
+        "src/ui/annotation_palette.cpp": {
             "user_palette.json": "palette colors must remain backed by the local user palette file",
             "SaveUserPaletteColorsForSettings": "settings palette save path must remain implemented",
             "ApplyActivePaletteColorStep": "toolbar/PDF color cycling must use the shared runtime palette stepper",
@@ -942,22 +954,37 @@ def find_runtime_safety_regressions() -> list[str]:
         errors.append("src/ui/core/main_window_proc.cppinc: UI automation message must execute its scenarios")
     if "#ifndef NDEBUG" in automation_case or "#ifdef _DEBUG" in automation_case:
         errors.append("src/ui/core/main_window_proc.cppinc: explicitly enabled UI automation must also run in test Release builds")
-    main_text = (REPO_ROOT / "src/main.cpp").read_text(encoding="utf-8", errors="ignore")
+    # The scenarios live in their own translation unit, compiled only into the
+    # UI automation executable. It must not be debug-only, and main.cpp must
+    # not pull the scenario bodies back into the product translation unit.
+    automation_root = "src/features/automation/main_ui_automation.cpp"
     automation_include = '#include "features/automation/main_ui_automation.cppinc"'
-    include_pos = main_text.find(automation_include)
+    try:
+        manifest = json.loads((REPO_ROOT / "scripts/build/build_sources.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        manifest = {}
+        errors.append(f"scripts/build/build_sources.json: cannot verify the UI automation build: {exc}")
+    if automation_root not in manifest.get("UiAutomationSourceFiles", ()):
+        errors.append(f"scripts/build/build_sources.json: {automation_root} must be built into the UI automation executable")
+    if automation_root in manifest.get("BuildSourceFiles", ()):
+        errors.append(f"scripts/build/build_sources.json: {automation_root} must not be part of the product build")
+    automation_path = REPO_ROOT / automation_root
+    automation_text = automation_path.read_text(encoding="utf-8", errors="ignore") if automation_path.exists() else ""
+    include_pos = automation_text.find(automation_include)
     if include_pos < 0:
-        errors.append("src/main.cpp: UI automation implementation must be included in test Release builds")
-    else:
-        guard_window = main_text[max(0, include_pos - 80):include_pos]
-        if "#ifndef NDEBUG" in guard_window or "#ifdef _DEBUG" in guard_window:
-            errors.append("src/main.cpp: UI automation implementation must not be debug-build-only")
+        errors.append(f"{automation_root}: UI automation implementation must be included in test Release builds")
+    elif "#ifndef NDEBUG" in automation_text[:include_pos] or "#ifdef _DEBUG" in automation_text[:include_pos]:
+        errors.append(f"{automation_root}: UI automation implementation must not be debug-build-only")
+    main_text = (REPO_ROOT / "src/main.cpp").read_text(encoding="utf-8", errors="ignore")
+    if automation_include in main_text:
+        errors.append("src/main.cpp: UI automation scenarios must stay in their own translation unit")
     return errors
 
 
 def find_textbox_commit_layout_regressions() -> list[str]:
     errors: list[str] = []
     required_by_file = {
-        "src/pdf_view/navigation.cppinc": {
+        "src/pdf_view/view_constants.h": {
             "kTextBoxGlyphOverhangPadPx = 2": "TextBox measurement must keep a right-edge glyph overhang allowance",
         },
         "src/pdf_view/pdf_view.cpp": {
@@ -989,13 +1016,15 @@ def find_textbox_commit_layout_regressions() -> list[str]:
 def find_annotation_text_quality_regressions() -> list[str]:
     errors: list[str] = []
     required_by_file = {
-        "src/pdf_view/navigation.cppinc": {
+        "src/pdf_view/pdf_view_internal.h": {
+            "kPdfRenderMinScale = 0.75": "PDF page rendering may use its own low-resolution cache policy without lowering annotation text DPI",
+        },
+        "src/pdf_view/view_constants.h": {
             "P3-6: annotation TextBox glyphs are rendered in their own high-DPI raster cache": "TextBox quality intent must stay documented next to the DPI constants",
             "kTextBoxStableRasterDpi = annotation_text::kRasterDpi": "TextBox annotation glyphs must share the reader's high-DPI raster baseline",
             "kTextBoxLayoutDpi = kTextBoxStableRasterDpi": "TextBox layout must use the same stable DPI as the quality raster cache",
             "TextBoxFontHeightPx(double fontPt)": "TextBox font height conversion must be shared by measurement and raster keys",
             "return annotation_text::FontHeight(fontPt);": "TextBox font pixels must share the reader's measured font-height rounding",
-            "kPdfRenderMinScale = 0.75": "PDF page rendering may use its own low-resolution cache policy without lowering annotation text DPI",
         },
         "src/pdf_view/pdf_view.cpp": {
             "BuildTextBoxRaster": "TextBox annotations must have an annotation-owned raster path",
@@ -1093,7 +1122,7 @@ def find_annotation_layer_regressions() -> list[str]:
 
     overlay_path = "src/pdf_view/interaction_overlay.cppinc"
     overlay = (REPO_ROOT / overlay_path).read_text(encoding="utf-8", errors="ignore")
-    draw = re.search(r"static void DrawAnnotations\(HDC hdc, const RECT& client, "
+    draw = re.search(r"(?:static )?void DrawAnnotations\(HDC hdc, const RECT& client, "
                      r"const pdf_magnifier::Transform& paint\)\s*\{(?P<body>.*?)^\}", overlay, re.S | re.M)
     if not draw:
         errors.append(f"{overlay_path}: annotation viewer drawing must stay centralized in DrawAnnotations")
@@ -1343,7 +1372,7 @@ def find_png_export_quality_regressions() -> list[str]:
 def find_slide_crop_export_regressions() -> list[str]:
     errors: list[str] = []
     required_by_file = {
-        "src/file_output/file_output.h": {
+        "src/file_output/pdf_page_spec.h": {
             "struct PdfCropRectPt": "slide crop export must carry an explicit PDF-point crop rectangle",
             "std::optional<PdfCropRectPt> cropPt": "page export specs must preserve optional crop rectangles",
         },
@@ -1353,10 +1382,12 @@ def find_slide_crop_export_regressions() -> list[str]:
             "FPDF_GetPageSizeByIndex(srcDoc, spec.pageIndex": "slide crop export must validate against source page dimensions before writing",
             "FPDFPage_SetMediaBox(page, left, bottom, right, top)": "slide crop export must make the exported page use the crop bounds",
             "FPDFPage_SetCropBox(page, left, bottom, right, top)": "slide crop export must set the visible CropBox",
-            "ExtractPdfCropRectFromPageToken": "page-spec parsing must accept crop rectangles for manual correction/export",
-            "page[left:bottom:right:top]": "invalid crop syntax must fail with a clear local message",
             "IsSamePath(target, CurrentLogicalPdfPath())": "slide crop PDF export must keep rejecting original-path overwrite",
             "atomic_write::AtomicReplaceFile(dest, tmp": "slide crop PDF export must keep atomic destination replacement",
+        },
+        "src/file_output/pdf_page_spec.cpp": {
+            "ExtractPdfCropRectFromPageToken": "page-spec parsing must accept crop rectangles for manual correction/export",
+            "page[left:bottom:right:top]": "invalid crop syntax must fail with a clear local message",
         },
         "src/ui/dialogs/export_dialog.cpp": {
             "1[0:0:360:540]": "export dialog must expose the manual crop-page syntax in its example text",
@@ -1384,11 +1415,13 @@ def find_note_placement_regressions() -> list[str]:
         },
         "src/core/app_core.cpp": {
             "NotePlacement g_notePlacement = NotePlacement::Bottom;": "runtime note placement must default to the existing bottom layout",
+            "g_config.notePlacement = NotePlacementToString(g_notePlacement);": "config persistence must capture runtime note placement",
+        },
+        "src/workspace/workspace_config_json.cpp": {
             "bottomNoteMode|notePlacement|colorTone": "workspace JSON detection must recognize notePlacement",
             "\"bottomNoteMode\", \"notePlacement\"": "workspace JSON known-field validation must accept notePlacement",
             "ParseJsonStringField(json, \"notePlacement\")": "workspace loading must read notePlacement",
             "cfg.notePlacement = NotePlacementToString(ParseNotePlacement": "workspace loading/saving must normalize notePlacement",
-            "g_config.notePlacement = NotePlacementToString(g_notePlacement);": "config persistence must capture runtime note placement",
         },
         "src/workspace/workspace_config_io.cpp": {
             "g_notePlacement = ParseNotePlacement(g_config.notePlacement);": "UI config application must apply notePlacement to runtime state",
@@ -1413,7 +1446,7 @@ def find_note_placement_regressions() -> list[str]:
 def find_link_workflow_regressions() -> list[str]:
     errors: list[str] = []
     required_by_file = {
-        "src/main.cpp": {
+        "src/bridge/pending_link_mode.cpp": {
             "static std::wstring GenerateLinkId()": "link creation must generate stable unique link IDs",
             "LinkIdAlreadyUsed(candidate)": "link ID generation must avoid collisions with current note/PDF and persisted files",
             "static int PendingLinkPointCount()": "pending link completion must count note and PDF endpoints together",
@@ -1425,6 +1458,9 @@ def find_link_workflow_regressions() -> list[str]:
             "PreparePendingLinkForPdfSwitch": "PDF switching while link mode is active must persist/track pending PDF markers",
             "g_linkPending.id = GenerateLinkId();": "starting link mode must allocate a link ID before placing endpoints",
         },
+        "src/app/command_dispatch.cppinc": {
+            "ToggleLinkMode(hWnd);": "the link command must use the shared toggle path",
+        },
         "src/app/bootstrap.cppinc": {
             "if (isEscKey && g_linkPending.active)": "Esc handling must explicitly cancel pending link mode",
             "CancelPendingLinkMode(hWnd);": "Esc link cancellation must use the shared cancel path",
@@ -1435,10 +1471,17 @@ def find_link_workflow_regressions() -> list[str]:
             "\"note_path\"": "LinkMarker serialization must persist the target note path",
             "if (s == \"link_marker\") { out = Annotation::Type::LinkMarker; return true; }": "LinkMarker annotations must remain loadable from .clrop",
         },
+        "src/pdf_view/interaction_overlay.cppinc": {
+            "pdf_link_targets::FindInOtherPdfs(": "PDF markers must use the shared search for other PDFs",
+        },
+        "src/bridge/pdf_link_targets.cpp": {
+            "file_output::FindLatestStagedClropPathForPdf(file.path)": "cross-PDF marker lookup must include recoverable staged annotations",
+            "clrop_bridge::LoadAnnotations(clropPath": "cross-PDF marker lookup must fall back to persisted annotations when stage loading fails",
+        },
         "src/note_view/note_view_shared.cppinc": {
             "static bool HandleLinkIdJump": "note link activation must use a shared jump resolver",
-            "FindPdfLinkHit(linkId, targetPdf, hit)": "link jump must be able to resolve PDF markers outside the current PDF",
-            "OpenPdfWithAnnotations(owner, targetPdf)": "cross-PDF link jump must open the target PDF with annotations",
+            "g_pdfFiles, CurrentLogicalPdfPath(), linkId, PathExistsWin32": "link jump must be able to resolve PDF markers outside the current PDF",
+            "OpenPdfWithAnnotations(owner, target->path)": "cross-PDF link jump must open the target PDF with annotations",
             "JumpToPdfPoint(g_hPdfView, ann.pageIndex, ann.x1, ann.y1)": "PDF link jump must navigate to the marker point",
             "JumpToNoteLinkId(linkId": "link jump must fall back to note targets when no PDF marker is found",
             "LinkIdAtCharIndex(g_hNoteEdit, caret)": "keyboard link activation must resolve the link ID under the note caret",
@@ -1472,15 +1515,15 @@ def find_link_workflow_regressions() -> list[str]:
             if needle not in text:
                 errors.append(f"{rel}: {message}")
 
-    main_text = (REPO_ROOT / "src/main.cpp").read_text(encoding="utf-8", errors="ignore")
-    start_pos = main_text.find("g_linkPending.id = GenerateLinkId();")
-    finalize_pos = main_text.find("void FinalizePendingLinkModeIfReady")
-    cancel_pos = main_text.find("void CancelPendingLinkMode")
-    switch_pos = main_text.find("static void PreparePendingLinkForPdfSwitch")
-    remember_pdf_pos = main_text.find("void RememberPendingLinkPdfPath")
+    link_mode = (REPO_ROOT / "src/bridge/pending_link_mode.cpp").read_text(encoding="utf-8", errors="ignore")
+    start_pos = link_mode.find("g_linkPending.id = GenerateLinkId();")
+    finalize_pos = link_mode.find("void FinalizePendingLinkModeIfReady")
+    cancel_pos = link_mode.find("void CancelPendingLinkMode")
+    switch_pos = link_mode.find("void PreparePendingLinkForPdfSwitch")
+    remember_pdf_pos = link_mode.find("void RememberPendingLinkPdfPath")
     if (start_pos < 0 or finalize_pos < 0 or cancel_pos < 0 or switch_pos < 0 or
             remember_pdf_pos < 0):
-        errors.append("src/main.cpp: pending link workflow must keep explicit start, finalize, cancel, and PDF-switch paths")
+        errors.append("src/bridge/pending_link_mode.cpp: pending link workflow must keep explicit start, finalize, cancel, and PDF-switch paths")
     pdf_input_text = (REPO_ROOT / "src/pdf_view/input.cppinc").read_text(encoding="utf-8", errors="ignore")
     pdf_link_create_pos = pdf_input_text.find("if (g_linkPending.active && !g_linkPending.id.empty()")
     pdf_link_add_pos = pdf_input_text.find("RecordAnnotAdd(", pdf_link_create_pos)
@@ -1563,11 +1606,15 @@ def find_startup_last_open_regressions() -> list[str]:
             "end=open_files": "startup restore must retain an explicit completion trace",
             "ShowStartupLastOpenPartialNotice": "partial restore must use a quiet notice",
             "skip=closed_files": "closed files must skip directory restoration",
-            "s_restoringStartupLastOpen": "restore must suppress intermediate persistence and auto-open",
+            "const ScopedStartupLastOpenRestore restoring;": "restore must suppress intermediate persistence",
+            "if (IsRestoringStartupLastOpen()) return;": "restore must suppress intermediate auto-open",
             "preferredPdf = target.pdfPath;": "restart PDF must come from the snapshot",
             "preferredNote = target.notePath;": "restart note must come from the snapshot",
             "OpenPdfIfDifferent(hWnd, preferredPdf)": "restart must open the PDF independently",
             "OpenNoteIfDifferent(hWnd, preferredNote)": "restart must open the note independently",
+        },
+        "src/app/startup_last_open_store.cpp": {
+            "if (restoring || g_workspaceRoot.empty()) return true;": "intermediate restore states must stay out of the startup record",
         },
         "src/features/automation/main_ui_automation.cppinc": {
             "startup_restore:open_closed_matrix_ok cases=": "UI automation must cover the open/closed matrix",
@@ -1705,20 +1752,21 @@ def find_note_auto_pair_bracket_regressions() -> list[str]:
 
 def find_workspace_config_compatibility_regressions() -> list[str]:
     errors: list[str] = []
-    text = (REPO_ROOT / "src/core/app_core.cpp").read_text(encoding="utf-8", errors="ignore")
+    json_path = "src/workspace/workspace_config_json.cpp"
+    workspace_json = (REPO_ROOT / json_path).read_text(encoding="utf-8", errors="ignore")
     config_text = (REPO_ROOT / "src/core/workspace_config.h").read_text(encoding="utf-8", errors="ignore")
     office_actions_text = (REPO_ROOT / "src/workspace/workspace_actions.cpp").read_text(encoding="utf-8", errors="ignore")
+    if '"debugLogOfficeConversion",\n        "leftWidth"' not in workspace_json:
+        errors.append(f"{json_path}: workspace.json writer compatibility key must remain in the known-field allowlist")
     required = {
-        '"debugLogOfficeConversion",\n        "leftWidth"':
-            "workspace.json writer compatibility key must remain in the known-field allowlist",
         'ParseJsonBoolField(json, "debugLogOfficeConversion")':
             "workspace.json office-conversion debug key must remain readable",
         'ofs << "  \\"debugLogOfficeConversion\\": "':
             "workspace.json office-conversion debug key must remain serializable",
     }
     for needle, message in required.items():
-        if needle not in text:
-            errors.append(f"src/core/app_core.cpp: {message}")
+        if needle not in workspace_json:
+            errors.append(f"{json_path}: {message}")
     if "bool officeConversion = false;" not in config_text:
         errors.append("src/core/workspace_config.h: Office conversion diagnostics must be disabled by default")
     prohibited_office_log_fragments = (
@@ -1748,7 +1796,7 @@ def find_workspace_config_compatibility_regressions() -> list[str]:
             break
 
     system_dll_load_contracts = {
-        "src/core/app_core.cpp": ("uxtheme.dll",),
+        "src/ui/theme_presentation.cpp": ("uxtheme.dll",),
         "src/readonly_viewer/main.cpp": ("Msftedit.dll",),
         "src/ui/core/main_view_layout.cppinc": ("Msftedit.dll", "Riched20.dll"),
     }
@@ -2087,14 +2135,22 @@ def find_note_tex_route_regressions() -> list[str]:
         'const note::NoteContentKind kind = note::ContentKindForNotePath(notePath);': "note routes must use the shared extension policy",
         "return note::NoteContentKind::TeXSource;": ".tex must keep a dedicated math-only source kind",
         "return CurrentNoteContentRoute() != NoteContentRoute::PlainText;": ".tex must support the render overlay",
-        "BuildTeXMathRenderCacheLine": ".tex must render only its TeX math spans",
-        "CurrentNoteUsesTeXMathOnlyRender": ".tex render cache must not apply Markdown presentation",
-        "HasOnlyTeXLineWhitespaceAfter": ".tex block math must retain trailing source text rather than hiding it",
+        "CurrentNoteUsesTeXMathOnlyRender(), IsNoteMathRenderActive()": ".tex render cache must retain the current content route and math setting",
+        "note_view::BuildLegacyRenderCacheLine(": "legacy render refresh must use the shared TeX and Markdown line builder",
         "active_display_math_first_line": "rendered display math must switch as one raw surface while it is edited",
     }
     for needle, description in required_route_contract.items():
         if needle not in route_text:
             errors.append(f"src/note_view/note_view_shared.cppinc: {description}")
+    builder_path = "src/note_view/note_render_line_builder.cpp"
+    builder_text = (REPO_ROOT / builder_path).read_text(encoding="utf-8", errors="ignore")
+    for needle, description in {
+        "if (context.texMathOnly)": ".tex render cache must not apply Markdown presentation",
+        "return BuildTeXMathRenderCacheLine(text, rawLine, lineInfo, context);": ".tex must render only its TeX math spans",
+        "HasOnlyTeXLineWhitespaceAfter(text, blockMath->span.end.value)": ".tex block math must retain trailing source text rather than hiding it",
+    }.items():
+        if needle not in builder_text:
+            errors.append(f"{builder_path}: {description}")
     policy_text = (REPO_ROOT / "src/note/note_file_policy.h").read_text(encoding="utf-8")
     if 'if (extension == L".tex") return NoteContentKind::TeXSource;' not in policy_text:
         errors.append("src/note/note_file_policy.h: .tex must retain the dedicated TeX source route")
@@ -2108,6 +2164,202 @@ def find_note_tex_route_regressions() -> list[str]:
     )
     if "TeX source parser extracts completed TeX math but ignores comments" not in parser_tests:
         errors.append("tests/unit/note_parser_tests.cpp: TeX math-only parsing must be covered")
+    return errors
+
+
+UNITY_FRAGMENT_INCLUDE_PATTERN = re.compile(r'^[ \t]*#[ \t]*include[ \t]+"([^"]+\.cppinc)"', re.MULTILINE)
+_CONDITIONAL_DIRECTIVE_PATTERN = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
+
+
+_RAW_STRING_PREFIXES = ("R", "u8R", "uR", "UR", "LR")
+
+
+def mask_cpp_comments_and_literals(text: str) -> str:
+    """Blank out comments and the bodies of string/character literals, keeping line breaks.
+
+    Preprocessor lines keep their quoted text so `#include "x.cppinc"` stays
+    readable; elsewhere a literal (including a multi-line raw string) becomes
+    empty quotes, so its body can never look like a directive. An apostrophe
+    inside a number (`1'000`) is a digit separator, not a character literal.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    line_start = True
+    in_directive = False
+
+    def token_before(pos: int) -> str:
+        start = pos
+        while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_'."):
+            start -= 1
+        return text[start:pos]
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            line_start, in_directive = True, False
+            continue
+        if line_start and ch not in " \t\r":
+            line_start = False
+            in_directive = ch == "#"
+        if ch == "/" and nxt == "/":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif ch == "/" and nxt == "*":
+            end = text.find("*/", i + 2)
+            stop = n if end < 0 else end + 2
+            out.append("\n" * text.count("\n", i, stop) or " ")
+            i = stop
+        elif ch == '"' and not in_directive and token_before(i) in _RAW_STRING_PREFIXES:
+            open_paren = text.find("(", i + 1)
+            end = -1
+            if open_paren >= 0:
+                end = text.find(")" + text[i + 1:open_paren] + '"', open_paren + 1)
+            stop = n if end < 0 else end + open_paren - i + 1
+            out.append('""' + "\n" * text.count("\n", i, stop))
+            i = stop
+        elif ch == "'" and token_before(i)[:1].isdigit():
+            out.append(ch)  # digit separator
+            i += 1
+        elif ch in "\"'":
+            j = i + 1
+            while j < n and text[j] not in (ch, "\n"):
+                j += 2 if text[j] == "\\" else 1
+            stop = min(j + 1, n)
+            out.append(text[i:stop] if in_directive else ch + ch)
+            i = stop
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def active_cpp_lines(text: str) -> str:
+    """Drop comments, literal bodies and `#if 0` regions. Other conditions are not evaluated and stay active."""
+    lines: list[str] = []
+    disabled: list[bool] = []  # one entry per open conditional: is this branch `#if 0`?
+    for line in mask_cpp_comments_and_literals(text).split("\n"):
+        match = _CONDITIONAL_DIRECTIVE_PATTERN.match(line)
+        if match:
+            keyword, condition = match.group(1), match.group(2).strip()
+            if keyword in ("if", "ifdef", "ifndef"):
+                disabled.append(keyword == "if" and condition == "0")
+            elif keyword == "elif" and disabled:
+                disabled[-1] = condition == "0"
+            elif keyword == "else" and disabled:
+                # The `#else` of `#if 0` is live; other `#else` branches are not evaluated.
+                disabled[-1] = False
+            elif keyword == "endif" and disabled:
+                disabled.pop()
+            continue
+        if not any(disabled):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def find_unity_fragment_declaration_regressions(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Keep TranslationUnitDesign aligned with the fragments each root really compiles.
+
+    A root's declaration lists every `.cppinc` it reaches, directly or through
+    another fragment. Each fragment belongs to exactly one root, so moving or
+    splitting a fragment cannot leave a stale or missing declaration behind.
+    Each root must also be compiled through BuildSourceFiles,
+    ReadOnlyViewerSourceFiles or UiAutomationSourceFiles (the test executable).
+
+    Scope: quoted `#include "....cppinc"` lines in `src/**/*.cpp` and `.cppinc`.
+    Comments and `#if 0` regions are ignored; other preprocessor conditions are
+    not evaluated. A header that includes a fragment is reported instead of
+    followed, because fragments belong to one root's translation unit.
+    """
+    errors: list[str] = []
+    src_root = repo_root / "src"
+    manifest_path = repo_root / "scripts/build/build_sources.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"scripts/build/build_sources.json: cannot verify unity build fragments: {exc}"]
+    design = manifest.get("TranslationUnitDesign", {})
+    declared = design.get("UnityBuildFragments", {})
+    intentional_roots = set(design.get("IntentionalUnityBuildRoots", ()))
+    if not isinstance(declared, dict):
+        return ["scripts/build/build_sources.json: TranslationUnitDesign.UnityBuildFragments must map roots to fragment lists"]
+
+    def source_relative(path: Path) -> str:
+        return path.resolve().relative_to(src_root.resolve()).as_posix()
+
+    def direct_fragments(path: Path) -> list[str]:
+        text = active_cpp_lines(path.read_text(encoding="utf-8", errors="ignore"))
+        found: list[str] = []
+        for name in UNITY_FRAGMENT_INCLUDE_PATTERN.findall(text):
+            for candidate in (path.parent / name, src_root / name):
+                if candidate.is_file():
+                    found.append(source_relative(candidate))
+                    break
+            else:
+                errors.append(f"{path.relative_to(repo_root).as_posix()}: included fragment not found ({name})")
+        return found
+
+    actual: dict[str, list[str]] = {}
+    for cpp in sorted(src_root.rglob("*.cpp")):
+        pending = direct_fragments(cpp)
+        if not pending:
+            continue
+        reached: list[str] = []
+        pending.reverse()
+        while pending:
+            fragment = pending.pop()
+            if fragment in reached:
+                continue
+            reached.append(fragment)
+            pending.extend(reversed(direct_fragments(src_root / fragment)))
+        actual[cpp.relative_to(repo_root).as_posix()] = reached
+
+    for header in sorted(p for pattern in ("*.h", "*.hpp") for p in src_root.rglob(pattern)):
+        header_text = active_cpp_lines(header.read_text(encoding="utf-8", errors="ignore"))
+        if UNITY_FRAGMENT_INCLUDE_PATTERN.search(header_text):
+            errors.append(f"{header.relative_to(repo_root).as_posix()}: headers must not include .cppinc fragments")
+
+    compiled = (set(manifest.get("BuildSourceFiles", ())) | set(manifest.get("ReadOnlyViewerSourceFiles", ()))
+                | set(manifest.get("UiAutomationSourceFiles", ())))
+    owners: dict[str, list[str]] = {}
+    for root, fragments in actual.items():
+        if root not in compiled:
+            errors.append(
+                f"scripts/build/build_sources.json: {root} includes fragments but is not in BuildSourceFiles, "
+                "ReadOnlyViewerSourceFiles or UiAutomationSourceFiles"
+            )
+        for fragment in fragments:
+            owners.setdefault(fragment, []).append(root)
+        if root not in intentional_roots:
+            errors.append(f"scripts/build/build_sources.json: {root} includes fragments but is not an IntentionalUnityBuildRoots entry")
+        if root not in declared:
+            errors.append(f"scripts/build/build_sources.json: UnityBuildFragments does not declare {root}")
+            continue
+        listed = declared[root]
+        if not isinstance(listed, list):
+            errors.append(f"scripts/build/build_sources.json: UnityBuildFragments[{root}] must be a list")
+            continue
+        for fragment in fragments:
+            if fragment not in listed:
+                errors.append(f"scripts/build/build_sources.json: {root} includes undeclared fragment {fragment}")
+        for fragment in listed:
+            if fragment not in fragments:
+                errors.append(f"scripts/build/build_sources.json: {root} declares fragment it does not include ({fragment})")
+    for root in declared:
+        if root not in actual:
+            errors.append(f"scripts/build/build_sources.json: UnityBuildFragments declares {root}, which includes no fragments")
+    for root in intentional_roots:
+        if root not in actual:
+            errors.append(f"scripts/build/build_sources.json: IntentionalUnityBuildRoots lists {root}, which includes no fragments")
+    for fragment, roots in sorted(owners.items()):
+        if len(roots) > 1:
+            errors.append(f"src/{fragment}: fragment is compiled by more than one root ({', '.join(roots)})")
+    for fragment in sorted(src_root.rglob("*.cppinc")):
+        name = source_relative(fragment)
+        if name not in owners:
+            errors.append(f"src/{name}: fragment is not included by any translation unit")
     return errors
 
 
@@ -2492,9 +2744,20 @@ def find_final_render_publication_boundary_regressions() -> list[str]:
     final_refresh_pos = note_view_final.find("static bool RefreshFinalNoteRenderFrame")
     final_refresh_end = note_view_final.find("static void BeginFinalNoteImePreedit", final_refresh_pos)
     final_refresh_text = note_view_final[final_refresh_pos:final_refresh_end]
+    # The pass control (reentry, replay, limit) lives in its own module; the
+    # view hands it the context's own flags and keeps the Win32 work.
+    publication_passes = (REPO_ROOT / "src/note/note_render_final_publication_passes.cpp").read_text(
+        encoding="utf-8", errors="ignore"
+    )
+    publication_passes_header = (REPO_ROOT / "src/note/note_render_final_publication_passes.h").read_text(
+        encoding="utf-8", errors="ignore"
+    )
     if (final_refresh_pos < 0 or final_refresh_end < final_refresh_pos or
-            "if (context.finalRenderPublicationInProgress)" not in final_refresh_text or
-            "ScopedFinalPublicationReset" not in final_refresh_text or
+            "note::RunNoteRenderFinalPublicationPasses(" not in final_refresh_text or
+            "context.finalRenderPublicationInProgress, context.finalRenderPublicationPending" not in final_refresh_text or
+            "if (inProgress) {" not in publication_passes or
+            "pending = true;" not in publication_passes or
+            "ScopedFinalPublicationReset" not in publication_passes or
             "bool finalRenderPublicationInProgress = false;" not in
             (REPO_ROOT / "src/note_view/note_view_shared.cppinc").read_text(
                 encoding="utf-8", errors="ignore"
@@ -2503,22 +2766,20 @@ def find_final_render_publication_boundary_regressions() -> list[str]:
             (REPO_ROOT / "src/note_view/note_view_shared.cppinc").read_text(
                 encoding="utf-8", errors="ignore"
             ) or
-            "constexpr int kMaxPublicationPasses = 3;" not in final_refresh_text):
+            "inline constexpr int kNoteRenderFinalMaxPublicationPasses = 3;" not in publication_passes_header or
+            "pass < kNoteRenderFinalMaxPublicationPasses" not in publication_passes):
         errors.append(
             "src/note_view: final publication must reject synchronous Win32 reentry before it can recursively measure or publish"
         )
     final_format_pos = note_view_final.find("static bool ApplyFinalNoteNativeFallbackFormatRect")
     final_format_end = note_view_final.find("[[nodiscard]] bool BuildFinalLayoutKey", final_format_pos)
-    shared_format_pos = (REPO_ROOT / "src/note_view/note_view_shared.cppinc").read_text(
+    shared_format_source = (REPO_ROOT / "src/note_view/note_view_shared.cppinc").read_text(
         encoding="utf-8", errors="ignore"
-    ).find("static void UpdateNoteFormatRect(HWND hWnd)")
-    shared_format_end = (REPO_ROOT / "src/note_view/note_view_shared.cppinc").read_text(
-        encoding="utf-8", errors="ignore"
-    ).find("static std::wstring ToLowerAscii", shared_format_pos)
+    )
+    shared_format_pos = shared_format_source.find("static void UpdateNoteFormatRect(HWND hWnd) {")
+    shared_format_end = shared_format_source.find("\n}\n", shared_format_pos)
     final_format_text = note_view_final[final_format_pos:final_format_end]
-    shared_format_text = (REPO_ROOT / "src/note_view/note_view_shared.cppinc").read_text(
-        encoding="utf-8", errors="ignore"
-    )[shared_format_pos:shared_format_end]
+    shared_format_text = shared_format_source[shared_format_pos:shared_format_end]
     final_branch_pos = shared_format_text.find("ApplyFinalNoteNativeFallbackFormatRect(hWnd)")
     legacy_canvas_pos = shared_format_text.find("const bool nextRenderActive")
     if (final_format_pos < 0 or final_format_end < final_format_pos or
@@ -2924,8 +3185,9 @@ def find_note_render_incremental_regressions() -> list[str]:
             "editorTextCoreBinding.Matches(sourceIdentity)": "TextCore reuse must require the editor-bound revision",
             "core->MatchesRaw(observedText)": "the editor binding must be published from an exact canonical-text comparison",
             "std::upper_bound(": "rendered caret boundaries must retain logarithmic raw-offset lookup",
-            "if (!layoutFrame.renderActive && !GetCharPos(hWnd, lineStart, &linePos))": "structured run placement must not query RichEdit positions per extent line",
-            "flowEndX = std::max(flowEndX, segBaseX + segWidth);": "rendered flow extent must include first-glyph bearing alignment",
+            "if (!layoutFrame.renderActive && !note_view::GetCharPos(hWnd, lineStart, &linePos))": "structured run placement must not query RichEdit positions per extent line",
+            "note_view::BuildRenderedLineSegments(cache, baseX, metrics,": "rendered extent and caret boundaries must use the shared segment placements",
+            "note_view::FirstGlyphLeftBearingAlignmentPx(": "rendered segment placement must align the first glyph using its real font",
             "g_noteImeCompositionRequiresWholeViewFallback = true;": "structural IME edits must keep the current composition in whole-view fallback",
             "struct NoteImeCompositionPresentationAnchor": "IME hybrid painting must retain a bounded preedit anchor rather than a text copy",
             "CanRetainCommittedNoteLayoutDuringImeComposition": "IME hybrid painting must prove anchor geometry before reusing a committed snapshot",
@@ -2933,6 +3195,10 @@ def find_note_render_incremental_regressions() -> list[str]:
             "currentNextLineStart.y - currentLineStart.y": "IME hybrid painting must reject a preedit that changes following-row geometry",
             "AdvanceNoteImePresentationPhaseForWindow": "IME presentation must have one event-driven phase transition owner",
             "ResultCommittedAwaitingEnd": "an IME result must remain committed despite residual IMM composition text",
+        },
+        "src/note_view/note_segment_layout.cpp": {
+            "x += measure.firstGlyphBearing(measure.context, cache, segment);": "rendered placements must include first-glyph bearing alignment",
+            "*flowEndX = std::max(*flowEndX, ClampCoordinate(x + width + pad));": "rendered flow extent must account for the aligned glyph and inline-code padding",
         },
         "src/note_view/note_view_note_ops.cppinc": {
             "IsNoteLineRawHelper(hWnd, line)": "note render overlay must identify raw helper lines",
@@ -3238,13 +3504,21 @@ def find_layout_flicker_regressions() -> list[str]:
             "BeginDeferWindowPos(static_cast<int>(batch.ops.size()))": "layout must batch child moves by parent",
             "DeferWindowPos(hdwp, op.hwnd, nullptr, op.x, op.y, op.w, op.h, op.flags)": "layout must use DeferWindowPos for batched child moves",
             "EndDeferWindowPos(hdwp)": "layout must commit child move batches atomically",
-            "RedrawChangedLayout(hWnd, result, changedControls)": "layout must repaint changed controls and the union of changed old/new root bounds",
+            "RedrawChangedLayout(hWnd, result, changedControls, pass)": "layout must repaint changed controls and the union of changed old/new root bounds",
             "RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW": "layout background repaint must preserve child pixels",
             "RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW": "changed controls must paint without broad background erasure",
-            "control == g_hAnnotList ? RDW_ERASE : RDW_NOERASE": "a resized annotation list must erase the area below its owner-drawn rows",
+            "control == g_hAnnotList ? RDW_ERASE : RDW_NOERASE": "a resized annotation list must clear the area below its rows even with native paint fallback",
+            "pass == LayoutPass::Live && result.shortcutPanelBoundsChanged": "layout must defer input-assist paints during live changes",
+            "deferShortcutPaint && IsShortcutControl(control) ? 0 : RDW_UPDATENOW": "only input-assist controls must skip synchronous paint during live layout",
+            "RDW_INVALIDATE | erase | RDW_FRAME | RDW_ALLCHILDREN | updateNow": "deferred input-assist controls must still be invalidated",
             "if (!boundsChanged && !visibilityChanged) continue;": "unchanged controls must not be repositioned or repainted",
             "result.bottomPaneBoundsChanged && pass == LayoutPass::Commit": "bottom pane refresh must be tied to committed bounds changes",
             "RefreshCurrentNoteBottomPane();": "bottom pane refresh must occur after committed layout changes",
+        },
+        "src/ui/core/main_view_layout.cppinc": {
+            "SetWindowSubclass(g_hAnnotList, AnnotListPaintProc": "the annotation list must use its buffered paint handler",
+            "ui::PaintBufferedListBox(list, g_theme.panelBg)": "the annotation list must paint the rows and blank area into the same buffer",
+            "ui::EraseListBoxPrintBackground(list, reinterpret_cast<HDC>(wParam), lParam, g_theme.panelBg)": "the annotation list must clear the caller's buffer when separately printing rows",
         },
         "src/ui/core/main_window_proc.cppinc": {
             "case WM_ERASEBKGND:": "main window must handle background erase explicitly",
@@ -3287,7 +3561,7 @@ def find_layout_flicker_regressions() -> list[str]:
         errors.append("src/ui/splitter.cpp: capture loss must repaint the last applied splitter layout")
     no_redraw_pos = layout_text.find("SWP_NOREDRAW")
     defer_pos = layout_text.find("BeginDeferWindowPos")
-    redraw_pos = layout_text.find("RedrawChangedLayout(hWnd, result, changedControls)")
+    redraw_pos = layout_text.find("RedrawChangedLayout(hWnd, result, changedControls, pass)")
     if no_redraw_pos < 0 or defer_pos < 0 or redraw_pos < 0 or not (no_redraw_pos < defer_pos < redraw_pos):
         errors.append("src/ui/layout.cpp: child moves must be batched with no-redraw before repainting the changed controls and root region")
 
@@ -3395,7 +3669,7 @@ def find_multi_instance_launch_regressions() -> list[str]:
         "src/pdf_view/navigation.cppinc": {
             'ReleaseDocumentOpenLock(std::filesystem::path(g_pdf.path))': "closing a PDF/image must release its document lock",
         },
-        "src/core/app_core.cpp": {
+        "src/workspace/workspace_config_store.cpp": {
             'WorkspaceOperationLock workspaceLock(path.parent_path(), &workspaceLockError)': "workspace configuration writes must be serialized",
         },
         "src/file_output/file_output_stage.cpp": {
@@ -3579,6 +3853,10 @@ def main() -> int:
     if debug_resource_monitor_problems:
         problems.append("debug resource monitor regression(s) detected:")
         problems.extend(debug_resource_monitor_problems)
+    unity_fragment_problems = find_unity_fragment_declaration_regressions()
+    if unity_fragment_problems:
+        problems.append("unity build fragment declaration mismatch(es) detected:")
+        problems.extend(unity_fragment_problems)
     shortcut_problems = find_annotation_shortcut_regressions()
     if shortcut_problems:
         problems.append("annotation shortcut regression(s) detected:")

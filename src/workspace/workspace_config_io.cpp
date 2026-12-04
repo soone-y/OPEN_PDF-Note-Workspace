@@ -2,6 +2,7 @@
 #include "app/main_escape_backup.h"
 #include "core/localization.h"
 #include "core/app_core.h"
+#include "core/line_tool_styles.h"
 #include "core/json_string.h"
 #include "core/json_number_token.h"
 #include "ui/core/main_window_api.h"
@@ -131,34 +132,14 @@ void ApplyConfigToUI(HWND hWnd) {
     g_noteShortcutBackColor = g_config.noteShortcutBackColor;
     g_noteShortcutTextColor = g_config.noteShortcutTextColor;
     g_config.noteCustomTagKey = L"c";
-    g_lineToolsShareStyle = g_config.lineToolsShareStyle;
-    if (g_config.lineWidthPt > 0.0) g_lineWidthPt = g_config.lineWidthPt;
-    if (g_config.arrowWidthPt > 0.0) g_arrowWidthPt = g_config.arrowWidthPt;
+    line_tool_styles::ApplyConfig(g_config);
+    annot_tool_styles::ApplyConfig(g_config);
     g_arrowHead = ParseArrowHead(g_config.arrowHead);
-    if (g_config.waveWidthPt > 0.0) g_waveWidthPt = g_config.waveWidthPt;
     g_lineDashStyle = (g_config.lineDashStyle == L"dash") ? L"dash" : L"solid";
-    if (g_config.freehandWidthPt > 0.0) g_freehandWidthPt = g_config.freehandWidthPt;
-    if (g_config.markerFreeWidthPt > 0.0) g_markerFreeWidthPt = g_config.markerFreeWidthPt;
-    if (g_config.markerTextWidthPt > 0.0) g_markerTextWidthPt = g_config.markerTextWidthPt;
     g_markerTextUnderline = g_config.markerTextUnderline;
     if (IsMarkerGroupMode(g_markerGroupMode) && MarkerTextModeStoresUnderlineOption(g_markerGroupMode)) {
         g_markerGroupMode = g_markerTextUnderline ? ToolMode::MarkerTextUnderline : ToolMode::MarkerText;
     }
-    if (g_config.eraserWidthPt > 0.0) g_eraserWidthPt = g_config.eraserWidthPt;
-    if (g_config.markerAlpha > 0.0) g_markerAlpha = g_config.markerAlpha;
-    if (g_config.lineAlpha > 0.0) g_lineAlpha = g_config.lineAlpha;
-    if (g_config.arrowAlpha > 0.0) g_arrowAlpha = g_config.arrowAlpha;
-    if (g_config.waveAlpha > 0.0) g_waveAlpha = g_config.waveAlpha;
-    if (g_config.freehandAlpha > 0.0) g_freehandAlpha = g_config.freehandAlpha;
-    if (g_config.shapeAlpha >= 0.0) g_shapeAlpha = std::clamp(g_config.shapeAlpha, 0.0, 1.0);
-    g_textColor = g_config.textColor;
-    g_lineColor = g_config.lineColor;
-    g_arrowColor = g_config.arrowColor;
-    g_waveColor = g_config.waveColor;
-    g_freehandColor = g_config.freehandColor;
-    g_markerFreeColor = g_config.markerFreeColor;
-    g_markerTextColor = g_config.markerTextColor;
-    g_shapeColor = g_config.shapeColor;
     SetPaletteCustomColor(g_config.paletteCustomColor);
     SyncUserPaletteToRuntime();
     SyncUserToolShortcutsToRuntime();
@@ -296,10 +277,12 @@ void ApplyConfigToUI(HWND hWnd) {
     // Width combo is tool-dependent; it will be synced on tool switch / UpdateToolbarUI.
 
     UpdateBottomPaneMenuChecks();
-    if (g_hNoteFont) DeleteObject(g_hNoteFont);
-    g_hNoteFont = CreateFontFromFaceName(g_noteFontName, g_noteFontPt);
-    if (g_hNoteRenderFont) DeleteObject(g_hNoteRenderFont);
-    g_hNoteRenderFont = CreateFontFromFaceName(g_noteRenderFontName, g_noteRenderFontPt);
+    ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteSource, nullptr);
+    ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteSource,
+                                CreateFontFromFaceName(g_noteFontName, g_noteFontPt));
+    ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteRender, nullptr);
+    ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::NoteRender,
+                                CreateFontFromFaceName(g_noteRenderFontName, g_noteRenderFontPt));
     if (g_hNoteEdit) {
         HFONT activeNoteFont = g_noteRenderEnabled ? g_hNoteRenderFont : g_hNoteFont;
         SendMessageW(g_hNoteEdit, WM_SETFONT, reinterpret_cast<WPARAM>(activeNoteFont), TRUE);

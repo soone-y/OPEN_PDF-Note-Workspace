@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Soffice = "",
-    [int]$TimeoutSec = 240,
+    [int]$TimeoutSec = 480,
     [switch]$KeepLibreOfficeSmoke
 )
 

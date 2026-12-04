@@ -24,6 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Contract scripts that rerun every safety scan per case take over 30 s on a
 # busy desktop; the timeout only guards against a hang.
 SCAN_CONTRACT_TIMEOUT = 120
+# Even stubbed steps start real PowerShell workers. Keep a hang guard without
+# turning process startup on a busy build host into a failure of the contract.
+REPO_CHECK_FIXTURE_TIMEOUT = 120
 
 
 def load_module(name: str, relative: str):
@@ -75,6 +78,10 @@ $replacement = @'
     if ($env:PDF_NOTE_CHECK_FIXTURE_MODE -eq 'interrupt' -and $script:CurrentStepName -eq 'Build') {
         Invoke-LoggedCommand -FilePath $powershellExe -Arguments @('-NoProfile', '-Command', 'exit 130')
     }
+    if ($env:PDF_NOTE_CHECK_FIXTURE_MODE -eq 'module_path' -and $script:CurrentStepName -eq 'Text Encoding Tests') {
+        # A Windows PowerShell 5.1 core module must load in a worker.
+        $null = Get-FileHash -LiteralPath $PSCommandPath
+    }
     if ($env:PDF_NOTE_CHECK_FIXTURE_MODE -eq 'parallel_fail' -and $script:CurrentStepName -eq 'Text Encoding Tests') {
         throw 'fixture concurrent failure'
     }
@@ -119,7 +126,8 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Ou
                             "-MaxParallel", "1" if case == "serial" else "4"]
                     if aggregate:
                         args += ["-ContinueOnFailure"]
-                    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=60)
+                    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                            env=environment, timeout=REPO_CHECK_FIXTURE_TIMEOUT)
                     data = json.loads((log_dir / "summary.json").read_text(encoding="utf-8-sig"))
                     self.assertEqual(result.returncode, 0 if mode == "success" else (130 if mode == "interrupt" else 1), result.stdout + result.stderr)
                     self.assertGreater(data["counts"]["selected"], 30)
@@ -144,7 +152,8 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Ou
             fast_logs = root / "parallel_fail"
             fast = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(fixture),
                                    "-LogDir", str(fast_logs), "-FailureTailLines", "1", "-MaxParallel", "2"],
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment, timeout=60)
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment,
+                                  timeout=REPO_CHECK_FIXTURE_TIMEOUT)
             self.assertEqual(fast.returncode, 1, fast.stdout + fast.stderr)
             stopped = {row["name"]: row for row in json.loads((fast_logs / "summary.json").read_text(encoding="utf-8-sig"))["steps"]}
             self.assertEqual(stopped["Build"]["status"], "PASS")
@@ -153,6 +162,24 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Ou
             self.assertEqual(stopped["Workspace Memo Tests"]["status"], "NOT_RUN")
             self.assertEqual(stopped["Binary Artifact Network Import Scan"]["status"], "NOT_RUN")
             self.assertEqual([row["name"] for row in stopped.values() if row["status"] == "FAIL"], ["Text Encoding Tests"])
+            # publish runs the checks from the current host, often PowerShell 7,
+            # whose exported module paths must not hide 5.1 modules in workers.
+            pwsh = shutil.which("pwsh")
+            if pwsh:
+                environment["PDF_NOTE_CHECK_FIXTURE_MODE"] = "module_path"
+                module_logs = root / "module_path"
+                # Fix the pool size: the default (half the CPUs) is 1 on a 2-core CI
+                # runner, which would bypass the parallel workers under test.
+                command = ("& '{0}' -SkipBuild -ContinueOnFailure -OnlyStep 'Text Encoding Tests','Text Integrity Gate' "
+                           "-MaxParallel 2 -LogDir '{1}'; exit $LASTEXITCODE").format(str(fixture).replace("'", "''"),
+                                                                     str(module_logs).replace("'", "''"))
+                hosted = subprocess.run([pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                        env=environment, timeout=REPO_CHECK_FIXTURE_TIMEOUT)
+                hosted_summary = json.loads((module_logs / "summary.json").read_text(encoding="utf-8-sig"))
+                self.assertIn("checks concurrently", hosted.stdout, hosted.stdout + hosted.stderr)
+                self.assertEqual(hosted_summary["status"], "PASS",
+                                 [(row["name"], row["error"]) for row in hosted_summary["steps"]])
             environment["PDF_NOTE_CHECK_FIXTURE_MODE"] = "success"
             # A requested-but-disabled check must remain in the denominator.
             skipped_logs = root / "disabled"
@@ -1010,15 +1037,15 @@ function Assert-FileOutputSystemDialogPolicy { }
 $safetyScanIgnoreFile = Join-Path $env:PDF_NOTE_CONTRACT_REPO_ROOT 'tests/config/safety_scan_ignore_globs.txt'
 $results = @{}
 $cases = [ordered]@{
-    safe_reviewed_apis = @{ path = 'core/app_core.cpp'; text = (@('void safe() {', '    s_uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);', '    CreateProcessW(app, args, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);', '    RegOpenKeyExW(root, key, 0, KEY_READ, &handle);', '}') -join [Environment]::NewLine) }
+    safe_reviewed_apis = @{ path = 'ui/theme_presentation.cpp'; text = (@('void safe() {', '    s_uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);', '    CreateProcessW(app, args, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);', '    RegOpenKeyExW(root, key, 0, KEY_READ, &handle);', '}') -join [Environment]::NewLine) }
     process_shortcut = @{ path = 'process.cpp'; text = 'void unsafe() { system("command"); }' }
     multiline_shortcut = @{ path = 'process_lines.cpp'; text = ('system' + [Environment]::NewLine + '("command");') }
     privileged_process_launch = @{ path = 'process_privileged.cpp'; text = 'CreateProcessWithLogonW(user, domain, password, flags, app, command, options, environment, cwd, &startup, &info);' }
     unsafe_dll_search = @{ path = 'dll.cppinc'; text = 'auto module = LoadLibraryW(name);' }
     unsafe_dll_search_flags = @{ path = 'dll_flags.cpp'; text = 'auto module = LoadLibraryExW(name, nullptr, 0);' }
-    unsafe_dll_mixed_line = @{ path = 'core/app_core.cpp'; text = 'LoadLibraryW(name); s_uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);' }
+    unsafe_dll_mixed_line = @{ path = 'ui/theme_presentation.cpp'; text = 'LoadLibraryW(name); s_uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);' }
     unsafe_dll_variable_path = @{ path = 'core/app_core.cpp'; text = 's_uxtheme = LoadLibraryExW(userPath, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);' }
-    unsafe_dll_combined_flags = @{ path = 'core/app_core.cpp'; text = 's_uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);' }
+    unsafe_dll_combined_flags = @{ path = 'ui/theme_presentation.cpp'; text = 's_uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);' }
     unsafe_default_dll_directories = @{ path = 'dll_defaults.cpp'; text = 'SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_USER_DIRS);' }
     autostart_persistence = @{ path = 'startup.cpp'; text = 'RegSetValueExW(key, L"Run", 0, REG_SZ, value, size);' }
     autostart_registry_path = @{ path = 'startup_path.cpp'; text = 'auto key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";' }
@@ -1362,9 +1389,11 @@ Write-Output ('RESULT:' + ($results | ConvertTo-Json -Depth 4 -Compress))
             ("src/file_output/file_output.cpp", "AddAnnotationsToPage(*annots, fontCache, dest, page, spec.pageIndex,",
              "AddAnnotationsToPage(*annots, fontCache, srcDoc, page, spec.pageIndex,",
              (validator.find_existing_pdf_annotation_policy_regressions,)),
-            ("src/note_view/note_view_note_ops.cppinc", "if (hasCachedEditForTarget || stageCreatedDuringCurrentProcess)",
+            ("src/note_view/note_view_note_ops.cppinc", "loadChoice == note::NoteLoadChoice::AskAboutStage",
+             "true", (validator.find_annotation_shortcut_regressions,)),
+            ("src/note/note_load_policy.cpp", "if (!facts.diskReadable || facts.cachedEditor || facts.stageCreatedInProcess) return NoteLoadChoice::Stage;",
              "if (true)", (validator.find_annotation_shortcut_regressions,)),
-            ("src/note_view/note_view_note_ops.cppinc", "return !ec && writeTime >= g_noteRecoveryProcessStartTime;",
+            ("src/note/note_load_candidate.cpp", "return !ec && writeTime >= g_noteRecoveryProcessStartTime;",
              "return writeTime >= g_noteRecoveryProcessStartTime;", (validator.find_annotation_shortcut_regressions,)),
             ("src/note_view/note_view_note_ops.cppinc", "ShowSilentDialog(hWnd, options) == SilentDialogResult::Yes",
              "true", (validator.find_annotation_shortcut_regressions,)),

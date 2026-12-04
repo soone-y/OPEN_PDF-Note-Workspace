@@ -13,6 +13,19 @@
 
 namespace note {
 
+[[nodiscard]] inline std::wstring NoteNavigationPathKey(const std::wstring& notePath) {
+    if (notePath.empty()) return {};
+    const std::filesystem::path path(notePath);
+    std::error_code ec;
+    std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+    std::wstring out = ec ? path.wstring() : canon.wstring();
+    std::replace(out.begin(), out.end(), L'/', L'\\');
+    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return out;
+}
+
 [[nodiscard]] inline std::wstring NoteFileExtension(const std::filesystem::path& path) {
     std::wstring extension = path.extension().wstring();
     std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t ch) {

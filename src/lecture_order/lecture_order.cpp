@@ -3,6 +3,7 @@
 #include "core/localization.h"
 #include "workspace/workspace_tree.h"
 #include "ui/core/main_window_api.h"
+#include "workspace/temp_external_lectures.h"
 #include "lecture_order/priority_policy.h"
 
 #include <algorithm>
@@ -30,7 +31,7 @@ struct OrderUi {
 
 std::vector<std::wstring> CollectManagedLectures() {
     std::vector<std::wstring> names;
-    for (const auto& entry : g_tempExternalLectures) names.push_back(entry.path);
+    for (const auto& entry : temp_external_lectures::Current()) names.push_back(entry.path);
     if (g_workspaceRoot.empty()) return names;
     const auto classes = WorkspaceClassesPath(g_workspaceRoot, g_config);
     const auto cacheName = std::filesystem::path(g_config.cacheDir).filename().wstring();
@@ -106,7 +107,7 @@ void SavePriority(OrderUi* ui, bool clear) {
     const auto previousMode = g_config.lectureSortMode;
     const auto& name = ui->names[static_cast<size_t>(index)];
     std::vector<std::wstring> registered;
-    for (const auto& entry : g_tempExternalLectures) registered.push_back(entry.path);
+    for (const auto& entry : temp_external_lectures::Current()) registered.push_back(entry.path);
     bool saved = false;
     if (externalPaths.count(lecture_priority::PathKey(name))) {
         auto candidate = LoadSetupTempExternalLecturePriorities();
@@ -214,7 +215,7 @@ void RefreshLectureOrderWindow() {
 void ReloadExternalLecturePriorities() {
     externalPriorities = LoadSetupTempExternalLecturePriorities();
     externalPaths.clear();
-    for (const auto& entry : g_tempExternalLectures) externalPaths.insert(lecture_priority::PathKey(entry.path));
+    for (const auto& entry : temp_external_lectures::Current()) externalPaths.insert(lecture_priority::PathKey(entry.path));
 }
 
 std::optional<int> LecturePriorityForPath(const std::wstring& path) {

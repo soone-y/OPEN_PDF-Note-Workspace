@@ -22,9 +22,11 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$')]
     [string]$ArtifactName = ("ui_automation_" + [guid]::NewGuid().ToString("N")),
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$')]
-    [string]$ExecutableName = "pdf_note_workspace",
+    # The distributed app is built without UI automation; build the test
+    # executable with scripts/build/build_workspace.ps1 -UiAutomation.
+    [string]$ExecutableName = "pdf_note_workspace_ui_automation",
     [ValidateRange(30, 600)]
-    [int]$TimeoutSeconds = 120
+    [int]$TimeoutSeconds = 300
 )
 
 Set-StrictMode -Version Latest
@@ -159,12 +161,18 @@ $traceFile = "$resultFile.trace.txt"
 $noteStageDir = Join-Path $workspaceRoot "__pdf_note_workspace__\__unsaved__\note"
 $outputExportDir = Join-Path $workspaceRoot "__pdf_note_workspace__\__test__\ui_automation_output"
 $workspaceConfigPath = Join-Path $workspaceRoot "workspace.json"
-# Keep the standard watchdog unchanged; longer suites can explicitly select
-# a bounded budget without disabling timeout cleanup or any assertion.
+# The watchdog allows for several test runs sharing the machine (a focused
+# run measured about 95-115 seconds). Longer suites can still select their
+# own bounded budget; timeout cleanup and every assertion stay in force.
 $timeoutSec = $TimeoutSeconds
 
 if (-not (Test-Path -LiteralPath $exePath)) {
-    throw "Executable not found: $exePath"
+    throw "Executable not found: $exePath (build it with scripts/build/build_workspace.ps1 -UiAutomation)"
+}
+$exeBuildInfoPath = $exePath + ".buildinfo.txt"
+if (-not (Test-Path -LiteralPath $exeBuildInfoPath) -or
+    (Get-Content -LiteralPath $exeBuildInfoPath -Raw) -notmatch "(?m)^ui_automation`t1\r?$") {
+    throw "Not a UI automation test build (its build info must say ui_automation 1): $exePath"
 }
 if ($requiresSessionFixture -and -not (Test-Path -LiteralPath $fixtureSessionSource)) {
     throw "Fixture session not found: $fixtureSessionSource"
@@ -484,6 +492,7 @@ try {
          $traceText -notmatch "(?m)^open_work:source_protection_notice_ok$" -or
          $traceText -notmatch "(?m)^open_work:parse_reuse_stage_external_ok$" -or
          $traceText -notmatch "(?m)^open_work:pdf_reopen_history_failure_ok$" -or
+         $traceText -notmatch "(?m)^open_work:pdf_reopen_reused_reads_ok$" -or
          $traceText -notmatch "(?m)^open_work:paired_auto_open_ok$" -or
          $traceText -notmatch "(?m)^open_work:paired_pdf_failure_ok$" -or
          $traceText -notmatch "(?m)^open_work:paired_note_failure_ok$" -or

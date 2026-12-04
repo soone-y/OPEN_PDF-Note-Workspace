@@ -3,58 +3,22 @@
 #include "core/localization.h"
 
 static void LoadTempExternalLecturesFromSetup() {
-    g_tempExternalLectures.clear();
-    auto dirs = LoadSetupTempExternalLectureDirs();
-    if (dirs.empty()) { ReloadExternalLecturePriorities(); return; }
-    std::unordered_set<std::wstring> seen;
-    seen.reserve(dirs.size());
-    for (const auto& dir : dirs) {
-        if (dir.empty()) continue;
-        std::filesystem::path p(dir);
-        std::wstring canon = CanonicalOrSelf(p).wstring();
-        if (canon.empty()) canon = p.wstring();
-        if (seen.insert(canon).second) {
-            g_tempExternalLectures.push_back({canon});
-        }
-    }
+    temp_external_lectures::LoadFromSetup();
     ReloadExternalLecturePriorities();
 }
 
 bool PersistTempExternalLecturesToSetup(std::wstring* outError) {
-    std::vector<std::wstring> dirs;
-    dirs.reserve(g_tempExternalLectures.size());
-    for (const auto& item : g_tempExternalLectures) {
-        if (!item.path.empty()) dirs.push_back(item.path);
-    }
-    return PersistSetupTempExternalLectureDirs(dirs, outError);
+    return temp_external_lectures::PersistToSetup(outError);
 }
 
 static bool RemoveTempExternalLecturePath(const std::wstring& lecturePath) {
-    if (lecturePath.empty()) return false;
-    std::wstring canon = CanonicalOrSelf(std::filesystem::path(lecturePath)).wstring();
-    if (canon.empty()) canon = lecturePath;
-    auto retained = g_tempExternalLectures;
-    const size_t before = retained.size();
-    retained.erase(
-        std::remove_if(retained.begin(), retained.end(),
-                       [&](const TempExternalLecture& item) { return item.path == canon; }),
-        retained.end());
-    if (retained.size() == before) return false;
-    std::vector<std::wstring> paths;
-    for (const auto& entry : retained) paths.push_back(entry.path);
-    if (!PersistSetupTempExternalLectureDirs(paths)) return false;
-    g_tempExternalLectures = std::move(retained);
+    if (!temp_external_lectures::Remove(lecturePath)) return false;
     ReloadExternalLecturePriorities();
     return true;
 }
 
 bool IsTempExternalLecturePath(const std::wstring& lecturePath) {
-    if (lecturePath.empty()) return false;
-    auto canon = CanonicalOrSelf(std::filesystem::path(lecturePath)).wstring();
-    for (const auto& item : g_tempExternalLectures) {
-        if (item.path == canon) return true;
-    }
-    return false;
+    return temp_external_lectures::Contains(lecturePath);
 }
 
 static std::wstring PreferredTempExternalLecturePathForRemoval() {
@@ -68,14 +32,14 @@ static std::wstring PreferredTempExternalLecturePathForRemoval() {
     if (IsTempExternalLecturePath(g_currentLecturePath)) {
         return g_currentLecturePath;
     }
-    if (!g_tempExternalLectures.empty()) {
-        return g_tempExternalLectures.front().path;
+    if (!temp_external_lectures::Current().empty()) {
+        return temp_external_lectures::Current().front().path;
     }
     return L"";
 }
 
 static std::optional<std::wstring> PromptTempExternalLecturePathToRemove(HWND owner) {
-    if (g_tempExternalLectures.empty()) {
+    if (temp_external_lectures::Current().empty()) {
         ShowMainSoftNotice(owner,
                             localization::Text(g_config.studentMode
                                 ? L"external.temp_remove_none.student"
@@ -85,8 +49,8 @@ static std::optional<std::wstring> PromptTempExternalLecturePathToRemove(HWND ow
     }
 
     std::vector<std::wstring> paths;
-    paths.reserve(g_tempExternalLectures.size());
-    for (const auto& item : g_tempExternalLectures) {
+    paths.reserve(temp_external_lectures::Current().size());
+    for (const auto& item : temp_external_lectures::Current()) {
         if (!item.path.empty()) paths.push_back(item.path);
     }
     if (paths.empty()) return std::nullopt;
@@ -101,10 +65,4 @@ static std::optional<std::wstring> PromptTempExternalLecturePathToRemove(HWND ow
         return std::nullopt;
     }
     return selected;
-}
-
-static std::wstring TempExternalLectureLabel(const std::wstring& lecturePath) {
-    std::wstring name = std::filesystem::path(lecturePath).filename().wstring();
-    if (name.empty()) name = lecturePath;
-    return localization::Format(L"external.temp_label", {{L"NAME", name}});
 }

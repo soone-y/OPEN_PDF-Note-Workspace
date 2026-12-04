@@ -809,11 +809,7 @@ static void UpdateGeneralNoteControlStates(GeneralSettingsCtx* ctx) {
 }
 
 static void RefreshNoteBackgroundUi(HWND owner) {
-    if (g_hThemeNoteBrush) {
-        DeleteObject(g_hThemeNoteBrush);
-        g_hThemeNoteBrush = nullptr;
-    }
-    g_hThemeNoteBrush = CreateSolidBrush(g_noteBgColor);
+    ui::RebuildNoteThemeBrush();
     ApplyThemeToUI(owner);
     if (g_hBottomNote) InvalidateRect(g_hBottomNote, nullptr, FALSE);
     if (g_hNoteEdit) InvalidateRect(g_hNoteEdit, nullptr, FALSE);

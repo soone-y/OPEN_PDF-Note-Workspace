@@ -48,13 +48,15 @@ foreach ($field in @("selectionBg", "selectionText", "accent", "buttonHot", "but
     Require-Text $themeTypes $field "ThemeColors must expose $field"
 }
 
-$core = Get-SourceText "src/core/app_core.cpp"
-Require-Text $core "BroadcastThemeChangedToThreadWindows(owner);" "theme changes must refresh open dialogs"
-Require-Text $core "bg = g_theme.selectionBg;" "checked owner-draw buttons must use selectionBg"
-Require-Text $core "text = g_theme.selectionText;" "checked owner-draw buttons must use selectionText"
-Require-Text $core "ColorVisionThemeFromLegacyToneVariant" "legacy color-vision tendencies must migrate to themes"
-Require-Text $core "cfg.colorTone = colorVisionTheme;" "legacy color-vision tendencies must select their theme"
-Require-Text $core "!isColorVisionTheme" "color-vision themes must not be transformed by a tendency"
+$themeCatalog = Get-SourceText "src/theme/theme_catalog.cpp"
+$themePresentation = Get-SourceText "src/ui/theme_presentation.cpp"
+$workspaceConfigJson = Get-SourceText "src/workspace/workspace_config_json.cpp"
+Require-Text $themePresentation "BroadcastThemeChangedToThreadWindows(owner);" "theme changes must refresh open dialogs"
+Require-Text $themePresentation "bg = g_theme.selectionBg;" "checked owner-draw buttons must use selectionBg"
+Require-Text $themePresentation "text = g_theme.selectionText;" "checked owner-draw buttons must use selectionText"
+Require-Text $workspaceConfigJson "ColorVisionThemeFromLegacyToneVariant" "legacy color-vision tendencies must migrate to themes"
+Require-Text $workspaceConfigJson "cfg.colorTone = colorVisionTheme;" "legacy color-vision tendencies must select their theme"
+Require-Text $themeCatalog "!isColorVisionTheme" "color-vision themes must not be transformed by a tendency"
 $buttonTheme = Get-SourceText "src/ui/themed_push_buttons.h"
 Require-Text $buttonTheme "if (type != BS_PUSHBUTTON && type != BS_DEFPUSHBUTTON) return true;" "shared drawing must preserve native toggle and dedicated button types"
 Require-Text $buttonTheme "message == WM_DRAWITEM" "shared theme registration must also own drawing dispatch"
@@ -65,11 +67,11 @@ Require-Text $buttonTheme "ReleaseParent(state->parent);" "button restoration/de
 Forbid-Text $buttonTheme "GetWindowSubclass(" "the shared component must not add the unavailable legacy comctl32 entry point"
 $settingsPrepaint = Get-SourceText "src/settings/settings_scroll_prepaint.h"
 Forbid-Text $settingsPrepaint "GetWindowSubclass(" "settings prepaint must use APIs supported by the application manifest"
-Require-Text $core "ui::themed_push_buttons::Apply(root, g_config.ownerDrawUi, DrawThemeButton)" "application theme state and renderer must reach the shared component"
-$dialogTheme = $core.Substring($core.IndexOf("void ApplyThemeToDialog(HWND hWnd)"))
+Require-Text $themePresentation "ui::themed_push_buttons::Apply(root, g_config.ownerDrawUi, DrawThemeButton)" "application theme state and renderer must reach the shared component"
+$dialogTheme = $themePresentation.Substring($themePresentation.IndexOf("void ApplyThemeToDialog(HWND hWnd)"))
 $dialogTheme = $dialogTheme.Substring(0, $dialogTheme.IndexOf("namespace {"))
 Require-Text $dialogTheme "ApplyThemeToButtons(hWnd);" "dialogs must use shared registration and drawing"
-Forbid-Text $core "EnumChildOwnerDrawButtons" "dialogs must not keep a separate conversion path"
+Forbid-Text $themePresentation "EnumChildOwnerDrawButtons" "dialogs must not keep a separate conversion path"
 
 $builtInThemes = Get-SourceText "src/theme/built_in_theme.cpp"
 foreach ($theme in @("cvd_red_green", "cvd_blue_yellow", "cvd_monochrome")) {
@@ -106,9 +108,21 @@ $applyMain = $main.Substring($main.IndexOf("void ApplyOwnerDrawUi(HWND hWnd) {")
 $applyMain = $applyMain.Substring(0, $applyMain.IndexOf("void EnsureOwnerDrawUi"))
 Require-Text $applyMain "ApplyThemeToButtons(hWnd);" "main-window push buttons must use the same shared traversal"
 $layout = Get-SourceText "src/ui/core/main_view_layout.cppinc"
+# Controls split out of the main layout keep a `const HWND& g_hX = controls.field;`
+# alias; follow it to the owning file's `controls.field = CreateWindowExW(...)`.
+$controlSources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot "src/ui") -Filter "*.cpp" -File |
+    ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 })
 foreach ($match in [regex]::Matches($applyMain, 'EnableOwnerDrawButton\((g_h\w+)\);')) {
     $name = $match.Groups[1].Value
     $creation = [regex]::Match($layout, '(?s)\b' + [regex]::Escape($name) + '\s*=\s*CreateWindowExW\(.*?;')
+    if (-not $creation.Success) {
+        foreach ($source in $controlSources) {
+            $alias = [regex]::Match($source, 'const\s+HWND&\s+' + [regex]::Escape($name) + '\s*=\s*([\w.]+)\s*;')
+            if (-not $alias.Success) { continue }
+            $creation = [regex]::Match($source, '(?s)(?<![\w.])' + [regex]::Escape($alias.Groups[1].Value) + '\s*=\s*CreateWindowExW\(.*?;')
+            break
+        }
+    }
     if (-not $creation.Success -or $creation.Value -notmatch 'BS_(AUTO)?(CHECKBOX|RADIOBUTTON)') {
         throw "Ordinary or unclassified button must use shared theme traversal instead of a manual list: $name"
     }

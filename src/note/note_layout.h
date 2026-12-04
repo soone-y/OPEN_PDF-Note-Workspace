@@ -20,6 +20,17 @@ struct NoteLayoutLineMetrics {
     int visual_descent_px = 0;
 };
 
+struct NoteLineSpacingBasis {
+    int paragraph_height_px;
+    int font_height_px;
+    int font_ascent_px;
+    int top_margin_percent;
+};
+
+[[nodiscard]] NoteLayoutLineMetrics FitMeasuredLineSpacing(
+    NoteLayoutLineMetrics metrics, const NoteLineSpacingBasis& basis,
+    int measuredAscentPx, int measuredDescentPx, int specialLinePad);
+
 bool operator==(const NoteLayoutLineMetrics& lhs,
                 const NoteLayoutLineMetrics& rhs);
 bool operator!=(const NoteLayoutLineMetrics& lhs,

@@ -1,6 +1,7 @@
 #pragma once
 #include "core/text_encoding.h"
 #include "recovery/recovery_model.h"
+#include <map>
 
 namespace recovery {
 // The parent keeps its editor/undo state and document ownership. A dedicated
@@ -11,10 +12,21 @@ struct Source {
   std::wstring title;
   std::vector<Annotation> annotations;
   std::string note;
+  uint64_t recordedAt = 0; // UTC file time of the source stage
 };
 struct Artifact {
   std::filesystem::path original, copy;
   std::string hash;
+};
+enum class ReviewLabel { Unreviewed, Resolved, NeedsReview };
+struct ReviewItem {
+  size_t source;
+  // Zero addresses a version. One and above address its annotations.
+  size_t annotation = 0;
+  bool operator<(const ReviewItem &other) const {
+    return source < other.source ||
+           (source == other.source && annotation < other.annotation);
+  }
 };
 struct Candidate {
   std::vector<Annotation> annotations;
@@ -25,6 +37,7 @@ struct Candidate {
        partialAccepted = false;
   bool saved = false;
   text_encoding::Encoding noteEncoding = text_encoding::Encoding::Utf8;
+  std::map<ReviewItem, ReviewLabel> labels;
 };
 struct Review {
   std::filesystem::path primaryStage, directory, originalTarget;
@@ -34,7 +47,7 @@ struct Review {
   Candidate candidate;
   bool isNote = false, incomplete = false, recoverable = false;
 };
-enum class ReviewExit { Failed = 1, Deferred = 2, Saved = 3 };
+enum class ReviewExit { Failed = 1, Deferred = 2, Saved = 3, SwitchTarget };
 
 // UI thread only. Queue rather than enter a modal flow inside a save guard.
 void RequestStageRecovery(HWND owner, const std::filesystem::path &stage);
@@ -57,7 +70,10 @@ void EnterStandaloneRecoveryProcess();
 [[nodiscard]] bool WriteStageRecoveryOriginalNote(
     const std::filesystem::path &destination, std::string_view bytes,
     bool expectedExists, uint64_t expectedFingerprint, std::wstring *error);
-[[nodiscard]] ReviewExit RunStageRecoveryWindow(Review &review, HWND parent);
+// The target index changes only when switching from a protected candidate.
+[[nodiscard]] ReviewExit RunStageRecoveryWindow(
+    Review &review, HWND parent,
+    const std::vector<std::filesystem::path> &targets, size_t &targetIndex);
 } // namespace recovery
 
 namespace file_output {

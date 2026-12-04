@@ -65,7 +65,9 @@ try {
 
     if (-not $SkipBuild) {
         Invoke-Check -Name "Full app build" -Action {
-            Invoke-PowerShellScript -Path $workspaceBuildScript -Arguments @("-Edition", "Full")
+            $buildArgs = @("-Edition", "Full")
+            if (-not $SkipUiAutomation) { $buildArgs += "-UiAutomation" }
+            Invoke-PowerShellScript -Path $workspaceBuildScript -Arguments $buildArgs
         }
     }
 

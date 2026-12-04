@@ -1,6 +1,6 @@
 // Uses the production selection routes. Observation ends before assertions
 // read text/files, so inspection cannot inflate the operation's work counts.
-static bool PumpOpenWorkMessages() {
+bool PumpOpenWorkMessages() {
     // Keep the real UI responsive between bounded observations. Queued paint,
     // fit and semantic timers are not part of the synchronous selection count.
     MSG message{};

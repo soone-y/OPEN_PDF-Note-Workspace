@@ -2,57 +2,12 @@
 // NOTE: This file is intentionally included by `src/pdf_view/pdf_view.cpp` to keep the build as a
 // single translation unit while physically splitting responsibilities.
 
-static void ClampPdfScroll(int viewH, int viewW, bool observeTravel = true);
-static void UpdatePageLayout(HWND pdfWnd);
-static void ApplyPdfScaleDirect(HWND pdfWnd, double newScale, POINT focusInClient, bool renderPages);
-static void ShutdownPdfVirtualRenderWorker();
-static void StopPdfBitmapRetentionTimer();
 // A UI-thread transaction: reentrant size/paint may update geometry, but must
 // not schedule page pixels until initial fit and saved anchor are both final.
-static unsigned g_pdfInitialViewportUpdateDepth = 0;
-class PdfInitialViewportUpdateGuard {
-public:
-    PdfInitialViewportUpdateGuard() noexcept { ++g_pdfInitialViewportUpdateDepth; }
-    ~PdfInitialViewportUpdateGuard() { --g_pdfInitialViewportUpdateDepth; }
-    PdfInitialViewportUpdateGuard(const PdfInitialViewportUpdateGuard&) = delete;
-    PdfInitialViewportUpdateGuard& operator=(const PdfInitialViewportUpdateGuard&) = delete;
-};
-static constexpr int kPdfSidePadding = 16; // 左右に少し余白を設けて横方向の見切れを防ぐ
-static constexpr int kFitWidthSlackPx = 2; // avoid 1-2px overflow causing horizontal scrollbar
-static constexpr int kFitHeightSlackPx = 2;
-static constexpr int kTextPadPx = 4;       // テキストボックスの内側余白
-static constexpr int kTextWrapEpsilonPx = 1; // wrap tolerance for rounding/overhang
-static constexpr int kTextBoxGlyphOverhangPadPx = 2; // P1-1: keep right-edge glyph overhang from being clipped after commit/save
-// P3-6: annotation TextBox glyphs are rendered in their own high-DPI raster cache,
-// separate from the PDF page bitmap cache, so low-resolution page rendering does not
-// permanently degrade annotation text quality.
-// INCREASED to 576.0 to prevent text annotations from looking "shrunk and forcibly enlarged" on high DPI displays.
-static constexpr double kTextBoxStableRasterDpi = annotation_text::kRasterDpi; // shared with the read-only viewer
-static constexpr double kTextBoxLayoutDpi = kTextBoxStableRasterDpi;
-[[nodiscard]] static int TextBoxFontHeightPx(double fontPt) {
-    return annotation_text::FontHeight(fontPt);
-}
-static constexpr int kTextClickLeftOffsetPx = 2; // 新規文字注釈をクリック位置へ近づける（P3-14: 従来より4px右寄せ）
-static constexpr int kTextInputDownBiasPx = 1; // Screen-space bias shared by insertion, reediting and hover.
-[[nodiscard]] static POINT TextBoxCaretHitPoint(POINT point) {
-    point.y += kTextInputDownBiasPx;
-    return point;
-}
-static constexpr double kDefaultTextWidthPt = 60.0;
-static constexpr double kDefaultTextHeightPt = 24.0;
-static constexpr int kTextBoxDragThresholdPx = 6;
-static constexpr size_t kAnnotHistoryLimit = 30;
-static constexpr size_t kTextEditHistoryLimit = 100;
-// Render at a slightly higher scale when zoomed out to keep text crisp.
-static constexpr double kPdfRenderMinScale = 0.75;
-static constexpr double kPdfRenderMaxUpscale = 2.0;
-// PDF text selection highlight should be darker and theme-independent (Windows style).
-static constexpr COLORREF kPdfSelectionColor = RGB(70, 130, 220);
-enum class SelectionStyleMode { Windows, Theme };
+unsigned g_pdfInitialViewportUpdateDepth = 0;
 
-enum class PdfFlowMode { V_TTB, V_BTU, H_LTR, H_RTL };
 
-static PdfFlowMode ParsePdfFlowMode(const std::wstring& mode) {
+PdfFlowMode ParsePdfFlowMode(const std::wstring& mode) {
     std::wstring m = mode;
     std::transform(m.begin(), m.end(), m.begin(), ::towlower);
     if (m == L"v_btu") return PdfFlowMode::V_BTU;
@@ -70,31 +25,31 @@ static std::wstring CanonicalFlowModeString(PdfFlowMode mode) {
     }
 }
 
-static std::wstring NormalizeFlowModeString(const std::wstring& mode) {
+std::wstring NormalizeFlowModeString(const std::wstring& mode) {
     return CanonicalFlowModeString(ParsePdfFlowMode(mode));
 }
 
-static PdfFlowMode CurrentFlowMode() {
+PdfFlowMode CurrentFlowMode() {
     return ParsePdfFlowMode(g_config.pdfFlowMode);
 }
 
-static bool PdfSinglePageModeActive() {
+bool PdfSinglePageModeActive() {
     return g_config.pdfSinglePageMode;
 }
 
-static bool FlowIsVertical(PdfFlowMode mode) {
+bool FlowIsVertical(PdfFlowMode mode) {
     return mode == PdfFlowMode::V_TTB || mode == PdfFlowMode::V_BTU;
 }
 
-static bool FlowPrimaryDirPositive(PdfFlowMode mode) {
+bool FlowPrimaryDirPositive(PdfFlowMode mode) {
     return mode == PdfFlowMode::V_TTB || mode == PdfFlowMode::H_LTR;
 }
 
-static double FlowCrossPaddingX(PdfFlowMode mode) {
+double FlowCrossPaddingX(PdfFlowMode mode) {
     return FlowIsVertical(mode) ? static_cast<double>(kPdfSidePadding) : 0.0;
 }
 
-static double FlowCrossPaddingY(PdfFlowMode mode) {
+double FlowCrossPaddingY(PdfFlowMode mode) {
     return FlowIsVertical(mode) ? 0.0 : static_cast<double>(kPdfSidePadding);
 }
 
@@ -160,12 +115,12 @@ static double ClientToDocY(double clientY) {
     return clientY + g_pdf.scrollY - FlowCrossPaddingY(mode);
 }
 
-static double DocToClientX(double docX) {
+double DocToClientX(double docX) {
     PdfFlowMode mode = CurrentFlowMode();
     return docX - g_pdf.scrollX + FlowCrossPaddingX(mode);
 }
 
-static double DocToClientY(double docY) {
+double DocToClientY(double docY) {
     PdfFlowMode mode = CurrentFlowMode();
     return docY - g_pdf.scrollY + FlowCrossPaddingY(mode);
 }
@@ -184,11 +139,11 @@ static double MaxScrollX(int viewW) {
     return std::max(0.0, ContentWidthWithPadding() - static_cast<double>(viewW));
 }
 
-static double MaxScrollY(int viewH) {
+double MaxScrollY(int viewH) {
     return std::max(0.0, ContentHeightWithPadding() - static_cast<double>(viewH));
 }
 
-static double MinScrollY(int viewH) {
+double MinScrollY(int viewH) {
     return std::min(0.0, ContentHeightWithPadding() - static_cast<double>(viewH));
 }
 
@@ -202,11 +157,11 @@ static double PageDocTop(int pageIndex) {
     return g_pdf.pageRects[static_cast<size_t>(pageIndex)].top;
 }
 
-static double PageClientLeft(int pageIndex) {
+double PageClientLeft(int pageIndex) {
     return DocToClientX(PageDocLeft(pageIndex));
 }
 
-static double PageClientTop(int pageIndex) {
+double PageClientTop(int pageIndex) {
     return DocToClientY(PageDocTop(pageIndex));
 }
 
@@ -264,20 +219,20 @@ static bool PdfPaintDcHasWorldTransform(HDC hdc) {
         transform.eM22 != 1.0f || transform.eDx != 0.0f || transform.eDy != 0.0f;
 }
 
-static double PdfPtToDocX(int pageIndex, double xPt) {
+double PdfPtToDocX(int pageIndex, double xPt) {
     if (pageIndex < 0 || pageIndex >= static_cast<int>(g_pdf.pages.size())) return 0.0;
     return PageDocLeft(pageIndex) + xPt * kDpi / 72.0 * g_pdf.scale;
 }
 
-static double PdfPtToDocY(int pageIndex, double yPt) {
+double PdfPtToDocY(int pageIndex, double yPt) {
     if (pageIndex < 0 || pageIndex >= static_cast<int>(g_pdf.pages.size())) return 0.0;
     const auto& page = g_pdf.pages[static_cast<size_t>(pageIndex)];
     return PageDocTop(pageIndex) + (page.heightPt - yPt) * kDpi / 72.0 * g_pdf.scale;
 }
 
-#include "pdf_view/view_state.cppinc"
+// view_state: own translation unit (view_state.cpp)
 
-static bool GetEditingTextBoxClientRect(RECT* out) {
+bool GetEditingTextBoxClientRect(RECT* out) {
     if (!out || !g_pdf.editingText || g_pdf.editPage < 0) return false;
     if (!EditingBoxClientRect(*out)) {
         return false;
@@ -286,12 +241,9 @@ static bool GetEditingTextBoxClientRect(RECT* out) {
     return out->right > out->left && out->bottom > out->top;
 }
 
-static pdf_text_edit::ViewFollow g_pdfTextEditViewFollow;
-enum class TextBoxRevealIntent { TextInput, EditCommand, Layout };
-static bool EnsureEditingTextBoxVisible(HWND hwnd, const wchar_t* reason,
-                                      TextBoxRevealIntent intent = TextBoxRevealIntent::TextInput);
+pdf_text_edit::ViewFollow g_pdfTextEditViewFollow;
 
-static void InvalidateEditingTextBoxRect(HWND hwnd, const RECT* before = nullptr) {
+void InvalidateEditingTextBoxRect(HWND hwnd, const RECT* before) {
     if (!hwnd) return;
     NotifyPdfTextInputAccessibility(hwnd);
     SyncToolbarFontSizeCombo(true);
@@ -321,9 +273,7 @@ static void InvalidateEditingTextBoxRect(HWND hwnd, const RECT* before = nullptr
     }
 }
 
-static void RevealAnnotationHistoryCommand(HWND hwnd, const AnnotCommand& command, bool undo);
-static void RevealEditingTextHistory(HWND hwnd);
-#include "pdf_view/annotation_edit.cppinc"
+// annotation_edit: own translation unit (annotation_edit.cpp)
 
 struct PdfSearchResultMarker {
     enum class Kind {
@@ -374,6 +324,7 @@ void SetPdfSearchPointMarker(int pageIndex, double xPt, double yPt) {
 }
 
 void ClearPdfState() {
+    CancelEmbeddedPdfLinkInteraction(g_hPdfView);
     StopPdfKeyboardScroll(g_hPdfView);
     StopPdfBitmapRetentionTimer();
     g_pdfWheelInput.Reset();
@@ -480,11 +431,10 @@ void ClearPdfState() {
     g_pendingInitialFitHeightPt = 0.0;
 }
 
-#include "pdf_view/annotation_store.cppinc"
 
-#include "pdf_view/layout_cache.cppinc"
+// layout_cache: own translation unit (layout_cache.cpp)
 
-static bool EnsureEditingTextBoxVisible(HWND hwnd, const wchar_t* reason, TextBoxRevealIntent intent) {
+bool EnsureEditingTextBoxVisible(HWND hwnd, const wchar_t* reason, TextBoxRevealIntent intent) {
     if (!hwnd || !g_pdf.editingText || g_pdf.editPage < 0) return false;
     const auto now = GetTickCount64();
     if (intent != TextBoxRevealIntent::TextInput && !g_pdfTextEditViewFollow.Following(now)) return false;
@@ -543,10 +493,10 @@ static bool EnsureEditingTextBoxVisible(HWND hwnd, const wchar_t* reason, TextBo
     return true;
 }
 
-#include "pdf_view/document_io.cppinc"
+// document_io: own translation unit (document_io.cpp)
 
-#include "pdf_view/zoom_flow.cppinc"
-#include "pdf_view/history_reveal.cppinc"
+// zoom_flow: own translation unit (zoom_flow.cpp)
+// history_reveal: own translation unit (history_reveal.cpp)
 
 #include "pdf_view/interaction_overlay.cppinc"
-#include "pdf_view/shape_rotation_interaction.cppinc"
+// shape_rotation_interaction: own translation unit (shape_rotation_interaction.cpp)

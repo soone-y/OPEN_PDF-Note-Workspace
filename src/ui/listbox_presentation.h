@@ -5,6 +5,8 @@
 
 namespace ui {
 
+void UpdateListBoxHorizontalExtent(HWND list);
+
 inline constexpr const wchar_t* kListBoxUpdateProperty = L"PdfNote.ListBoxUpdate";
 
 // The selection reconciler supplies the logical open index, independently of

@@ -97,6 +97,8 @@ $testSources = @(
     "src/note/note_export.cpp",
     "src/note/note_md4c_adapter.cpp",
     "src/note/note_parser.cpp",
+    "src/note/note_markdown_shortcut.cpp",
+    "src/note/note_input_assist.cpp",
     "src/math/math_render.cpp",
     "src/math/math_source.cpp",
     "src/note_view/note_math_preview.cpp",

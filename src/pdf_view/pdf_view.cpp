@@ -1,6 +1,9 @@
+#include "ui/annot_tool_presentation.h"
 // file: pdf_view/pdf_view.cpp
 #include "pdf_view/pdf_view.h"
+#include "pdf_view/pdf_view_internal.h"
 #include "core/workspace_layout.h"
+#include "core/ui_automation_build.h"
 #include "pdf_view/render_queue_policy.h"
 #include "pdf_view/scroll_travel.h"
 #include "pdf_view/text_edit_view_follow.h"
@@ -8,6 +11,7 @@
 #include "pdf_view/text_input_accessibility.h"
 #include "pdf_view/textbox_font_update.h"
 #include "pdf_view/text_coverage.h"
+#include "pdf_view/embedded_pdf_link.h"
 #include "pdf_view/worker_render.h"
 #include "pdf_view/path_multiply.h"
 #include "pdf_view/marker_composite.h"
@@ -16,6 +20,7 @@
 #include "ui/scroll_input_win32.h"
 #include "ui/empty_view_guide.h"
 #include "ui/gdi_scoped.h"
+#include "ui/window_dpi.h"
 #include "ui/shortcut_help.h"
 #include "core/annotation_rotation.h"
 #include "core/pdf_permissions.h"
@@ -30,6 +35,7 @@
 #include "math/math_render.h"
 #include "math/math_source.h"
 #include "file_output/file_output.h"
+#include "bridge/pdf_link_targets.h"
 #include "clrop/bridge.h"
 #include "clrop/json.h"
 #include "clrop/hash.h"
@@ -75,7 +81,6 @@
 #include <wincodec.h>
 
 // helper for translucent fill / strokes
-static const Annotation& ShapeRotationForPaint(const Annotation& view,Annotation& preview);
 static void FillRectAlpha(HDC hdc, const RECT& r, COLORREF color, BYTE alpha);
 static void FillTextMarker(HDC hdc, const RECT& rectangle, COLORREF color, BYTE alpha,
                            MarkerDisplayMode mode = MarkerDisplayMode::Multiply);
@@ -85,7 +90,6 @@ static void DrawMultiplyShape(HDC dc, ShapeKind kind, ShapeDrawMode drawMode, co
 static void DrawMultiplyStroke(HDC dc,const std::vector<POINT>& points,int penWidth,COLORREF color,BYTE alpha);
 static void TintRectTextPixels(HDC hdc, const RECT& r, COLORREF color,
                                const PageCache& page, int pageLeft, int pageTop);
-static bool EnsurePdfPageTextCoverage(int pageIndex);
 static double ContrastRatio(COLORREF a, COLORREF b);
 static int ColorChannelDistance(COLORREF a, COLORREF b);
 static COLORREF ReadableOverlayColorForBackground(COLORREF bg);
@@ -103,7 +107,6 @@ static void DrawTextBoxReadableBackground(HDC hdc, const RECT& r, const Annotati
 static TextBackgroundAssistMode CurrentTextBoxBackgroundAssistMode();
 static void DrawPolylineAlphaPx(HDC hdc, const std::vector<POINT>& pts, int penW, COLORREF color, BYTE alpha);
 static COLORREF DarkenColor(COLORREF c, double factor = 0.85);
-static void CommitTextEditing(HWND hwnd, bool commit);
 static std::uint64_t g_pdfTextInputGeneration = 0;
 static bool g_pdfTextInputPublished = false;
 static text_input_accessibility::Snapshot g_pdfTextInputLast;
@@ -111,11 +114,9 @@ static HRESULT ReadPdfTextInput(HWND hwnd, std::uint64_t generation,
                                text_input_accessibility::Snapshot* out) noexcept;
 static HRESULT ModifyPdfTextInput(HWND hwnd, std::uint64_t generation,
     text_input_accessibility::Action action, const std::wstring* value) noexcept;
-static void BeginPdfTextInputAccessibility(HWND hwnd) noexcept;
 static void EndPdfTextInputAccessibility(HWND hwnd) noexcept;
 static void NotifyPdfTextInputAccessibility(HWND hwnd) noexcept;
 static void StopPdfKeyboardScroll(HWND hwnd);
-static bool PtRectToClientRect(int pageIndex, double x1, double y1, double x2, double y2, RECT& out);
 static bool GetEditingInnerRectClient(RECT* outInner, int* outWidth);
 static bool GetEditingInnerRectLayout(RECT* outInner, int* outWidth);
 static bool BuildTextLayout(int innerWidth, const std::wstring& text, TextLayoutResult* out);
@@ -182,12 +183,9 @@ static void DrawShapeOutlineAlphaPx(HDC hdc, ShapeKind kind, const RECT& r, cons
                                     int penW, COLORREF color, BYTE alpha);
 static bool AnnotationIdExistsIn(const std::vector<Annotation>& annots, std::wstring_view id, int skipIndex = -1);
 static std::wstring GenerateUniqueAnnotationId(const std::vector<Annotation>& annots);
-static void EnsureAnnotationId(Annotation& ann, const std::vector<Annotation>& annots, int selfIndex = -1);
-static void EnsureAnnotationIds(std::vector<Annotation>& annots);
 static int FindAnnotIndexById(std::wstring_view id);
-static int FindAnnotIndexByIdOrFallback(const std::wstring& id, int fallbackIndex);
 
-static HWND PdfDialogOwner(HWND owner) {
+HWND PdfDialogOwner(HWND owner) {
     HWND candidate = owner ? owner : g_hPdfView;
     if (candidate && IsWindow(candidate)) {
         // Password and failure dialogs must disable the actual top-level owner.
@@ -240,12 +238,12 @@ static std::wstring GenerateUniqueAnnotationId(const std::vector<Annotation>& an
     }
 }
 
-static void EnsureAnnotationId(Annotation& ann, const std::vector<Annotation>& annots, int selfIndex) {
+void EnsureAnnotationId(Annotation& ann, const std::vector<Annotation>& annots, int selfIndex) {
     if (!ann.id.empty() && !AnnotationIdExistsIn(annots, ann.id, selfIndex)) return;
     ann.id = GenerateUniqueAnnotationId(annots);
 }
 
-static void EnsureAnnotationIds(std::vector<Annotation>& annots) {
+void EnsureAnnotationIds(std::vector<Annotation>& annots) {
     for (size_t i = 0; i < annots.size(); ++i) {
         EnsureAnnotationId(annots[i], annots, static_cast<int>(i));
     }
@@ -259,7 +257,7 @@ static int FindAnnotIndexById(std::wstring_view id) {
     return -1;
 }
 
-static int FindAnnotIndexByIdOrFallback(const std::wstring& id, int fallbackIndex) {
+int FindAnnotIndexByIdOrFallback(const std::wstring& id, int fallbackIndex) {
     int resolved = FindAnnotIndexById(id);
     if (resolved >= 0) return resolved;
     if (fallbackIndex >= 0 && fallbackIndex < static_cast<int>(g_annots.size())) {
@@ -268,8 +266,7 @@ static int FindAnnotIndexByIdOrFallback(const std::wstring& id, int fallbackInde
     return -1;
 }
 
-static void ShowPdfSoftNotice(HWND owner, const std::wstring& text,
-                              SoftNoticeKind kind = SoftNoticeKind::Info) {
+void ShowPdfSoftNotice(HWND owner, const std::wstring& text, SoftNoticeKind kind) {
     ShowSoftNotice(PdfDialogOwner(owner), text, kind);
 }
 
@@ -278,14 +275,14 @@ static void ShowPdfCopySuccessNotice(HWND owner) {
                       localization::Text(L"pdf.view.5b2faff96caf"),
                       SoftNoticeKind::Info);
 }
-static void ShowPdfMessageDialog(HWND owner, const std::wstring& title,
-                                 const std::wstring& message, SoftNoticeKind kind,
-                                 const std::vector<SilentDialogPath>& paths = {}) {
+void ShowPdfMessageDialog(HWND owner, const std::wstring& title,
+                          const std::wstring& message, SoftNoticeKind kind,
+                          const std::vector<SilentDialogPath>& paths) {
     ShowSilentMessageDialog(PdfDialogOwner(owner), title, message, kind, paths);
 }
 
 // Returns true only when the user explicitly requests a non-destructive reload.
-static bool PromptPdfOpenFailureReload(HWND owner, const std::wstring& title,
+bool PromptPdfOpenFailureReload(HWND owner, const std::wstring& title,
                                        const std::wstring& message) {
     const HWND dialogOwner = PdfDialogOwner(owner);
     const bool offerAbnormalExit = CanRequestManagedAbnormalExitFromDialog(dialogOwner,
@@ -308,13 +305,13 @@ static bool PromptPdfOpenFailureReload(HWND owner, const std::wstring& title,
     return result == SilentDialogResult::Yes;
 }
 
-static SilentDialogResult ShowPdfDialog(HWND owner, const SilentDialogOptions& options) {
+SilentDialogResult ShowPdfDialog(HWND owner, const SilentDialogOptions& options) {
     return ShowSilentDialog(PdfDialogOwner(owner), options);
 }
 
 static std::optional<std::string> g_pendingPdfOpenPasswordUtf8;
 
-static void QueuePdfOpenPasswordForNextLoad(const std::string& passwordUtf8) {
+void QueuePdfOpenPasswordForNextLoad(const std::string& passwordUtf8) {
     if (passwordUtf8.empty()) {
         SecureResetOptionalString(g_pendingPdfOpenPasswordUtf8);
     } else {
@@ -323,16 +320,20 @@ static void QueuePdfOpenPasswordForNextLoad(const std::string& passwordUtf8) {
     }
 }
 
-static std::optional<std::string> ConsumePendingPdfOpenPasswordUtf8() {
+bool HasPendingPdfOpenPassword() {
+    return g_pendingPdfOpenPasswordUtf8.has_value();
+}
+
+std::optional<std::string> ConsumePendingPdfOpenPasswordUtf8() {
     std::optional<std::string> password = std::move(g_pendingPdfOpenPasswordUtf8);
     // Ownership of the buffer moved to the return value. Reset only the empty shell.
     g_pendingPdfOpenPasswordUtf8.reset();
     return password;
 }
 
-static bool ConfirmPdfYesNo(HWND owner, const std::wstring& title, const std::wstring& message,
-                            SoftNoticeKind kind, SilentDialogResult defaultResult,
-                            SilentDialogResult escapeResult) {
+bool ConfirmPdfYesNo(HWND owner, const std::wstring& title, const std::wstring& message,
+                     SoftNoticeKind kind, SilentDialogResult defaultResult,
+                     SilentDialogResult escapeResult) {
     SilentDialogOptions options;
     options.title = title;
     options.message = message;
@@ -406,9 +407,7 @@ static bool ForwardWheelToDroppedCombo(UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 static std::vector<std::wstring> LayoutTextLinesWithFont(int innerWidth, const std::wstring& text, double fontPt, const std::wstring& fontName);
 static int TextBoxInnerWidthPx(const Annotation& ann);
-static void EnsureAnnotationTextLines(Annotation& ann);
 static void ReflowMovedTextBox(Annotation& ann);
-static void FinalizeTextBoxAnnotationLayout(Annotation& ann);
 static size_t FindLineForCaret(const std::vector<TextLineLayout>& lines, size_t caret);
 static size_t HitTestLineForX(const TextLineLayout& line, int x);
 static size_t HitTestCaretIndex(const TextLayoutResult& layout, const RECT& inner, const POINT& pt);
@@ -421,15 +420,12 @@ static bool RegisterTextBoxRapidClick(int pageIndex, double x1, double y1, doubl
 static bool CopyActiveTextBoxToClipboard(HWND hwnd);
 static void FinishTextBoxTripleClickCopy(HWND hwnd, bool commitActiveEdit);
 static bool CopyTextToClipboard(HWND hwnd, const std::wstring& text);
-static void ClearEditSelection();
 static bool HasEditSelection();
 static void SelectAllEditText();
 static bool DeleteEditSelection();
 static bool CopyEditSelectionToClipboard(HWND hwnd);
 bool PasteClipboardIntoActivePdfTextBox(HWND hwnd);
 static bool InlineCaretClientPoint(POINT& out, int* outLineHeight = nullptr);
-static void RecalcEditingTextboxSize(bool includeComp);
-struct TextBoxEditBounds { double left, top, right, bottom; };
 struct TextBoxEditGeometry {
     TextBoxEditBounds bounds{};
     TextLayoutResult layout;
@@ -439,47 +435,30 @@ struct TextBoxEditGeometry {
 [[nodiscard]] static bool TextBoxReeditHoverCaret(const Annotation& box, const POINT& hit,
     POINT& start, POINT& end, RECT& bounds, int& lineHeight, size_t* caretIndex = nullptr);
 [[nodiscard]] static int FindTextReeditAnnotation(int pageIndex, double px, double py);
-[[nodiscard]] static double TextBoxReeditLineHeightPt(const Annotation& ann);
 static bool EnlargeEditingTextBoxFont(HWND hwnd);
 static bool ShrinkEditingTextBoxFont(HWND hwnd);
 
-static void UpdateImeWindowPosition(HWND hwnd, bool updateCandidate);
 static bool IsImeOpen(HWND hwnd);
 static void DisablePdfViewIme(HWND hwnd);
-static void EnablePdfViewIme(HWND hwnd);
 static void ForceImeComplete(HWND hwnd, bool commit);
 static std::wstring BuildEditDisplayText(bool includeComp);
 static size_t EditIndexToDisplayIndex(size_t index);
 static size_t DisplayIndexToEditIndex(size_t index);
 static size_t EditCaretDisplayIndex();
 static bool EnsureEditLayoutCache(bool includeComp);
-static bool HitTestEditCaretFromClientPoint(const POINT& pt, size_t* outEditIndex, bool clampToOuter);
-static bool HitTestPagePoint(const POINT& pt, int& pageIndex, double& pdfX, double& pdfY, double& pageTopOut);
-static std::wstring NormalizeMathAnnotText(const Annotation& ann);
 static void DrawArrowLinePx(HDC hdc, const POINT& p1, const POINT& p2, int penW, COLORREF color, BYTE alpha,
                             ArrowHead arrowHead);
 static void DrawWaveLinePx(HDC hdc, const POINT& p1, const POINT& p2, int penW, COLORREF color, BYTE alpha);
 static std::vector<POINT> BuildWavePointsPx(const POINT& p1, const POINT& p2, double amplitude, double wavelength);
-static void DrawMagnifierLens(HDC hdc, const RECT& client);
-static void DrawEraserHitVisualization(HDC hdc, const RECT& client);
 void MarkAnnotsDirty(HWND owner);
-static void ClearTextBoxRasterCache();
 static void DrawTextBoxStable(HDC hdc, HDC scratchDc, const RECT& r, const Annotation& ann);
-static bool SaveAnnotHistoryIfNeeded();
-static bool LoadAnnotHistoryForCurrentPdf();
-static void MarkAnnotHistoryDirty();
-static void EnsurePdfViewFocus(HWND hwnd);
-static bool LoadImageDocument(HWND pdfWnd, const std::wstring& path);
 
 // Runtime projections are disposable. Persisted annotations/history stay in
 // the original page basis; view-only rotation never dirties the document.
-static bool EnsurePdfPageCoordinates(int pageIndex);
-static page_rotation::Point PdfPointForView(const PageCache& page, double x, double y);
-static void SetAnnotationInputBasis(Annotation& annotation);
 static bool g_pdfEditDrawLocal = false;
 
 // Begin-edit and hover use identical page-edge normalization without opening an editor.
-[[nodiscard]] static TextBoxEditBounds InitialTextBoxEditBounds(const PageCache& page, double anchorX,
+[[nodiscard]] TextBoxEditBounds InitialTextBoxEditBounds(const PageCache& page, double anchorX,
     double anchorY, double width, double height, int contentRotation) {
     double left = anchorX, top = anchorY, right = left + width, bottom = top - height;
     if (contentRotation == 0 && right > page.widthPt) {
@@ -546,7 +525,7 @@ static POINT EditingLogicalToClient(POINT point, bool inverse = false) {
     return TextBoxLogicalToClient(point, actual, logical, g_pdf.editContentRotation, inverse);
 }
 
-static void SetEditingAnnotationBounds(Annotation& annotation) {
+void SetEditingAnnotationBounds(Annotation& annotation) {
     annotation.contentRotation = g_pdf.editContentRotation;
     annotation_rotation::SetContentBounds(annotation,
         {std::min(g_pdf.editX1, g_pdf.editX2), std::max(g_pdf.editY1, g_pdf.editY2)},
@@ -554,7 +533,7 @@ static void SetEditingAnnotationBounds(Annotation& annotation) {
     SetAnnotationInputBasis(annotation);
 }
 
-static Annotation ProjectAnnotationForView(const Annotation& source) {
+Annotation ProjectAnnotationForView(const Annotation& source) {
     if (source.pageIndex < 0 || source.pageIndex >= static_cast<int>(g_pdf.pages.size())) return source;
     if (g_pdf.kind == DocKind::Pdf && !EnsurePdfPageCoordinates(source.pageIndex)) return source;
     const auto& page = g_pdf.pages[static_cast<size_t>(source.pageIndex)];
@@ -573,7 +552,7 @@ static const Annotation& AnnotationForView(const Annotation& source, Annotation&
     return storage;
 }
 
-static void SetAnnotationInputBasis(Annotation& annotation) {
+void SetAnnotationInputBasis(Annotation& annotation) {
     if (annotation.pageIndex < 0 || annotation.pageIndex >= static_cast<int>(g_pdf.pages.size())) return;
     if (g_pdf.kind == DocKind::Pdf && !EnsurePdfPageCoordinates(annotation.pageIndex)) return;
     const auto& page = g_pdf.pages[static_cast<size_t>(annotation.pageIndex)];
@@ -585,12 +564,14 @@ static void SetAnnotationInputBasis(Annotation& annotation) {
     annotation.basisOriginY = page.pdfOriginY;
 }
 
-static bool CanonicalizeAnnotation(Annotation& annotation) {
+bool CanonicalizeAnnotation(Annotation& annotation) {
     auto canonical = annotation_rotation::Canonical(annotation);
     if (!canonical) return false;
     annotation = std::move(*canonical);
     return true;
 }
+
+static void CancelEmbeddedPdfLinkInteraction(HWND hwnd);
 
 #include "pdf_view/navigation.cppinc"
 
@@ -605,7 +586,7 @@ void DismissPdfStartupGuide() {
 PdfEmptyGuideProvider g_pdfEmptyGuideProvider = nullptr;
 PdfHostBackgroundPainter g_pdfHostBackgroundPainter = nullptr;
 
-static bool ShouldShowEmptyViewGuide() {
+bool ShouldShowEmptyViewGuide() {
     if (!g_currentLecturePath.empty() || !g_currentSessionPath.empty() ||
         g_pdf.kind != DocKind::None || !g_currentNotePath.empty()) {
         DismissPdfStartupGuide();
@@ -613,12 +594,12 @@ static bool ShouldShowEmptyViewGuide() {
     return g_startupGuideVisibility.ShouldShow(g_config.emptyViewGuideMode);
 }
 
-#include "pdf_view/render.cppinc"
+// render: own translation unit (render.cpp)
 
 #include "pdf_view/input.cppinc"
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 #include "pdf_view/scroll_stability_tests.cppinc"
-#include "pdf_view/initial_viewport_work_tests.cppinc"
-#include "pdf_view/worker_concurrency_tests.cppinc"
+#endif
 
 // ---------------------------------------------------------------------
 // helper for translucent fill
@@ -1273,17 +1254,18 @@ static bool TryEllipseCorrection(const Annotation& source,
     const std::wstring style = NormalizeFreehandCorrectionStyle(g_config.freehandCorrectionStyle);
     const std::wstring fill = NormalizeFreehandCorrectionFill(g_config.freehandCorrectionFill);
     if (style == L"shape") {
-        ann.color = g_shapeColor;
-        ann.alpha = g_shapeAlpha;
-        ann.width = (g_lineWidthPt > 0.0) ? g_lineWidthPt : ann.width;
+        ann.color = annot_tool_styles::Current().shapeColor;
+        ann.alpha = annot_tool_styles::Current().shapeAlpha;
+        const double lineWidthPt = ToolWidthPtForMode(ToolMode::Line);
+        ann.width = (lineWidthPt > 0.0) ? lineWidthPt : ann.width;
     }
     if (fill == L"use_shape_setting") {
         ann.shapeDrawMode = g_shapeDrawMode;
-        ann.alpha = (ann.shapeDrawMode == ShapeDrawMode::Fill) ? g_shapeAlpha : ann.alpha;
+        ann.alpha = (ann.shapeDrawMode == ShapeDrawMode::Fill) ? annot_tool_styles::Current().shapeAlpha : ann.alpha;
     } else if (fill == L"always_fill") {
         ann.shapeDrawMode = ShapeDrawMode::Fill;
-        ann.alpha = g_shapeAlpha;
-        if (style != L"pen") ann.color = g_shapeColor;
+        ann.alpha = annot_tool_styles::Current().shapeAlpha;
+        if (style != L"pen") ann.color = annot_tool_styles::Current().shapeColor;
     }
     *out = ann;
     *confidence = score;
@@ -1409,17 +1391,18 @@ static bool TryPolygonShapeCorrection(const Annotation& source,
     const std::wstring style = NormalizeFreehandCorrectionStyle(g_config.freehandCorrectionStyle);
     const std::wstring fill = NormalizeFreehandCorrectionFill(g_config.freehandCorrectionFill);
     if (style == L"shape") {
-        ann.color = g_shapeColor;
-        ann.alpha = g_shapeAlpha;
-        ann.width = (g_lineWidthPt > 0.0) ? g_lineWidthPt : ann.width;
+        ann.color = annot_tool_styles::Current().shapeColor;
+        ann.alpha = annot_tool_styles::Current().shapeAlpha;
+        const double lineWidthPt = ToolWidthPtForMode(ToolMode::Line);
+        ann.width = (lineWidthPt > 0.0) ? lineWidthPt : ann.width;
     }
     if (fill == L"use_shape_setting") {
         ann.shapeDrawMode = g_shapeDrawMode;
-        ann.alpha = (ann.shapeDrawMode == ShapeDrawMode::Fill) ? g_shapeAlpha : ann.alpha;
+        ann.alpha = (ann.shapeDrawMode == ShapeDrawMode::Fill) ? annot_tool_styles::Current().shapeAlpha : ann.alpha;
     } else if (fill == L"always_fill") {
         ann.shapeDrawMode = ShapeDrawMode::Fill;
-        ann.alpha = g_shapeAlpha;
-        if (style != L"pen") ann.color = g_shapeColor;
+        ann.alpha = annot_tool_styles::Current().shapeAlpha;
+        if (style != L"pen") ann.color = annot_tool_styles::Current().shapeColor;
     }
     *out = ann;
     *confidence = score;
@@ -2036,7 +2019,7 @@ bool TryBuildCurrentAnnotationSaveSnapshot(std::vector<Annotation>* outAnnotatio
     return true;
 }
 
-static void CommitTextEditing(HWND hwnd, bool commit) {
+void CommitTextEditing(HWND hwnd, bool commit) {
     if (!g_pdf.editingText) return;
     ForceImeComplete(hwnd, commit);
     const bool editingExistingAnnot = g_editingExistingAnnot;
@@ -2157,7 +2140,7 @@ static void CommitTextEditing(HWND hwnd, bool commit) {
         g_textFontName = g_preEditToolbarState.textFontName;
         // Reediting never changes the creation size implicitly. Keep explicit
         // A/B choices made during editing instead of restoring a stale size.
-        g_textColor = g_preEditToolbarState.textColor;
+        StoreToolColorForMode(ToolMode::TextBox, g_preEditToolbarState.textColor);
         g_activeColor = ToolColorForMode(g_toolMode);
         g_textBoxReadableBackground = g_preEditToolbarState.readableBackground;
         g_textBoxReadableBackgroundInverted = g_preEditToolbarState.readableBackgroundInverted;
@@ -2426,7 +2409,7 @@ static void ReflowMovedTextBox(Annotation& ann) {
     }
 }
 
-static void FinalizeTextBoxAnnotationLayout(Annotation& ann) {
+void FinalizeTextBoxAnnotationLayout(Annotation& ann) {
     if (ann.type != Annotation::Type::TextBox) return;
     ann.textLines.clear();
     ReflowMovedTextBox(ann);
@@ -2467,7 +2450,7 @@ static int TextBoxInnerWidthPx(const Annotation& ann) {
     return std::max(1, inner);
 }
 
-static void EnsureAnnotationTextLines(Annotation& ann) {
+void EnsureAnnotationTextLines(Annotation& ann) {
     if (ann.type != Annotation::Type::TextBox) return;
     if (ann.pageIndex < 0 || ann.pageIndex >= static_cast<int>(g_pdf.pages.size())) return;
     int innerPx = TextBoxInnerWidthPx(ann);
@@ -2600,7 +2583,7 @@ static void TrimTextBoxRasterCacheIfNeeded() {
     }
 }
 
-static void ClearTextBoxRasterCache() {
+void ClearTextBoxRasterCache() {
     for (auto& kv : g_textBoxRasterCache) {
         FreeTextBoxRasterEntry(kv.second);
     }
@@ -2820,7 +2803,7 @@ static bool EnsureEditLayoutCache(bool includeComp) {
     return true;
 }
 
-static bool HitTestEditCaretFromClientPoint(const POINT& pt, size_t* outEditIndex, bool clampToOuter) {
+bool HitTestEditCaretFromClientPoint(const POINT& pt, size_t* outEditIndex, bool clampToOuter) {
     if (!outEditIndex || !g_pdf.editingText || g_pdf.editPage < 0) return false;
     RECT outer{};
     if (!EditingBoxClientRect(outer, true)) {
@@ -3038,7 +3021,7 @@ static HRESULT ReadPdfTextInput(HWND hwnd, std::uint64_t generation,
         out->value = g_pdf.editText;
         out->focused = GetFocus() == hwnd;
         out->enabled = IsWindowEnabled(hwnd) && IsWindowEnabled(GetAncestor(hwnd, GA_ROOT));
-        out->readOnly = IsPdfPreviewReadOnlyActive() || IsSaveTransactionRunning();
+        out->readOnly = IsSaveTransactionRunning();
         RECT bounds{}, client{}, visible{};
         if (EditingBoxClientRect(bounds) && GetClientRect(hwnd, &client)) {
             out->offscreen = !IsWindowVisible(hwnd) || !IntersectRect(&visible, &bounds, &client);
@@ -3071,7 +3054,7 @@ static void NotifyPdfTextInputAccessibility(HWND hwnd) noexcept {
     if (focused) NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, CHILDID_SELF);
 }
 
-static void BeginPdfTextInputAccessibility(HWND hwnd) noexcept {
+void BeginPdfTextInputAccessibility(HWND hwnd) noexcept {
     ++g_pdfTextInputGeneration;
     g_pdfTextInputPublished = true;
     g_pdfTextInputLast = {};
@@ -3163,7 +3146,7 @@ static void FinishTextBoxTripleClickCopy(HWND hwnd, bool commitActiveEdit) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-static void ClearEditSelection() {
+void ClearEditSelection() {
     g_pdf.editSelStart = g_pdf.editCaret;
     g_pdf.editSelEnd = g_pdf.editCaret;
 }
@@ -3300,7 +3283,7 @@ static bool InlineCaretClientPoint(POINT& out, int* outLineHeight) {
     return true;
 }
 
-static void UpdateImeWindowPosition(HWND hwnd, bool updateCandidate) {
+void UpdateImeWindowPosition(HWND hwnd, bool updateCandidate) {
     if (!hwnd || !g_pdf.editingText) return;
     RECT inner{};
     int innerWidth = 0;
@@ -3383,7 +3366,7 @@ static void DisablePdfViewIme(HWND hwnd) {
 }
 
 // Enable IME for PDF view when editing text.
-static void EnablePdfViewIme(HWND hwnd) {
+void EnablePdfViewIme(HWND hwnd) {
     if (!hwnd) return;
     // Re-associate default IME context to enable IME input.
     if (ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT)) {
@@ -3527,7 +3510,7 @@ static void ForceImeComplete(HWND hwnd, bool commit) {
     return true;
 }
 
-static void RecalcEditingTextboxSize(bool includeComp) {
+void RecalcEditingTextboxSize(bool includeComp) {
     if (!g_pdf.editingText || g_pdf.editPage < 0 ||
         g_pdf.editPage >= static_cast<int>(g_pdf.pages.size())) return;
     Annotation box;
@@ -3613,14 +3596,7 @@ static void RecalcEditingTextboxSize(bool includeComp) {
 // mode buttons
 // ---------------------------------------------------------------------
 void SetModeButtons() {
-    const bool previewReadOnly = IsPdfPreviewReadOnlyActive();
-    ToolMode displayMode = g_toolMode;
-    const auto previewAllowsTool = [](ToolMode mode) {
-        return mode == ToolMode::Select || mode == ToolMode::Pan || mode == ToolMode::Magnifier;
-    };
-    if (previewReadOnly && !previewAllowsTool(displayMode)) {
-        displayMode = ToolMode::Pan;
-    }
+    const ToolMode displayMode = g_toolMode;
     if (g_hBtnModeSelect)
         SendMessageW(g_hBtnModeSelect, BM_SETCHECK,
                      displayMode == ToolMode::Select ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -3683,34 +3659,33 @@ void SetModeButtons() {
         SendMessageW(g_hChkPanMouseWheelZoom, BM_SETCHECK,
                      g_config.panMouseWheelZoom ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    const BOOL previewAllowsAnnot = previewReadOnly ? FALSE : TRUE;
-    if (g_hBtnModeMarker) EnableWindow(g_hBtnModeMarker, previewAllowsAnnot);
-    if (g_hBtnModeFreehand) EnableWindow(g_hBtnModeFreehand, previewAllowsAnnot);
-    if (g_hBtnModeText) EnableWindow(g_hBtnModeText, previewAllowsAnnot);
-    if (g_hBtnModeShape) EnableWindow(g_hBtnModeShape, previewAllowsAnnot);
-    if (g_hBtnModeEraser) EnableWindow(g_hBtnModeEraser, previewAllowsAnnot);
-    if (g_hComboFont) EnableWindow(g_hComboFont, previewAllowsAnnot);
-    if (g_hComboFontSize) EnableWindow(g_hComboFontSize, previewAllowsAnnot);
-    if (g_hComboFontSizeAlt) EnableWindow(g_hComboFontSizeAlt, previewAllowsAnnot);
-    if (g_hRadioFontSizeSlotA) EnableWindow(g_hRadioFontSizeSlotA, previewAllowsAnnot);
-    if (g_hRadioFontSizeSlotB) EnableWindow(g_hRadioFontSizeSlotB, previewAllowsAnnot);
-    if (g_hChkTextReadableBackground) EnableWindow(g_hChkTextReadableBackground, previewAllowsAnnot);
-    if (g_hRadioTextReadableBackgroundNormal) EnableWindow(g_hRadioTextReadableBackgroundNormal, previewAllowsAnnot);
-    if (g_hRadioTextReadableBackgroundInverted) EnableWindow(g_hRadioTextReadableBackgroundInverted, previewAllowsAnnot);
-    if (g_hChkTextAutoWrap) EnableWindow(g_hChkTextAutoWrap, previewAllowsAnnot);
-    if (g_hChkPanMouseWheelZoom) EnableWindow(g_hChkPanMouseWheelZoom, previewAllowsAnnot);
-    if (g_hComboWidth) EnableWindow(g_hComboWidth, previewAllowsAnnot);
-    if (g_hComboMarkerAlpha) EnableWindow(g_hComboMarkerAlpha, previewAllowsAnnot);
-    if (g_hComboAnnotMethod) EnableWindow(g_hComboAnnotMethod, previewAllowsAnnot);
-    if (g_hComboMarkerTextStyle) EnableWindow(g_hComboMarkerTextStyle, previewAllowsAnnot);
-    if (g_hComboLineDashStyle) EnableWindow(g_hComboLineDashStyle, previewAllowsAnnot);
-    if (g_hComboShapeKind) EnableWindow(g_hComboShapeKind, previewAllowsAnnot);
-    if (g_hComboShapeDrawMode) EnableWindow(g_hComboShapeDrawMode, previewAllowsAnnot);
-    if (g_hAnnotShow) EnableWindow(g_hAnnotShow, previewAllowsAnnot);
-    if (g_hAnnotSettings) EnableWindow(g_hAnnotSettings, previewAllowsAnnot);
-    if (g_hAnnotClear) EnableWindow(g_hAnnotClear, previewAllowsAnnot);
-    if (g_hAnnotList) EnableWindow(g_hAnnotList, previewAllowsAnnot);
-    if (g_hAnnotSummary) { EnableWindow(g_hAnnotSummary, previewAllowsAnnot); ShowWindow(g_hAnnotSummary, SW_HIDE); }
+    if (g_hBtnModeMarker) EnableWindow(g_hBtnModeMarker, TRUE);
+    if (g_hBtnModeFreehand) EnableWindow(g_hBtnModeFreehand, TRUE);
+    if (g_hBtnModeText) EnableWindow(g_hBtnModeText, TRUE);
+    if (g_hBtnModeShape) EnableWindow(g_hBtnModeShape, TRUE);
+    if (g_hBtnModeEraser) EnableWindow(g_hBtnModeEraser, TRUE);
+    if (g_hComboFont) EnableWindow(g_hComboFont, TRUE);
+    if (g_hComboFontSize) EnableWindow(g_hComboFontSize, TRUE);
+    if (g_hComboFontSizeAlt) EnableWindow(g_hComboFontSizeAlt, TRUE);
+    if (g_hRadioFontSizeSlotA) EnableWindow(g_hRadioFontSizeSlotA, TRUE);
+    if (g_hRadioFontSizeSlotB) EnableWindow(g_hRadioFontSizeSlotB, TRUE);
+    if (g_hChkTextReadableBackground) EnableWindow(g_hChkTextReadableBackground, TRUE);
+    if (g_hRadioTextReadableBackgroundNormal) EnableWindow(g_hRadioTextReadableBackgroundNormal, TRUE);
+    if (g_hRadioTextReadableBackgroundInverted) EnableWindow(g_hRadioTextReadableBackgroundInverted, TRUE);
+    if (g_hChkTextAutoWrap) EnableWindow(g_hChkTextAutoWrap, TRUE);
+    if (g_hChkPanMouseWheelZoom) EnableWindow(g_hChkPanMouseWheelZoom, TRUE);
+    if (g_hComboWidth) EnableWindow(g_hComboWidth, TRUE);
+    if (g_hComboMarkerAlpha) EnableWindow(g_hComboMarkerAlpha, TRUE);
+    if (g_hComboAnnotMethod) EnableWindow(g_hComboAnnotMethod, TRUE);
+    if (g_hComboMarkerTextStyle) EnableWindow(g_hComboMarkerTextStyle, TRUE);
+    if (g_hComboLineDashStyle) EnableWindow(g_hComboLineDashStyle, TRUE);
+    if (g_hComboShapeKind) EnableWindow(g_hComboShapeKind, TRUE);
+    if (g_hComboShapeDrawMode) EnableWindow(g_hComboShapeDrawMode, TRUE);
+    if (g_hAnnotShow) EnableWindow(g_hAnnotShow, TRUE);
+    if (g_hAnnotSettings) EnableWindow(g_hAnnotSettings, TRUE);
+    if (g_hAnnotClear) EnableWindow(g_hAnnotClear, TRUE);
+    if (g_hAnnotList) EnableWindow(g_hAnnotList, TRUE);
+    if (g_hAnnotSummary) { EnableWindow(g_hAnnotSummary, TRUE); ShowWindow(g_hAnnotSummary, SW_HIDE); }
 }
 
 
@@ -3819,5 +3794,7 @@ bool RotateRemainingPdfPagesView(HWND pdfWnd, int quarterTurns, bool reset, PdfP
     return RotatePdfPageViews(pdfWnd, quarterTurns, reset, PdfPageRotationScope::Remaining, mode);
 }
 
+#if PDF_NOTE_ENABLE_UI_AUTOMATION
 #include "pdf_view/page_rotation_tests.cppinc"
 #include "pdf_view/annotation_page_target_tests.cppinc"
+#endif

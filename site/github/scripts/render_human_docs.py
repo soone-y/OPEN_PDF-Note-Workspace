@@ -12,6 +12,7 @@ render_human_docs.py
 import sys
 import re
 import html
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote
@@ -467,12 +468,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       footer {{ margin-top: 26px; }}
     }}
 /* Shared interaction colors: destinations, local actions, and opened sections. */
-:root {{ --action:#007a59; --external-link:#1d50dd; --opened:#a16635; }}
+:root {{ --action:#007a59; --page-link:var(--link); --opened:#a16635; }}
 html[data-contrast="high"] {{ --action:#00573f; --opened:#9a4e00; }}
-:root a[href] {{ --destination:var(--action); color:var(--destination); }}
-:root a:is([href^="http://"],[href^="https://"],[href^="//"]) {{ --destination:var(--external-link); }}
-:root a[data-link-kind="internal"] {{ --destination:var(--action); }}
-:root a[data-link-kind="external"] {{ --destination:var(--external-link); }}
+:root a[href] {{ --destination:var(--page-link); color:var(--destination); }}
+:root a:is([href^="#"],[href=""]) {{ --destination:var(--action); }}
+:root a[data-link-kind="same-page"] {{ --destination:var(--action); }}
+:root a[data-link-kind="other-page"] {{ --destination:var(--page-link); }}
 :root a[href]:focus-visible {{ outline-color:var(--destination); }}
 :root summary {{ color:var(--action); }}
 :root details > summary:hover {{ color:var(--action); }}
@@ -547,10 +548,12 @@ html[data-contrast="high"] {{ --action:#00573f; --opened:#9a4e00; }}
   const canonical = document.querySelector('link[rel="canonical"]');
   if (canonical) {{
     const base = new URL(canonical.href);
+    const pagePath = url => url.pathname.replace(/\\/index\\.html$/, '/');
     document.querySelectorAll('a[href]').forEach(link => {{
       try {{
         const target = new URL(link.getAttribute('href'), base);
-        link.dataset.linkKind = target.origin === base.origin ? 'internal' : 'external';
+        const samePage = target.origin === base.origin && pagePath(target) === pagePath(base);
+        link.dataset.linkKind = samePage ? 'same-page' : 'other-page';
       }} catch (_) {{ /* Leave malformed destinations to the existing link validator. */ }}
     }});
   }}
@@ -1288,17 +1291,23 @@ def navigation_html(*, root_rel: str, rel_path: Path) -> str:
 
 
 def page_update_html(update: dict[str, str] | None, language_code: str) -> str:
-    """原稿の最終更新日時と、その時点の版を1行で示す。更新を見直す目安にする。"""
-    if not update or not update.get("datetime"):
+    """原稿と共通表示処理の履歴を分け、確定済み日時だけをJSTで示す。"""
+    if not update:
         return ""
-    stamp = update["datetime"]
-    match = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})", stamp)
-    if not match:
-        return ""
-    shown = f"{match.group(1)} {match.group(2)}"
+    def time_html(stamp: str) -> str:
+        try:
+            value = datetime.fromisoformat(stamp)
+        except ValueError:
+            return ""
+        if value.utcoffset() is None:
+            return ""
+        local = value.astimezone(timezone(timedelta(hours=9)))
+        return (f'<time datetime="{local.isoformat(timespec="seconds")}">'
+                f'{local:%Y-%m-%d %H:%M} JST</time>')
+
     version = update.get("version", "")
     english = language_code == "en"
-    label = "Last updated" if english else "最終更新"
+    label = "Source updated" if english else "原稿更新"
     # release: その版に含まれる / after: その版の公開後の更新 / at: その時点の版（タグがない履歴）
     kind = update.get("version_kind", "at")
     v = f"v{html.escape(version)}"
@@ -1309,8 +1318,18 @@ def page_update_html(update: dict[str, str] | None, language_code: str) -> str:
     else:
         version_text = f"as of {v}" if english else f"{v} 時点"
     version_html = f' <span class="doc-updated-version">({version_text})</span>' if version else ""
-    return (f'<p class="doc-updated">{label} <time datetime="{html.escape(stamp)}">{shown}</time>'
-            f"{version_html}</p>")
+    pending = "Uncommitted changes (date not finalized)" if english else "未コミットの変更あり（日時未確定）"
+    lines = []
+    if update.get("state") == "uncommitted":
+        lines.append(f"{label} {pending}")
+    elif source_time := time_html(update.get("datetime", "")):
+        lines.append(f"{label} {source_time}{version_html}")
+    presentation_label = "Presentation updated" if english else "表示・構成更新"
+    if update.get("presentation_state") == "uncommitted":
+        lines.append(f"{presentation_label} {pending}")
+    elif presentation_time := time_html(update.get("presentation_datetime", "")):
+        lines.append(f"{presentation_label} {presentation_time}")
+    return '<p class="doc-updated">' + '<br>'.join(lines) + '</p>' if lines else ""
 
 
 def convert_md_file_to_html(md_path: Path, site_dir: Path,

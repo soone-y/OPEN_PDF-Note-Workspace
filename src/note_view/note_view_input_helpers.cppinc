@@ -140,7 +140,7 @@ static bool HandleNoteCtrlUndoRedo(HWND hWnd, WPARAM wParam, bool* outTextChange
 
 static std::wstring GetEditTextRangeForIndexing(HWND hWnd, size_t start, size_t end) {
     if (!hWnd || end <= start) return L"";
-    if (IsRichEditControl(hWnd)) {
+    if (note_view::IsRichEditControl(hWnd)) {
         const LONG cpMin = static_cast<LONG>(std::clamp<size_t>(start, 0, static_cast<size_t>(LONG_MAX)));
         const LONG cpMax = static_cast<LONG>(std::clamp<size_t>(end, start, static_cast<size_t>(LONG_MAX)));
         if (cpMax <= cpMin) return L"";
@@ -155,7 +155,7 @@ static std::wstring GetEditTextRangeForIndexing(HWND hWnd, size_t start, size_t 
         // RichEdit positions use one code unit per hard break. Normalize the
         // returned transport text to the same LF representation as TextEdit
         // and NoteTextCore before any local mutation validation compares it.
-        return NormalizeTextForNoteIndexing(std::move(text));
+        return note::NormalizeNoteIndexingText(text);
     }
 
     std::wstring text = GetEditTextForIndexing(hWnd);
@@ -324,7 +324,7 @@ static bool TryGetNativeNoteCaretRect(HWND hWnd, RECT* outRect) {
                      reinterpret_cast<WPARAM>(&selStart),
                      reinterpret_cast<LPARAM>(&selEnd));
         POINT charPos{};
-        if (!GetCharPos(hWnd, static_cast<size_t>(std::max(selStart, selEnd)), &charPos)) {
+        if (!note_view::GetCharPos(hWnd, static_cast<size_t>(std::max(selStart, selEnd)), &charPos)) {
             return false;
         }
         pt = charPos;
@@ -505,7 +505,7 @@ void SyncNoteImeCandidateWindowToCaret(HWND hWnd, DWORD candidateMask) {
 // At most two origin corrections are allowed (RichEdit rounds scroll and
 // insets). Accessibility alignment must never withdraw a valid paint frame.
 [[nodiscard]] static bool SyncNativeNoteTextAnchor(HWND hWnd, const RECT& target) {
-    if (!IsRichEditControl(hWnd)) return true;
+    if (!note_view::IsRichEditControl(hWnd)) return true;
     auto& context = GetViewContext(hWnd);
     if (context.finalNativeTextOriginSyncInProgress || context.finalNativeFallbackFormatSyncInProgress) return true;
     context.finalNativeTextOriginSyncInProgress = true;
@@ -986,7 +986,7 @@ static bool ResolveNoteLineSelectionHit(HWND hWnd,
             LRESULT lineLenRes = SendMessageW(hWnd, EM_LINELENGTH, static_cast<WPARAM>(lineStartRes), 0);
             if (lineLenRes < 0) lineLenRes = 0;
             lineEnd = lineStart + static_cast<size_t>(lineLenRes);
-            if (!GetCharPos(hWnd, lineStart, &linePos)) return false;
+            if (!note_view::GetCharPos(hWnd, lineStart, &linePos)) return false;
             top = linePos.y;
             bottom = top + lineHeight;
             if (line < maxLine) {
@@ -994,7 +994,7 @@ static bool ResolveNoteLineSelectionHit(HWND hWnd,
                 if (nextStartRes >= 0) {
                     nextStart = static_cast<size_t>(nextStartRes);
                     POINT nextPos{};
-                    if (GetCharPos(hWnd, nextStart, &nextPos) && nextPos.y > top) {
+                    if (note_view::GetCharPos(hWnd, nextStart, &nextPos) && nextPos.y > top) {
                         bottom = nextPos.y;
                     }
                 }
@@ -1027,7 +1027,7 @@ static bool ResolveNoteLineSelectionHit(HWND hWnd,
     };
 
     int candidate = -1;
-    if (IsRichEditControl(hWnd)) {
+    if (note_view::IsRichEditControl(hWnd)) {
         POINTL pt{clientX, clientY};
         LRESULT res = SendMessageW(hWnd, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&pt));
         if (res >= 0) {
@@ -1651,17 +1651,28 @@ static bool BeginNoteSearchFromInsertMode(HWND hWnd, bool backward) {
 }
 
 static bool ReplaceCurrentNoteSearchHit(HWND hWnd) {
-    if (!hWnd || !g_noteSearchHitActive || g_noteSearchHitEnd <= g_noteSearchHitStart) return false;
+    const auto hit = g_noteFind.CurrentHit();
+    if (!hWnd || !hit || hit->end <= hit->start) return false;
+    const note::NoteDerivedSnapshotIdentity source{
+        CurrentNoteTextCoreOwner(), CurrentNoteTextCoreRevision()};
     std::wstring replacement;
     if (!PromptSimpleText(GetParent(hWnd),
                           localization::Text(L"note.replace_current_search_hit").c_str(),
                           L"", replacement)) {
         return true;
     }
+    const auto current = g_noteFind.CurrentHit();
+    const note::NoteDerivedSnapshotIdentity currentSource{
+        CurrentNoteTextCoreOwner(), CurrentNoteTextCoreRevision()};
+    if (!current || currentSource != source ||
+        current->start != hit->start || current->end != hit->end ||
+        current->fromSearchWindow != hit->fromSearchWindow) {
+        return true;
+    }
     SendMessageW(hWnd, EM_SETSEL,
-                 static_cast<WPARAM>(g_noteSearchHitStart),
-                 static_cast<LPARAM>(g_noteSearchHitEnd));
-    const DWORD after = static_cast<DWORD>(g_noteSearchHitStart + NormalizeTextForNoteIndexing(replacement).size());
+                 static_cast<WPARAM>(hit->start),
+                 static_cast<LPARAM>(hit->end));
+    const DWORD after = static_cast<DWORD>(hit->start + note::NormalizeNoteIndexingText(replacement).size());
     RegisterExpectedCurrentNoteSelectionReplacement(hWnd, replacement, after, after);
     SendMessageW(hWnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()));
     ClearSearchHitHighlight(false);
@@ -1670,19 +1681,7 @@ static bool ReplaceCurrentNoteSearchHit(HWND hWnd) {
 }
 
 static LRESULT DispatchNoteImeToNative(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto& context = GetViewContext(hWnd);
-    const bool previous = context.imeNativeDispatchInProgress;
-    context.imeNativeDispatchInProgress = true;
-    struct ScopedNativeImeDispatch {
-        HWND window;
-        bool previous;
-        ~ScopedNativeImeDispatch() {
-            // Native dispatch may destroy a window. Do not retain a context
-            // reference or recreate it when unwinding an ended view.
-            const auto found = g_viewContexts.find(window);
-            if (found != g_viewContexts.end()) found->second.imeNativeDispatchInProgress = previous;
-        }
-    } scope{hWnd, previous};
+    ScopedNoteNativeImeDispatch scope(hWnd);
     return CallWindowProcW(g_oldNoteProc, hWnd, msg, wParam, lParam);
 }
 
@@ -1819,7 +1818,7 @@ static bool GetNoteCurrentLineBand(HWND hWnd, RECT* outBand) {
     LRESULT lineStart = SendMessageW(hWnd, EM_LINEINDEX, static_cast<WPARAM>(line), 0);
     if (lineStart < 0) return false;
     POINT pos{};
-    if (!GetCharPos(hWnd, static_cast<size_t>(lineStart), &pos)) return false;
+    if (!note_view::GetCharPos(hWnd, static_cast<size_t>(lineStart), &pos)) return false;
 
     HDC metricDc = GetDC(hWnd);
     int lineH = ScaleY(hWnd, 18);
@@ -1874,7 +1873,7 @@ static void DrawNoteEditVisualAssistOverlay(HWND hWnd, HDC hdc) {
         if (lineStartRes < 0) continue;
         size_t lineStart = static_cast<size_t>(lineStartRes);
         POINT linePos{};
-        if (!GetCharPos(hWnd, lineStart, &linePos)) continue;
+        if (!note_view::GetCharPos(hWnd, lineStart, &linePos)) continue;
         if (g_noteShowLineNumbers) {
             std::wstring num = std::to_wstring(line + 1);
             int gutter = std::max(ScaleY(hWnd, 18), GetNoteLineNumberGutterWidth(hWnd));
@@ -1898,14 +1897,14 @@ static void DrawNoteEditVisualAssistOverlay(HWND hWnd, HDC hdc) {
             const wchar_t ch = lineText[offset];
             if (ch != L' ' && ch != L'\t' && ch != 0x3000) continue;
             POINT p{};
-            if (!GetCharPos(hWnd, lineStart + offset, &p)) continue;
+            if (!note_view::GetCharPos(hWnd, lineStart + offset, &p)) continue;
             const wchar_t* mark = (ch == L'\t') ? L"\u2192" : L"\u00b7";
             TextOutW(hdc, p.x, p.y, mark, 1);
         }
         if (!lineText.empty() && IsNoteLineBreakChar(lineText.back())) {
             POINT p{};
             const size_t breakIndex = lineStart + lineText.size() - 1;
-            if (GetCharPos(hWnd, breakIndex, &p)) {
+            if (note_view::GetCharPos(hWnd, breakIndex, &p)) {
                 TextOutW(hdc, p.x, p.y, L"\u00b6", 1);
             }
         }

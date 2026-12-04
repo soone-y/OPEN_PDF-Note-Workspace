@@ -79,12 +79,12 @@
     html[data-contrast="high"] { --page:#fff; --card:#fff; --ink:#111; --subtle:#292929; --line:#222; --green:#006b4d; --peach:#9a4e00; --blue:#123bb1; --green-wash:#fff; }
     @media(max-width:640px) { body { padding:18px; } main { padding-top:0; } .guide-groups { grid-template-columns:1fr; gap:26px; } .entry-list a { grid-template-columns:1fr; gap:3px; } .site-menu nav { width:min(360px,calc(100vw - 36px)); } }
 /* Shared interaction colors: destinations, local actions, and opened sections. */
-:root { --action:#007a59; --external-link:#1d50dd; --opened:#a16635; }
+:root { --action:#007a59; --page-link:#1d50dd; --opened:#a16635; }
 html[data-contrast="high"] { --action:#00573f; --opened:#9a4e00; }
-:root a[href] { --destination:var(--action); color:var(--destination); }
-:root a:is([href^="http://"],[href^="https://"],[href^="//"]) { --destination:var(--external-link); }
-:root a[data-link-kind="internal"] { --destination:var(--action); }
-:root a[data-link-kind="external"] { --destination:var(--external-link); }
+:root a[href] { --destination:var(--page-link); color:var(--destination); }
+:root a:is([href^="#"],[href=""]) { --destination:var(--action); }
+:root a[data-link-kind="same-page"] { --destination:var(--action); }
+:root a[data-link-kind="other-page"] { --destination:var(--page-link); }
 :root a[href]:focus-visible { outline-color:var(--destination); }
 :root summary { color:var(--action); }
 :root details > summary:hover { color:var(--action); }
@@ -121,7 +121,7 @@ html[data-contrast="high"] { --action:#00573f; --opened:#9a4e00; }
     </div>
     <h1>PDF Note Workspace<small>Documentation</small></h1>
     <p class="lead">Choose a guide for the task you want to do. Start with setup if you have just downloaded the app; use the recovery guide if you need to protect or restore your work.</p>
-    <p class="version-note">These documents describe the latest version. In older versions, screen names, storage locations and other details may differ; see <a href="../docs/en/Getting_Started.html#6-update-the-application">Update the application</a>. Each document shows its last update and version under its title.</p>
+    <p class="version-note">These documents describe the latest version. In older versions, screen names, storage locations and other details may differ; see <a href="../docs/en/Getting_Started.html#6-update-the-application">Update the application</a>. Each title is followed by the source update (with its version) and the shared presentation update, shown in JST. These are not dates of verification against the application.</p>
     <div class="external-links"><a href="https://pdf-note-workspace.soone-y.com/">Product site</a><a href="https://github.com/soone-y/OPEN_PDF-Note-Workspace/releases">Get the release</a><a href="https://github.com/soone-y/OPEN_PDF-Note-Workspace">GitHub repository</a></div>
     <ul class="entry-list">
      <li><a href="../docs/en/Getting_Started.html"><strong>Set up and open the app</strong><span>Choose Full or Lite, extract the ZIP, and try the included samples.</span></a></li>
@@ -294,10 +294,12 @@ html[data-contrast="high"] { --action:#00573f; --opened:#9a4e00; }
   const canonical = document.querySelector('link[rel="canonical"]');
   if (canonical) {
     const base = new URL(canonical.href);
+    const pagePath = url => url.pathname.replace(/\/index\.html$/, '/');
     document.querySelectorAll('a[href]').forEach(link => {
       try {
         const target = new URL(link.getAttribute('href'), base);
-        link.dataset.linkKind = target.origin === base.origin ? 'internal' : 'external';
+        const samePage = target.origin === base.origin && pagePath(target) === pagePath(base);
+        link.dataset.linkKind = samePage ? 'same-page' : 'other-page';
       } catch (_) { /* Leave malformed destinations to the existing link validator. */ }
     });
   }

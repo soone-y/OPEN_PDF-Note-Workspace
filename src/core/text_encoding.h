@@ -100,6 +100,16 @@ inline std::optional<std::wstring> DecodeUtf8Strict(std::string_view bytes) {
     return text;
 }
 
+inline std::wstring DecodeUtf8WithReplacement(std::string_view bytes) {
+    if (bytes.empty()) return {};
+    const int length = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()),
+                                           nullptr, 0);
+    std::wstring text(length, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()),
+                        text.data(), length);
+    return text;
+}
+
 inline bool DecodeUtf16(std::string_view bytes, bool littleEndian, std::wstring* out) {
     if (!out || (bytes.size() % 2) != 0) return false;
     out->clear();

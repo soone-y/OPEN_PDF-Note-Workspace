@@ -1,6 +1,6 @@
 // file: pdf_view/document_io.cpp
-// NOTE: This file is intentionally included by `src/pdf_view/pdf_view.cpp` to keep the build as a
-// single translation unit while physically splitting responsibilities.
+// NOTE: Built as its own translation unit by `src/pdf_view/document_io.cpp`; shared
+// declarations live in `src/pdf_view/pdf_view_internal.h`.
 
 #include "core/preview_trace.h"
 #include "core/localization.h"
@@ -119,7 +119,7 @@ static bool PromptPasswordForPdfOpen(HWND pdfWnd,
     return true;
 }
 
-static bool LoadImageDocument(HWND pdfWnd, const std::wstring& path) {
+bool LoadImageDocument(HWND pdfWnd, const std::wstring& path) {
     int reloadPromptCount = 0;
     for (;;) {
         ClearPdfState();
@@ -327,28 +327,6 @@ bool LoadPdfDocument(HWND pdfWnd, const std::wstring& path) {
     g_pendingInitialFitWidthPt = 0.0;
     g_pendingInitialFitHeight = false;
     g_pendingInitialFitHeightPt = 0.0;
-    if (g_pdf.pageCount > 0) {
-        double wPt = 0.0, hPt = 0.0;
-        bool gotPageSize = false;
-        {
-            std::lock_guard<std::recursive_mutex> pdfiumLock(g_pdfiumMutex);
-            gotPageSize = FPDF_GetPageSizeByIndex(g_pdf.doc, 0, &wPt, &hPt);
-        }
-        if (gotPageSize) {
-            PdfFlowMode mode = CurrentFlowMode();
-            if (FlowIsVertical(mode)) {
-                if (wPt > 0.0) {
-                    g_pendingInitialFitWidth = true;
-                    g_pendingInitialFitWidthPt = wPt;
-                }
-            } else {
-                if (hPt > 0.0) {
-                    g_pendingInitialFitHeight = true;
-                    g_pendingInitialFitHeightPt = hPt;
-                }
-            }
-        }
-    }
     // NOTE(user request(u-za-dayo)): Keep the first layout pass at scale=1.0 before initial fit.
     // This can briefly show the horizontal scrollbar, and we intentionally keep it
     // as a lightweight "loading in progress" visual cue during PDF switching.
@@ -357,7 +335,7 @@ bool LoadPdfDocument(HWND pdfWnd, const std::wstring& path) {
         // Scrollbar changes can synchronously send WM_SIZE. Keep initial fit
         // and restoration pending until the complete page layout is available.
         PdfInitialViewportUpdateGuard viewportGuard;
-        BuildPageCaches(pdfWnd);
+        BuildInitialPdfPageCaches(pdfWnd);
     }
     if (!g_pendingInitialFitWidth && !g_pendingInitialFitHeight) {
         UpdatePdfVirtualScrollCaches(pdfWnd);

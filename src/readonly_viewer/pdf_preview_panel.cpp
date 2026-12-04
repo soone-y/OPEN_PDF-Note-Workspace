@@ -1,7 +1,10 @@
 ﻿#include "pdf_preview_panel.h"
 #include "pdf_view_position.h"
-#include "pdf_region_selection.h"
+#include "pdf_text_selection.h"
+#include "pdf_view/embedded_pdf_link.h"
 #include "theme/built_in_theme.h"
+#include "theme/readonly_viewer_theme.h"
+#include "core/windows_command_line.h"
 #include "clrop/json.h"
 #include "clrop/rotation.h"
 #include "clrop/pdf_identity.h"
@@ -272,18 +275,17 @@ struct ViewerState {
     POINT lastMouse{0, 0};
     int selectedPage = -1;
     int selectedItem = -1;
-    bool selectingRect = false;
-    bool hasRectSelection = false;
-    page_rotation::Point selectionAnchorPt{};
-    POINT selectionCurrent{};
+    bool selectingText = false;
     int selectionPage = -1;
-    double selectionLeftPt = 0.0;
-    double selectionTopPt = 0.0;
-    double selectionRightPt = 0.0;
-    double selectionBottomPt = 0.0;
-    std::wstring selectedText;
-    bool selectedTextIncludesPdf = false;
-    PdfRegionSelection regionText;
+    PdfTextSelection textSelection;
+    embedded_pdf_link::ClickSequence uriClicks;
+    bool uriHoverPending = false;
+    struct {
+        embedded_pdf_link::PageView page;
+        POINT anchor{};
+        RECT area{};
+        std::wstring text;
+    } uriPreview;
 };
 
 ViewerState g_state;
@@ -304,16 +306,9 @@ void ClearRenderCaches() {
 }
 
 void ClearTextSelection() {
-    g_state.selectingRect = false;
-    g_state.hasRectSelection = false;
-    g_state.regionText = {};
-    g_state.selectedTextIncludesPdf = false;
+    g_state.selectingText = false;
+    g_state.textSelection = {};
     g_state.selectionPage = -1;
-    g_state.selectionLeftPt = 0.0;
-    g_state.selectionTopPt = 0.0;
-    g_state.selectionRightPt = 0.0;
-    g_state.selectionBottomPt = 0.0;
-    g_state.selectedText.clear();
 }
 
 int FirstDisplayedPage() {
@@ -486,47 +481,6 @@ bool ApplyInlineThemeSpec(ThemeColors& base, const std::wstring& spec) {
     return applied;
 }
 
-std::wstring ColorToHex(COLORREF color) {
-    wchar_t buf[8]{};
-    swprintf(buf, 8, L"#%02X%02X%02X", GetRValue(color), GetGValue(color), GetBValue(color));
-    return buf;
-}
-
-std::wstring BuildInlineThemeSpec(const ThemeColors& theme) {
-    std::wstring spec;
-    auto add = [&](const wchar_t* key, COLORREF value) {
-        if (!spec.empty()) spec += L";";
-        spec += key;
-        spec += L"=";
-        spec += ColorToHex(value);
-    };
-    add(L"windowBg", theme.windowBg);
-    add(L"windowText", theme.windowText);
-    add(L"panelBg", theme.panelBg);
-    add(L"panelText", theme.panelText);
-    add(L"menuBg", theme.menuBg);
-    add(L"menuText", theme.menuText);
-    add(L"menuSelBg", theme.menuSelBg);
-    add(L"menuSelText", theme.menuSelText);
-    add(L"toolbarBg", theme.toolbarBg);
-    add(L"toolbarText", theme.toolbarText);
-    add(L"buttonBg", theme.buttonBg);
-    add(L"buttonText", theme.buttonText);
-    add(L"buttonBorder", theme.buttonBorder);
-    add(L"buttonHot", theme.buttonHot);
-    add(L"buttonPressed", theme.buttonPressed);
-    add(L"splitterBg", theme.splitterBg);
-    add(L"splitterLine", theme.splitterLine);
-    add(L"pdfBg", theme.pdfBg);
-    add(L"pdfPageBg", theme.pdfPageBg);
-    add(L"noteBg", theme.noteBg);
-    add(L"noteText", theme.noteText);
-    add(L"selectionBg", theme.selectionBg);
-    add(L"selectionText", theme.selectionText);
-    add(L"accent", theme.accent);
-    return spec;
-}
-
 std::wstring FormatZoomArg(double value) {
     wchar_t buf[32]{};
     swprintf(buf, 32, L"%.4f", std::clamp(value, 0.25, 4.0));
@@ -562,16 +516,6 @@ std::string WideToUtf8Local(const std::wstring& wide) {
     WideCharToMultiByte(CP_UTF8, 0,
                         wide.data(), static_cast<int>(wide.size()),
                         out.data(), len, nullptr, nullptr);
-    return out;
-}
-
-std::wstring QuoteArg(const std::wstring& value) {
-    std::wstring out = L"\"";
-    for (wchar_t ch : value) {
-        if (ch == L'"') out += L'\\';
-        out += ch;
-    }
-    out += L"\"";
     return out;
 }
 
@@ -1891,7 +1835,7 @@ void ResetZoom(HWND hwnd) {
 // View-only manual fit, including when the scale already equals the fit scale.
 // Leave an active drag/selection intact; validate before changing tab state.
 void FitPageToViewport(HWND hwnd) {
-    if (!g_state.pdf || g_state.panning || g_state.selectingRect || g_state.drawingTempStroke) return;
+    if (!g_state.pdf || g_state.panning || g_state.selectingText || g_state.drawingTempStroke) return;
     const RECT available = ViewerAvailableRect(hwnd);
     if (available.right <= available.left || available.bottom <= available.top) return;
     const int index = g_state.currentPage;
@@ -1933,6 +1877,9 @@ void ReplaceLoadedPdf(HWND hwnd, std::unique_ptr<LoadedPdf> next, const FileMeta
     if (!next || !next->document) return;
     const int previousPage = g_state.currentPage;
     g_state.pdf = std::move(next);
+    g_state.uriClicks = {};
+    g_state.uriPreview = {};
+    g_state.uriHoverPending = false;
     ClearPendingPdfResizeAnchor();
     g_state.pageRangeFirst = std::clamp(g_state.pageRangeFirst, 0, g_state.pdf->pageCount - 1);
     if (g_state.pageRangeLast >= 0) {
@@ -2593,118 +2540,12 @@ bool RectHasArea(const RECT& r, int minPx = 2) {
     return (r.right - r.left) >= minPx && (r.bottom - r.top) >= minPx;
 }
 
-bool IntersectsPdfRect(double aLeft, double aTop, double aRight, double aBottom,
-                       double bLeft, double bTop, double bRight, double bBottom) {
-    const double left = std::max(std::min(aLeft, aRight), std::min(bLeft, bRight));
-    const double right = std::min(std::max(aLeft, aRight), std::max(bLeft, bRight));
-    const double bottom = std::max(std::min(aTop, aBottom), std::min(bTop, bBottom));
-    const double top = std::min(std::max(aTop, aBottom), std::max(bTop, bBottom));
-    return left <= right && bottom <= top;
-}
-
-bool ItemBoundsPdf(const clrop::Item& item, double& left, double& top, double& right, double& bottom) {
-    bool hasPoint = false;
-    auto addPt = [&](double x, double y) {
-        if (!hasPoint) {
-            left = right = x;
-            top = bottom = y;
-            hasPoint = true;
-        } else {
-            left = std::min(left, x);
-            right = std::max(right, x);
-            top = std::max(top, y);
-            bottom = std::min(bottom, y);
-        }
-    };
-
-    if (item.bbox) {
-        const auto& b = *item.bbox;
-        addPt(b[0], b[1]);
-        addPt(b[0] + b[2], b[1] - b[3]);
-    }
-    if (item.p1) addPt((*item.p1)[0], (*item.p1)[1]);
-    if (item.p2) addPt((*item.p2)[0], (*item.p2)[1]);
-    for (size_t i = 0; i + 1 < item.quads.size(); i += 2) addPt(item.quads[i], item.quads[i + 1]);
-    for (size_t i = 0; i + 1 < item.path.size(); i += 2) addPt(item.path[i], item.path[i + 1]);
-    return hasPoint;
-}
-
 std::wstring ClropItemSelectableText(const clrop::Item& item) {
     if (!item.content.empty()) return item.content;
     if (item.kind == clrop::Item::Kind::Math && !item.mathKind.empty()) {
         return Utf8ToWideLocal(item.mathKind);
     }
     return {};
-}
-
-std::wstring ExtractAnnotationTextInSelection(int pageIndex,
-                                              double left,
-                                              double top,
-                                              double right,
-                                              double bottom) {
-    if (!g_state.showAnnotations || !g_state.clrop) return {};
-    std::wstring out;
-    for (const auto& page : g_state.clrop->document.pages) {
-        if (page.page != pageIndex) continue;
-        for (const auto& item : page.items) {
-            std::wstring text = ClropItemSelectableText(item);
-            if (text.empty()) continue;
-            double itemLeft = 0.0, itemTop = 0.0, itemRight = 0.0, itemBottom = 0.0;
-            if (!ItemBoundsPdf(item, itemLeft, itemTop, itemRight, itemBottom)) continue;
-            if (!IntersectsPdfRect(left, top, right, bottom, itemLeft, itemTop, itemRight, itemBottom)) continue;
-            if (!out.empty()) out += L"\r\n";
-            out += text;
-        }
-    }
-    return out;
-}
-
-std::wstring ExtractPdfTextInSelection(int pageIndex,
-                                       double left,
-                                       double top,
-                                       double right,
-                                       double bottom) {
-    if (!g_state.pdf || !g_state.pdf->document || pageIndex < 0 || pageIndex >= g_state.pdf->pageCount) return {};
-    FPDF_PAGE page = FPDF_LoadPage(g_state.pdf->document, pageIndex);
-    if (!page) return {};
-    FPDF_TEXTPAGE textPage = FPDFText_LoadPage(page);
-    if (!textPage) {
-        FPDF_ClosePage(page);
-        return {};
-    }
-
-    const double l = std::min(left, right);
-    const double r = std::max(left, right);
-    const double t = std::max(top, bottom);
-    const double b = std::min(top, bottom);
-    const int count = FPDFText_GetBoundedText(textPage, l, t, r, b, nullptr, 0);
-    std::wstring out;
-    if (count > 0) {
-        std::vector<unsigned short> buffer(static_cast<size_t>(count) + 1, 0);
-        const int copied = FPDFText_GetBoundedText(textPage, l, t, r, b, buffer.data(), static_cast<int>(buffer.size()));
-        const int len = std::max(0, std::min(count, copied > 0 ? copied : count));
-        out.assign(reinterpret_cast<const wchar_t*>(buffer.data()),
-                   reinterpret_cast<const wchar_t*>(buffer.data()) + len);
-        while (!out.empty() && out.back() == L'\0') out.pop_back();
-    }
-
-    FPDFText_ClosePage(textPage);
-    FPDF_ClosePage(page);
-    return out;
-}
-
-std::wstring BuildSelectedText(int pageIndex,
-                               double left,
-                               double top,
-                               double right,
-                               double bottom,
-                               bool& includesPdfText) {
-    std::wstring body = ExtractPdfTextInSelection(pageIndex, left, top, right, bottom);
-    includesPdfText = !body.empty();
-    std::wstring ann = ExtractAnnotationTextInSelection(pageIndex, left, top, right, bottom);
-    if (body.empty()) return ann;
-    if (ann.empty()) return body;
-    return body + L"\r\n" + ann;
 }
 
 std::wstring CurrentSelectedAnnotationText() {
@@ -2751,8 +2592,8 @@ bool CopyUnicodeTextToClipboard(HWND hwnd, const std::wstring& text) {
 
 void CopyCurrentSelection(HWND hwnd) {
     try {
-        const bool regionTextSelected = g_state.regionText.HasText();
-        if (regionTextSelected || g_state.selectedTextIncludesPdf) {
+        const bool textSelected = g_state.textSelection.HasText();
+        if (textSelected) {
             const auto* restriction = pdf_permissions::BlockMessage(
                 g_state.pdf ? g_state.pdf->document : nullptr, pdf_permissions::Operation::CopyText);
             if (restriction) {
@@ -2760,11 +2601,112 @@ void CopyCurrentSelection(HWND hwnd) {
                 return;
             }
         }
-        std::wstring text = regionTextSelected ? g_state.regionText.SelectedText() : g_state.selectedText;
+        std::wstring text = textSelected ? g_state.textSelection.SelectedText() : std::wstring{};
         if (text.empty()) text = CurrentSelectedAnnotationText();
         if (CopyUnicodeTextToClipboard(hwnd, text)) return;
     } catch (const std::bad_alloc&) {}
     g_state.status = localization::Text(L"readonly.selection.copy_failed");
+}
+
+[[nodiscard]] bool CanUseEmbeddedLink(WPARAM keys = 0) {
+    return g_state.pdf && g_state.pdf->document && g_state.tempTool == TempDrawTool::None &&
+        !(keys & (MK_CONTROL | MK_SHIFT | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) &&
+        !(GetKeyState(VK_MENU) & 0x8000);
+}
+
+[[nodiscard]] embedded_pdf_link::PageView EmbeddedLinkPageView(HWND hwnd, int index) {
+    PageLayout layout{};
+    if (!PageLayoutForIndex(hwnd, index, layout)) return {};
+    return {index, layout.rect.left, layout.rect.top, layout.width, layout.height, g_state.viewRotation};
+}
+
+[[nodiscard]] embedded_pdf_link::PageView EmbeddedLinkPageAt(HWND hwnd, POINT point) {
+    PageLayout layout{};
+    if (!PageLayoutAtPoint(hwnd, point, layout)) return {};
+    return EmbeddedLinkPageView(hwnd, layout.pageIndex);
+}
+
+void StopEmbeddedLinkHover(HWND hwnd) {
+    if (g_state.uriHoverPending) {
+        TRACKMOUSEEVENT event{sizeof(event), TME_CANCEL | TME_HOVER, hwnd, 0};
+        TrackMouseEvent(&event);
+    }
+    g_state.uriHoverPending = false;
+    if (!g_state.uriPreview.text.empty()) InvalidateRect(hwnd, &g_state.uriPreview.area, FALSE);
+    g_state.uriPreview = {};
+}
+
+void TrackEmbeddedLinkHover(HWND hwnd, WPARAM keys, POINT point) {
+    if (!CanUseEmbeddedLink(keys) || (keys & MK_LBUTTON) || GetCapture()) {
+        StopEmbeddedLinkHover(hwnd);
+        return;
+    }
+    if (!g_state.uriPreview.text.empty()) {
+        if (g_state.uriPreview.anchor.x == point.x && g_state.uriPreview.anchor.y == point.y &&
+            g_state.uriPreview.page == EmbeddedLinkPageView(hwnd, g_state.uriPreview.page.index)) return;
+        StopEmbeddedLinkHover(hwnd);
+    }
+    if (!g_state.uriHoverPending) {
+        TRACKMOUSEEVENT event{sizeof(event), TME_HOVER | TME_LEAVE, hwnd, HOVER_DEFAULT};
+        g_state.uriHoverPending = TrackMouseEvent(&event) != FALSE;
+    }
+}
+
+void ShowEmbeddedLinkPreview(HWND hwnd, WPARAM keys, POINT point) {
+    if (!std::exchange(g_state.uriHoverPending, false) || !CanUseEmbeddedLink(keys) || (keys & MK_LBUTTON) || GetCapture()) return;
+    const auto page = EmbeddedLinkPageAt(hwnd, point);
+    const auto text = embedded_pdf_link::ReadUri(g_state.pdf->document, page, &point, 1);
+    if (text.empty()) return;
+    RECT client{}; GetClientRect(hwnd, &client);
+    const auto dpi = GetDpiForWindow(hwnd);
+    const LONG width = std::min(client.right, static_cast<LONG>(MulDiv(560, dpi, 96)));
+    const LONG height = MulDiv(24, dpi, 96), gap = MulDiv(18, dpi, 96);
+    if (width <= 0 || client.bottom < height) return;
+    const auto left = std::clamp(point.x, 0L, client.right - width);
+    const auto top = std::clamp(point.y + gap + height <= client.bottom ? point.y + gap : point.y - height - gap,
+                                0L, client.bottom - height);
+    g_state.uriPreview = {page, point, {left, top, left + width, top + height}, text};
+    InvalidateRect(hwnd, &g_state.uriPreview.area, FALSE);
+}
+
+void PaintEmbeddedLinkPreview(HWND hwnd, HDC hdc) {
+    const auto& preview = g_state.uriPreview;
+    if (preview.text.empty() || !CanUseEmbeddedLink() || !(preview.page == EmbeddedLinkPageView(hwnd, preview.page.index))) return;
+    const int saved = SaveDC(hdc);
+    if (!saved) return;
+    SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, GetSysColor(COLOR_INFOTEXT));
+    const auto format = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    RECT measured{};
+    DrawTextW(hdc, preview.text.c_str(), static_cast<int>(preview.text.size()), &measured, format | DT_CALCRECT);
+    const auto pad = MulDiv(7, GetDpiForWindow(hwnd), 96);
+    auto box = preview.area;
+    box.right = std::min(box.right, box.left + measured.right + 2 * pad);
+    FillRect(hdc, &box, GetSysColorBrush(COLOR_INFOBK));
+    FrameRect(hdc, &box, GetSysColorBrush(COLOR_INFOTEXT));
+    box.left += pad; box.right -= pad;
+    if (box.left < box.right) DrawTextW(hdc, preview.text.c_str(), static_cast<int>(preview.text.size()), &box, format);
+    RestoreDC(hdc, saved);
+}
+
+[[nodiscard]] bool FinishEmbeddedLinkClick(HWND hwnd, WPARAM keys, POINT point) {
+    if (!CanUseEmbeddedLink(keys)) { g_state.uriClicks = {}; return false; }
+    if (!g_state.uriClicks.End(EmbeddedLinkPageView(hwnd, g_state.uriClicks.page.index), point,
+                              GetMessageTime(), GetDoubleClickTime())) return false;
+    const auto clicks = std::exchange(g_state.uriClicks, {});
+    const auto text = embedded_pdf_link::ReadUri(g_state.pdf->document, clicks.page, clicks.points.data(), clicks.count);
+    if (text.empty()) return false;
+    // URL copies have the same PDF permission and clipboard failure contract as
+    // ordinary text. URI actions are read as data and are never executed.
+    const auto restriction = pdf_permissions::BlockMessage(g_state.pdf->document, pdf_permissions::Operation::CopyText);
+    if (restriction) g_state.status = localization::Text(L"pdf.link.copy_denied");
+    else if (!CopyUnicodeTextToClipboard(hwnd, text)) g_state.status = localization::Text(L"pdf.link.copy_failed");
+    ClearTextSelection();
+    KillTimer(hwnd, kTextSelectionAutoScrollTimerId);
+    if (GetCapture() == hwnd) ReleaseCapture();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
 }
 
 struct PdfFileWriter {
@@ -3492,215 +3434,99 @@ void DrawClropAnnotations(HDC hdc,
     }
 }
 
-[[nodiscard]] bool ActiveSelectionClientRect(const PageLayout& layout, RECT& bounds) {
-    ScopedPdfPage page(layout.pageIndex);
-    const auto& anchor = g_state.selectionAnchorPt;
-    POINT anchorClient{};
-    if (!PdfNativePointToClient(page.page, layout, anchor.x, anchor.y, anchorClient)) return false;
-    bounds = NormalizeClientRect(anchorClient, g_state.selectionCurrent);
-    return true;
+// The UI thread owns the PDF handles and a bounded, page-local glyph snapshot.
+// Selection changes no source files. A failed text load publishes no partial
+// glyphs; copy still checks PDF permissions before touching the clipboard.
+[[nodiscard]] bool PreparePageTextSelection(int pageIndex) {
+    if (!g_state.pdf || !g_state.pdf->document) return false;
+    if (g_state.selectionPage == pageIndex && !g_state.textSelection.Glyphs().empty()) return true;
+    struct TextHandles {
+        FPDF_PAGE page = nullptr;
+        FPDF_TEXTPAGE text = nullptr;
+        ~TextHandles() { if (text) FPDFText_ClosePage(text); if (page) FPDF_ClosePage(page); }
+    } handles;
+    handles.page = FPDF_LoadPage(g_state.pdf->document, pageIndex);
+    if (!handles.page) return false;
+    handles.text = FPDFText_LoadPage(handles.page);
+    if (!handles.text) return false;
+    const int count = FPDFText_CountChars(handles.text);
+    if (count < 0 || static_cast<std::size_t>(count) > PdfTextSelection::kMaxGlyphs) return false;
+    try {
+        std::vector<PdfTextGlyph> glyphs;
+        glyphs.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            PdfTextGlyph glyph;
+            glyph.unicode = FPDFText_GetUnicode(handles.text, i);
+            if (!FPDFText_GetCharBox(handles.text, i, &glyph.bounds.left, &glyph.bounds.right,
+                                     &glyph.bounds.bottom, &glyph.bounds.top)) glyph.bounds = {};
+            glyphs.push_back(glyph);
+        }
+        PdfTextSelection selection;
+        if (!selection.SetPage(glyphs)) return false;
+        g_state.textSelection = std::move(selection);
+        g_state.selectionPage = pageIndex;
+        return true;
+    } catch (const std::bad_alloc&) { return false; }
 }
 
 void DrawTextSelection(HDC hdc, const PageLayout& layout) {
-    if (g_state.hasRectSelection && g_state.selectionPage == layout.pageIndex) {
-        ScopedPdfPage page(layout.pageIndex);
-        POINT p1{}, p2{};
-        if (!PdfNativePointToClient(page.page, layout, g_state.selectionLeftPt, g_state.selectionTopPt, p1) ||
-            !PdfNativePointToClient(page.page, layout, g_state.selectionRightPt, g_state.selectionBottomPt, p2)) return;
-        RECT r = NormalizeClientRect(p1, p2);
-        if (RectHasArea(r)) {
-            FillRectAlpha(hdc, r, g_state.theme.selectionBg, g_state.regionText.HasText() ? 22 : 70);
-            HPEN pen = CreatePen(PS_SOLID, 1, g_state.theme.accent);
-            HGDIOBJ oldPen = SelectObject(hdc, pen);
-            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-            Rectangle(hdc, r.left, r.top, r.right, r.bottom);
-            SelectObject(hdc, oldBrush);
-            SelectObject(hdc, oldPen);
-            DeleteObject(pen);
-        }
-        const auto [begin, end] = g_state.regionText.SelectedRange();
-        const auto& glyphs = g_state.regionText.Glyphs();
-        for (auto i = begin; i < end; ++i) {
-            const auto& glyph = glyphs[i];
-            if (!glyph.drawable) continue;
-            POINT a{}, b{};
-            if (!PdfNativePointToClient(page.page, layout, glyph.bounds.left, glyph.bounds.top, a) ||
-                !PdfNativePointToClient(page.page, layout, glyph.bounds.right, glyph.bounds.bottom, b)) continue;
-            const RECT highlight = NormalizeClientRect(a, b);
-            if (RectHasArea(highlight)) FillRectAlpha(hdc, highlight, g_state.theme.selectionBg, 90);
-        }
-    }
-
-    if (g_state.selectingRect && g_state.selectionPage == layout.pageIndex) {
-        RECT r{};
-        if (ActiveSelectionClientRect(layout, r) && RectHasArea(r)) {
-            FillRectAlpha(hdc, r, g_state.theme.selectionBg, 55);
-            HPEN pen = CreatePen(PS_DOT, 1, g_state.theme.accent);
-            HGDIOBJ oldPen = SelectObject(hdc, pen);
-            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-            Rectangle(hdc, r.left, r.top, r.right, r.bottom);
-            SelectObject(hdc, oldBrush);
-            SelectObject(hdc, oldPen);
-            DeleteObject(pen);
-        }
+    if (g_state.selectionPage != layout.pageIndex || !g_state.textSelection.HasText()) return;
+    ScopedPdfPage page(layout.pageIndex);
+    const auto [begin, end] = g_state.textSelection.SelectedRange();
+    const auto& glyphs = g_state.textSelection.Glyphs();
+    for (auto i = begin; i < end; ++i) {
+        const auto& glyph = glyphs[i];
+        if (!glyph.drawable) continue;
+        POINT a{}, b{};
+        if (!PdfNativePointToClient(page.page, layout, glyph.bounds.left, glyph.bounds.top, a) ||
+            !PdfNativePointToClient(page.page, layout, glyph.bounds.right, glyph.bounds.bottom, b)) continue;
+        const auto highlight = NormalizeClientRect(a, b);
+        if (RectHasArea(highlight)) FillRectAlpha(hdc, highlight, g_state.theme.selectionBg, 90);
     }
 }
 
 bool BeginTextSelection(HWND hwnd, POINT pt) {
     if (g_state.tempTool != TempDrawTool::None) return false;
     PageLayout layout{};
-    if (!PageLayoutAtPoint(hwnd, pt, layout)) return false;
-    page_rotation::Point anchor{};
-    if (!ClientPointToPdfPoint(layout, pt, anchor.x, anchor.y)) return false;
-    g_state.selectingRect = true;
-    g_state.hasRectSelection = false;
-    g_state.regionText = {};
-    g_state.selectedText.clear();
-    g_state.selectedTextIncludesPdf = false;
-    g_state.selectedPage = -1;
-    g_state.selectedItem = -1;
-    g_state.selectionPage = layout.pageIndex;
-    g_state.selectionAnchorPt = anchor;
-    g_state.selectionCurrent = pt;
+    double x = 0, y = 0;
+    if (!PageLayoutAtPoint(hwnd, pt, layout) || !ClientPointToPdfPoint(layout, pt, x, y)) return false;
+    g_state.textSelection.ClearText();
+    if (!PreparePageTextSelection(layout.pageIndex) || !g_state.textSelection.Begin(x, y)) return false;
+    g_state.selectingText = true;
+    g_state.selectedPage = g_state.selectedItem = -1;
     SetCapture(hwnd);
-    SetTimer(hwnd,
-             kTextSelectionAutoScrollTimerId,
-             kTextSelectionAutoScrollIntervalMs,
-             nullptr);
+    SetTimer(hwnd, kTextSelectionAutoScrollTimerId, kTextSelectionAutoScrollIntervalMs, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
     return true;
 }
 
-POINT ClampSelectionPointToPdfArea(HWND hwnd, POINT pt) {
-    RECT avail = ViewerAvailableRect(hwnd);
-    if (avail.right <= avail.left || avail.bottom <= avail.top) return pt;
-    pt.y = std::clamp(pt.y, avail.top, avail.bottom);
-    return pt;
-}
-
 bool UpdateTextSelection(HWND hwnd, POINT pt) {
-    if (!g_state.selectingRect) return false;
-    g_state.selectionCurrent = ClampSelectionPointToPdfArea(hwnd, pt);
+    if (!g_state.selectingText) return false;
+    PageLayout layout{};
+    double x = 0, y = 0;
+    if (PageLayoutForIndex(hwnd, g_state.selectionPage, layout) && ClientPointToPdfPoint(layout, pt, x, y))
+        g_state.textSelection.Extend(x, y);
     InvalidateRect(hwnd, nullptr, FALSE);
     return true;
 }
 
 void UpdateTextSelectionAutoScroll(HWND hwnd) {
-    if (!g_state.selectingRect) return;
-    RECT avail = ViewerAvailableRect(hwnd);
-    if (avail.right <= avail.left || avail.bottom <= avail.top) return;
-
-    if (g_state.lastMouse.y <= avail.bottom) return;
-
-    // Reaching the PDF pane's bottom edge reaches the maximum acceleration;
-    // moving farther outside the pane must not increase it any further.
-    ScrollContinuousBy(hwnd, kTextSelectionAutoScrollMaxSpeedPx);
-    UpdateTextSelection(hwnd, g_state.lastMouse);
-}
-
-[[nodiscard]] bool PrepareRegionTextSelection() {
-    if (!g_state.pdf || !g_state.pdf->document || !g_state.hasRectSelection) return false;
-    struct TextHandles {
-        FPDF_PAGE page = nullptr;
-        FPDF_TEXTPAGE text = nullptr;
-        ~TextHandles() { if (text) FPDFText_ClosePage(text); if (page) FPDF_ClosePage(page); }
-    } handles;
-    handles.page = FPDF_LoadPage(g_state.pdf->document, g_state.selectionPage);
-    if (!handles.page) return false;
-    handles.text = FPDFText_LoadPage(handles.page);
-    if (!handles.text) return false;
-    const int count = FPDFText_CountChars(handles.text);
-    if (count < 0 || static_cast<std::size_t>(count) > PdfRegionSelection::kMaxGlyphs) return false;
-    try {
-        std::vector<PdfRegionGlyph> glyphs;
-        glyphs.reserve(static_cast<std::size_t>(count));
-        for (int i = 0; i < count; ++i) {
-            PdfRegionGlyph glyph;
-            glyph.unicode = FPDFText_GetUnicode(handles.text, i);
-            if (!FPDFText_GetCharBox(handles.text, i, &glyph.bounds.left, &glyph.bounds.right,
-                                     &glyph.bounds.bottom, &glyph.bounds.top)) glyph.bounds = {};
-            glyphs.push_back(glyph);
-        }
-        if (!g_state.regionText.SetRegion({g_state.selectionLeftPt, g_state.selectionTopPt,
-                                           g_state.selectionRightPt, g_state.selectionBottomPt}, glyphs)) return false;
-        return !g_state.regionText.Glyphs().empty();
-    } catch (const std::bad_alloc&) { return false; }
-}
-
-// A frame is the first stage; starting inside it never replaces that frame.
-// All second-stage glyphs were filtered in PDF coordinates at frame completion.
-[[nodiscard]] bool BeginRegionTextSelection(HWND hwnd, POINT pt) {
-    if (!g_state.hasRectSelection) return false;
-    PageLayout page{};
-    if (!PageLayoutForIndex(hwnd, g_state.selectionPage, page) || !PtInRect(&page.rect, pt)) return false;
-    double x = 0.0, y = 0.0;
-    if (!ClientPointToPdfPoint(page, pt, x, y) || !g_state.regionText.Contains(x, y)) return false;
-    g_state.regionText.ClearText();
-    if (g_state.regionText.Begin(x, y)) SetCapture(hwnd);
-    InvalidateRect(hwnd, nullptr, FALSE);
-    return true;
-}
-
-void UpdateRegionTextSelection(HWND hwnd, POINT pt) {
-    PageLayout page{};
-    double x = 0.0, y = 0.0;
-    if (!PageLayoutForIndex(hwnd, g_state.selectionPage, page) ||
-        !ClientPointToPdfPoint(page, pt, x, y)) return;
-    g_state.regionText.Extend(x, y);
-    InvalidateRect(hwnd, nullptr, FALSE);
+    if (!g_state.selectingText) return;
+    const auto avail = ViewerAvailableRect(hwnd);
+    if (g_state.lastMouse.y > avail.bottom) ScrollContinuousBy(hwnd, kTextSelectionAutoScrollMaxSpeedPx);
+    else if (g_state.lastMouse.y < avail.top) ScrollContinuousBy(hwnd, -kTextSelectionAutoScrollMaxSpeedPx);
+    else return;
+    (void)UpdateTextSelection(hwnd, g_state.lastMouse);
 }
 
 bool FinishTextSelection(HWND hwnd) {
-    if (!g_state.selectingRect) return false;
+    if (!g_state.selectingText) return false;
     KillTimer(hwnd, kTextSelectionAutoScrollTimerId);
-    g_state.selectingRect = false;
+    g_state.selectingText = false;
+    g_state.textSelection.Finish();
     if (GetCapture() == hwnd) ReleaseCapture();
-
-    PageLayout layout{};
-    RECT clientRect{};
-    if (!PageLayoutForIndex(hwnd, g_state.selectionPage, layout) ||
-        !ActiveSelectionClientRect(layout, clientRect)) {
-        ClearTextSelection();
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return true;
-    }
-    if (!RectHasArea(clientRect, 4)) {
-        ClearTextSelection();
-        return false;
-    }
-    RECT clipped{};
-    if (!IntersectRect(&clipped, &clientRect, &layout.rect) || !RectHasArea(clipped, 4)) {
-        ClearTextSelection();
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return true;
-    }
-
-    double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
-    POINT a{clipped.left, clipped.top};
-    POINT b{clipped.right, clipped.bottom};
-    if (!ClientPointToPdfPoint(layout, a, x1, y1) ||
-        !ClientPointToPdfPoint(layout, b, x2, y2)) {
-        ClearTextSelection();
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return true;
-    }
-    g_state.selectionLeftPt = std::min(x1, x2);
-    g_state.selectionRightPt = std::max(x1, x2);
-    g_state.selectionTopPt = std::max(y1, y2);
-    g_state.selectionBottomPt = std::min(y1, y2);
-    g_state.hasRectSelection = true;
-    g_state.selectedPage = -1;
-    g_state.selectedItem = -1;
-    g_state.selectedText = BuildSelectedText(g_state.selectionPage,
-                                             g_state.selectionLeftPt,
-                                             g_state.selectionTopPt,
-                                             g_state.selectionRightPt,
-                                             g_state.selectionBottomPt,
-                                             g_state.selectedTextIncludesPdf);
-    if (!PrepareRegionTextSelection())
-        g_state.status = localization::Text(L"readonly.selection.region_unavailable");
-    else g_state.status = localization::Text(L"readonly.selection.region_ready");
     InvalidateRect(hwnd, nullptr, FALSE);
-    return true;
+    return g_state.textSelection.HasText();
 }
 
 bool HitTestClropAnnotations(int pageIndex,
@@ -3979,6 +3805,7 @@ void PaintViewer(HWND hwnd) {
     textRc.right -= 24;
     DrawTextW(hdc, g_state.status.c_str(), -1, &textRc, DT_SINGLELINE | DT_LEFT | DT_TOP | DT_END_ELLIPSIS);
     DrawPdfInfoOverlay(hdc, rc);
+    PaintEmbeddedLinkPreview(hwnd, hdc);
 
     if (hdc == memDc && backBuffer) {
         BitBlt(paintHdc, 0, 0, clientW, clientH, memDc, 0, 0, SRCCOPY);
@@ -4021,6 +3848,9 @@ void OpenPdfInViewer(HWND hwnd, const std::wstring& path, const std::wstring& cl
     FileMetadata metadata{};
     bool hasMetadata = ReadFileMetadataShared(path, metadata);
     g_state.pdf = std::move(next);
+    g_state.uriClicks = {};
+    g_state.uriPreview = {};
+    g_state.uriHoverPending = false;
     g_state.pairPreview = pairPreview;
     ClearPendingPdfResizeAnchor();
     g_state.currentPage = 0;
@@ -4168,7 +3998,7 @@ void LaunchNewViewerWindow() {
         params += value;
     };
     if (g_state.pdf) {
-        appendParam(L"--pdf " + QuoteArg(g_state.pdf->path));
+        appendParam(L"--pdf " + QuoteWindowsCommandLineArg(g_state.pdf->path));
         appendParam(L"--page " + std::to_wstring(g_state.currentPage + 1));
         appendParam(L"--zoom " + FormatZoomArg(g_state.zoomFactor));
         appendParam(L"--pan-x " + FormatPixelArg(g_state.panX));
@@ -4177,12 +4007,12 @@ void LaunchNewViewerWindow() {
     appendParam(std::wstring(L"--annotations ") + (g_state.showAnnotations ? L"on" : L"off"));
     appendParam(std::wstring(L"--magnifier ") + (g_state.showMagnifier ? L"on" : L"off"));
     if (g_state.clrop && !g_state.clrop->path.empty()) {
-        appendParam(L"--clrop " + QuoteArg(g_state.clrop->path));
+        appendParam(L"--clrop " + QuoteWindowsCommandLineArg(g_state.clrop->path));
     }
     if (g_state.theme.name == L"inline") {
-        appendParam(L"--theme-inline " + QuoteArg(BuildInlineThemeSpec(g_state.theme)));
+        appendParam(L"--theme-inline " + QuoteWindowsCommandLineArg(readonly_viewer::BuildInlineThemeSpec(g_state.theme)));
     } else {
-        appendParam(L"--theme " + QuoteArg(g_state.theme.name));
+        appendParam(L"--theme " + QuoteWindowsCommandLineArg(g_state.theme.name));
     }
     ShellExecuteW(nullptr, L"open", exe.c_str(), params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
 }
@@ -4196,7 +4026,7 @@ void LaunchMainSoftware(HWND hwnd) {
         return;
     }
     std::wstring params = L"--pdf ";
-    params += QuoteArg(g_state.pdf->path);
+    params += QuoteWindowsCommandLineArg(g_state.pdf->path);
     HINSTANCE result = ShellExecuteW(nullptr, L"open", mainExe.wstring().c_str(), params.c_str(), nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(result) <= 32) {
         g_state.status = localization::Text(L"readonly.pdf.main_launch_failed");
@@ -4373,12 +4203,12 @@ PanAxisLock DetectPanAxisLock(int dx, int dy) {
 
 void BeginPagePan(HWND hwnd, POINT pt) {
     if (!g_state.pdf || !g_state.pdf->document) return;
-    g_state.regionText.Finish();
+    g_state.textSelection.Finish();
     // Stop only an unfinished selection drag. A completed selection remains
     // available for copying after navigation.
-    if (g_state.selectingRect) {
+    if (g_state.selectingText) {
         KillTimer(hwnd, kTextSelectionAutoScrollTimerId);
-        g_state.selectingRect = false;
+        g_state.selectingText = false;
     }
     g_state.panning = true;
     g_state.touchPanPointerId = 0;
@@ -4431,19 +4261,26 @@ void EndPagePan(HWND hwnd) {
 
 LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_CAPTURECHANGED:
+        if (!g_state.uriClicks.pressed) break;
+        [[fallthrough]];
+    case WM_SIZE: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_HSCROLL: case WM_VSCROLL:
+    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_POINTERDOWN: case WM_MOUSELEAVE:
+    case WM_CANCELMODE: case WM_KILLFOCUS: case WM_KEYDOWN: case WM_COMMAND: case WM_DESTROY:
+        g_state.uriClicks = {};
+        StopEmbeddedLinkHover(hwnd);
+        break;
+    default: break;
+    }
+    switch (msg) {
+    case WM_MOUSEHOVER:
+        ShowEmbeddedLinkPreview(hwnd, wParam, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        return 0;
     case WM_SETCURSOR:
         if (LOWORD(lParam) == HTCLIENT && g_state.toolMode == ViewerToolMode::Select &&
-            g_state.tempTool == TempDrawTool::None && g_state.hasRectSelection) {
-            const DWORD position = GetMessagePos();
-            POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
-            PageLayout page{};
-            double x = 0.0, y = 0.0;
-            if (g_state.regionText.Active() || (ScreenToClient(hwnd, &point) &&
-                PageLayoutForIndex(hwnd, g_state.selectionPage, page) &&
-                ClientPointToPdfPoint(page, point, x, y) && g_state.regionText.Contains(x, y))) {
-                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
-                return TRUE;
-            }
+            g_state.tempTool == TempDrawTool::None && g_state.pdf) {
+            SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+            return TRUE;
         }
         break;
     case WM_COPY:
@@ -4628,8 +4465,7 @@ LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         switch (navKey) {
         case VK_ESCAPE:
             KillTimer(hwnd, kTextSelectionAutoScrollTimerId);
-            if (g_state.regionText.Active() || g_state.regionText.HasText()) g_state.regionText.ClearText();
-            else ClearTextSelection();
+            ClearTextSelection();
             if (GetCapture() == hwnd) ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -4799,11 +4635,9 @@ LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
     case WM_MOUSEMOVE:
         g_state.lastMouse = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        if (g_state.regionText.Active()) {
-            UpdateRegionTextSelection(hwnd, g_state.lastMouse);
-            return 0;
-        }
-        if (g_state.selectingRect) {
+        g_state.uriClicks.Drag(g_state.lastMouse);
+        TrackEmbeddedLinkHover(hwnd, wParam, g_state.lastMouse);
+        if (g_state.selectingText) {
             UpdateTextSelection(hwnd, g_state.lastMouse);
             return 0;
         }
@@ -4817,9 +4651,14 @@ LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         if (g_state.showMagnifier) InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
-    case WM_LBUTTONDOWN: {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
         g_state.lastMouse = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         SetFocus(hwnd);
+        StopEmbeddedLinkHover(hwnd);
+        if (CanUseEmbeddedLink(wParam))
+            g_state.uriClicks.Begin(EmbeddedLinkPageAt(hwnd, g_state.lastMouse), g_state.lastMouse, GetMessageTime(), GetDoubleClickTime());
+        else g_state.uriClicks = {};
         if (BeginTempStroke(hwnd, g_state.lastMouse)) {
             return 0;
         }
@@ -4827,13 +4666,16 @@ LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             BeginPagePan(hwnd, g_state.lastMouse);
             return 0;
         }
-        if (BeginRegionTextSelection(hwnd, g_state.lastMouse)) return 0;
         if (BeginTextSelection(hwnd, g_state.lastMouse)) {
             return 0;
         }
         return 0;
     }
     case WM_LBUTTONUP:
+        if (FinishEmbeddedLinkClick(hwnd, wParam, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+            if (g_state.panning) EndPagePan(hwnd);
+            return 0;
+        }
         if (EndTempStroke(hwnd)) {
             return 0;
         }
@@ -4842,19 +4684,7 @@ LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         g_state.lastMouse = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        if (g_state.regionText.Active()) {
-            UpdateRegionTextSelection(hwnd, g_state.lastMouse);
-            g_state.regionText.Finish();
-            if (GetCapture() == hwnd) ReleaseCapture();
-            return 0;
-        }
-        if (g_state.hasRectSelection) {
-            PageLayout page{};
-            double x = 0.0, y = 0.0;
-            if (PageLayoutForIndex(hwnd, g_state.selectionPage, page) &&
-                ClientPointToPdfPoint(page, g_state.lastMouse, x, y) && g_state.regionText.Contains(x, y)) return 0;
-        }
-        if (g_state.selectingRect) {
+        if (g_state.selectingText) {
             UpdateTextSelection(hwnd, g_state.lastMouse);
             if (FinishTextSelection(hwnd)) return 0;
         }
@@ -4885,9 +4715,9 @@ LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
     case WM_CAPTURECHANGED:
         if (reinterpret_cast<HWND>(lParam) != hwnd) {
-            g_state.regionText.Finish();
+            g_state.textSelection.Finish();
             KillTimer(hwnd, kTextSelectionAutoScrollTimerId);
-            g_state.selectingRect = false;
+            g_state.selectingText = false;
             g_state.panning = false;
             g_state.touchPanPointerId = 0;
             g_state.touchPinchPointerId = 0;
@@ -4933,6 +4763,7 @@ LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 bool RegisterViewerClass(HINSTANCE instance) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = ViewerWndProc;
     wc.hInstance = instance;
     wc.hIcon = LoadReadonlyViewerIcon(instance, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));

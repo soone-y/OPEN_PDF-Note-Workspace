@@ -2,12 +2,14 @@
 #include "core/localization.h"
 #include "core/text_encoding.h"
 #include "core/ui_notify.h"
+#include "core/ui_prompts.h"
 #include "pdf_view/pdf_view.h"
 #include "recovery/annotation_transfer.h"
 #include "recovery/recovery_visual.h"
 #include "recovery/stage_recovery.h"
 #include "ui/noop_nav_guard.h"
 #include "ui/window_corners.h"
+#include "ui/window_dpi.h"
 #include "workspace/workspace_write_lock.h"
 #include <commctrl.h>
 #include <commdlg.h>
@@ -16,54 +18,74 @@
 #include <windowsx.h>
 
 namespace recovery {
-void PaintReviewBand(HWND window); // defined after the window procedure
 namespace {
 enum {
   Sources = 7101,
   FinalList,
   NoteEditor,
-  NoteReference,
-  ReferencePicker,
+  SourceDetail,
   Save,
   SaveAs,
   Defer,
   ChoosePdf,
   Undo,
   Redo,
-  Partial
+  Partial,
+  ApplySource,
+  TargetPicker,
+  LabelPicker,
+  AddText
 };
 constexpr wchar_t viewClass[] = L"PdfStageRecoveryView";
-constexpr wchar_t managerClass[] = L"PdfStageRecoveryManager";
-struct Item {
-  size_t source;
-  int annotation = -1;
+struct TreeEntry {
+  ReviewItem item;
+  HTREEITEM handle;
 };
 struct WindowState {
   Review &review;
   Candidate candidate;
-  HWND view = nullptr, manager = nullptr, tree = nullptr, list = nullptr,
-       editor = nullptr, reference = nullptr, picker = nullptr;
+  size_t &targetIndex;
+  HWND view = nullptr, tree = nullptr, list = nullptr, editor = nullptr,
+       detail = nullptr, target = nullptr, label = nullptr, overview = nullptr;
   HWND sourceTitle = nullptr, previewTitle = nullptr, finalTitle = nullptr,
-       status = nullptr;
-  std::vector<Candidate> undo, redo;
-  std::vector<Item> items;
-  std::optional<Item> drag;
+       actionsTitle = nullptr, detailTitle = nullptr, status = nullptr;
+  std::vector<std::vector<Annotation>> undo, redo;
+  std::vector<TreeEntry> items;
+  std::optional<ReviewItem> drag;
   std::unique_ptr<DocumentOpenLockCandidate> selectedPdfLock;
   ReviewExit result = ReviewExit::Failed;
-  bool updating = false, done = false, hover = false, closing = false;
-  bool noteReady = true;
+  bool updating = false, done = false, closing = false;
+  bool noteReady = true, pdfReady = false, placingText = false;
+  bool originalPdfExists = false;
 };
 WindowState *ui = nullptr;
-// Banner (mode and standing warning) plus the flow of what saving needs.
 constexpr int kReviewBannerHeight = 80;
-constexpr int kReviewBand = kReviewBannerHeight + 96;
+void PaintReviewBand(HWND window);
+void RefreshActions();
+std::vector<recovery_visual::Node> ReviewNodes();
+int Px(int dip) { return MulDiv(dip, ::ui::WindowDpi(ui->view), 96); }
+void SetReviewFont() {
+  LOGFONTW font{};
+  wcscpy_s(font.lfFaceName, GetDefaultFontFaceName().c_str());
+  font.lfHeight = -MulDiv(10, ::ui::WindowDpi(ui->view), 72);
+  HFONT next = CreateFontIndirectW(&font);
+  if (!next)
+    return;
+  for (HWND child = GetWindow(ui->view, GW_CHILD); child;
+       child = GetWindow(child, GW_HWNDNEXT))
+    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
+  ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::Interface, next);
+}
 std::wstring T(const wchar_t *id) {
   return localization::Text(std::wstring(L"recovery.app.") + id);
 }
 std::wstring Common(const wchar_t *id) {
   return localization::Text(std::wstring(L"recovery.demo.") + id);
 }
-void Status(const wchar_t *id) { SetWindowTextW(ui->status, T(id).c_str()); }
+void Status(const wchar_t *id) {
+  if (ui->status)
+    SetWindowTextW(ui->status, T(id).c_str());
+}
 HWND Control(HWND owner, const wchar_t *kind, const std::wstring &text,
              DWORD style, int id) {
   if (wcscmp(kind, L"STATIC") == 0)
@@ -75,7 +97,7 @@ HWND Control(HWND owner, const wchar_t *kind, const std::wstring &text,
     SendMessageW(window, WM_SETFONT, reinterpret_cast<WPARAM>(g_hUIFont), TRUE);
   return window;
 }
-std::wstring Description(const Annotation &annotation) {
+std::wstring Description(const Annotation &annotation, bool detail = false) {
   const wchar_t *key = L"annotation";
   switch (annotation.type) {
   case Annotation::Type::TextBox:
@@ -116,9 +138,9 @@ std::wstring Description(const Annotation &annotation) {
       localization::Text(std::wstring(L"readonly.clrop.kind.") + key) + L" · " +
       Common(L"page_prefix") +
       std::to_wstring(static_cast<long long>(annotation.pageIndex) + 1);
-  if ((annotation.type == Annotation::Type::TextBox ||
-       annotation.type == Annotation::Type::MathBox) &&
-      !annotation.text.empty()) {
+  if (detail && !annotation.text.empty()) {
+    label += L"\r\n\r\n" + annotation.text;
+  } else if (!annotation.text.empty()) {
     auto snippet = annotation.text.substr(0, 100);
     if (!snippet.empty() && snippet.back() >= 0xd800 &&
         snippet.back() <= 0xdbff)
@@ -171,57 +193,265 @@ bool Protect() {
 void Layout() {
   RECT r{};
   GetClientRect(ui->view, &r);
-  const int w = r.right, h = r.bottom - kReviewBand;
-  const int t = kReviewBand;
+  const int w = r.right, h = r.bottom;
+  const int gap = Px(10), top = Px(kReviewBannerHeight + 10), bottom = h - gap;
+  const int left = std::min(w / 4, Px(328));
+  const int right = std::min(std::max(w / 4, Px(244)), Px(328));
+  const int centerX = left + 2 * gap, rightX = w - right - gap;
+  const int centerW = rightX - centerX - gap;
+  const int heading = Px(25), row = Px(29), step = row + Px(5);
+  const bool note = ui->review.isNote;
   auto move = [](HWND window, int x, int y, int width, int height) {
     MoveWindow(window, x, y, std::max(1, width), std::max(1, height), TRUE);
   };
-  const bool note = ui->review.isNote;
-  if (note) {
-    const int split = w * 3 / 5;
-    move(ui->previewTitle, 12, t + 12, split - 24, 30);
-    move(ui->editor, 12, t + 48, split - 24, h - 60);
-    move(ui->sourceTitle, split + 8, t + 12, w - split - 20, 30);
-    move(ui->picker, split + 8, t + 48, w - split - 20, 300);
-    move(ui->reference, split + 8, t + 84, w - split - 20, h - 96);
-  } else {
-    const int left = std::clamp(w / 5, 210, 300),
-              right = std::clamp(w / 5, 210, 280);
-    move(ui->sourceTitle, 12, t + 12, left - 24, 30);
-    move(ui->tree, 12, t + 48, left - 24, h - 60);
-    move(ui->previewTitle, left + 8, t + 12, w - left - right - 16, 30);
-    move(g_hPdfView, left, t + 48, w - left - right, h - 48);
-    move(ui->finalTitle, w - right + 12, t + 12, right - 24, 30);
-    move(ui->list, w - right + 12, t + 48, right - 24, h - 60);
+  const int detailY = top + (bottom - top) * 3 / 5;
+  move(ui->sourceTitle, gap, top, left, heading);
+  move(ui->target, gap, top + heading, left, Px(264));
+  const int treeTop = top + heading + step;
+  move(ui->tree, gap, treeTop, left, detailY - treeTop - gap);
+  move(ui->detailTitle, gap, detailY, left, heading);
+  move(ui->detail, gap, detailY + heading, left, bottom - detailY - heading);
+  move(ui->previewTitle, centerX, top, centerW, heading);
+  move(note ? ui->editor : g_hPdfView, centerX, top + heading, centerW,
+       bottom - top - heading);
+
+  const int statusHeight = Px(68);
+  const int actionY = bottom - (heading + 5 * step + statusHeight +
+                                 (ui->review.incomplete ? Px(39) : 0));
+  move(ui->finalTitle, rightX, top, right, heading);
+  move(note ? ui->overview : ui->list, rightX, top + heading, right,
+       actionY - top - heading - gap);
+  move(ui->actionsTitle, rightX, actionY, right, heading);
+  int y = actionY + heading;
+  const auto button = [&](int id, int x, int width, int height) {
+    move(GetDlgItem(ui->view, id), x, y, width, height);
+  };
+  move(ui->label, rightX, y, right, Px(170));
+  y += step;
+  const int half = (right - gap) / 2;
+  button(ApplySource, rightX, note ? right : half, row);
+  if (!note)
+    button(AddText, rightX + half + gap, right - half - gap, row);
+  y += step;
+  button(Undo, rightX, half, row);
+  button(Redo, rightX + half + gap, right - half - gap, row);
+  y += step;
+  if (ui->review.incomplete) {
+    button(Partial, rightX, right, Px(37));
+    y += Px(39);
   }
-  for (HWND window : {ui->tree, ui->list, ui->finalTitle, g_hPdfView})
-    ShowWindow(window, note ? SW_HIDE : SW_SHOW);
-  for (HWND window : {ui->editor, ui->reference, ui->picker})
-    ShowWindow(window, note ? SW_SHOW : SW_HIDE);
-  ShowWindow(GetDlgItem(ui->manager, ChoosePdf), note ? SW_HIDE : SW_SHOW);
-  ShowWindow(GetDlgItem(ui->manager, Partial),
-             ui->review.incomplete ? SW_SHOW : SW_HIDE);
-  EnableWindow(GetDlgItem(ui->manager, Save),
-               ui->noteReady && ui->review.recoverable &&
-                   ui->candidate.targetConfirmed);
-  EnableWindow(GetDlgItem(ui->manager, SaveAs),
-               ui->noteReady && !ui->candidate.saved &&
-                   ui->review.recoverable &&
-                   (note || !ui->candidate.pdf.empty()));
-  SendMessageW(ui->editor, EM_SETREADONLY,
-               !ui->noteReady || !ui->review.recoverable || ui->candidate.saved,
-               0);
-  EnableWindow(GetDlgItem(ui->manager, ChoosePdf), !ui->candidate.saved);
-  EnableWindow(GetDlgItem(ui->manager, Undo), !ui->candidate.saved);
-  EnableWindow(GetDlgItem(ui->manager, Redo), !ui->candidate.saved);
+  button(SaveAs, rightX, right, row);
+  y += step;
+  button(Save, rightX, half, row);
+  button(Defer, rightX + half + gap, right - half - gap, row);
+  y += step;
+  move(ui->status, rightX, y, right, statusHeight);
+  // The PDF selector belongs to the document heading, like the main view.
+  if (!note) {
+    const int pickWidth = std::min(Px(142), centerW * 2 / 3);
+    move(GetDlgItem(ui->view, ChoosePdf), centerX + centerW - pickWidth, top - Px(3),
+         pickWidth, heading);
+    move(ui->previewTitle, centerX, top, centerW - pickWidth - gap, heading);
+  }
   InvalidateRect(ui->view, nullptr, TRUE);
 }
+const wchar_t *LabelText(ReviewLabel label) {
+  switch (label) {
+  case ReviewLabel::Resolved:
+    return L"label_resolved";
+  case ReviewLabel::NeedsReview:
+    return L"label_needs_review";
+  default:
+    return L"label_unreviewed";
+  }
+}
+ReviewLabel LabelOf(ReviewItem item) {
+  const auto it = ui->candidate.labels.find(item);
+  return it == ui->candidate.labels.end() ? ReviewLabel::Unreviewed : it->second;
+}
+const TreeEntry *EntryAt(LPARAM index) {
+  if (index <= 0 || static_cast<size_t>(index) > ui->items.size())
+    return nullptr;
+  return &ui->items[static_cast<size_t>(index) - 1];
+}
+const TreeEntry *SelectedEntry() {
+  TVITEMW item{};
+  item.mask = TVIF_PARAM;
+  item.hItem = TreeView_GetSelection(ui->tree);
+  return item.hItem && TreeView_GetItem(ui->tree, &item) ? EntryAt(item.lParam)
+                                                        : nullptr;
+}
+std::wstring ItemTitle(ReviewItem item) {
+  const auto &source = ui->review.sources[item.source];
+  auto title = item.annotation ? Description(source.annotations[item.annotation - 1])
+                               : source.title;
+  const auto label = LabelOf(item);
+  if (label != ReviewLabel::Unreviewed)
+    title = L"[" + T(LabelText(label)) + L"] " + title;
+  return title;
+}
+std::wstring SourceDate(uint64_t value) {
+  FILETIME utc{static_cast<DWORD>(value), static_cast<DWORD>(value >> 32)};
+  SYSTEMTIME time{}, local{};
+  wchar_t date[128]{}, clock[128]{};
+  if (!value || !FileTimeToSystemTime(&utc, &time) ||
+      !SystemTimeToTzSpecificLocalTime(nullptr, &time, &local) ||
+      !GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr, date, 128) ||
+      !GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &local, nullptr, clock, 128))
+    return T(L"date_unknown");
+  return std::wstring(date) + L" " + clock;
+}
+void FillTree() {
+  auto insert = [](HTREEITEM parent, const std::wstring &title, LPARAM index = 0) {
+    TVINSERTSTRUCTW value{};
+    value.hParent = parent;
+    value.hInsertAfter = TVI_LAST;
+    value.item.mask = TVIF_TEXT | TVIF_PARAM;
+    value.item.pszText = const_cast<wchar_t *>(title.c_str());
+    value.item.lParam = index;
+    return TreeView_InsertItem(ui->tree, &value);
+  };
+  auto insertItem = [&](HTREEITEM parent, ReviewItem item) {
+    const auto handle = insert(parent, ItemTitle(item),
+                               static_cast<LPARAM>(ui->items.size() + 1));
+    if (handle)
+      ui->items.push_back({item, handle});
+    return handle;
+  };
+  auto filename = ui->review.originalTarget.filename().wstring();
+  if (filename.empty())
+    filename = T(L"target_unknown");
+  std::map<std::wstring, HTREEITEM> files;
+  HTREEITEM initial = nullptr;
+  for (size_t i = 0; i < ui->review.sources.size(); ++i) {
+    const auto &source = ui->review.sources[i];
+    const auto date = i ? SourceDate(source.recordedAt) : T(L"saved_source");
+    auto found = files.find(date);
+    if (found == files.end()) {
+      const auto branch = insert(TVI_ROOT, date);
+      const auto file = branch ? insert(branch, filename) : nullptr;
+      if (!file)
+        continue;
+      TreeView_Expand(ui->tree, branch, TVE_EXPAND);
+      found = files.emplace(date, file).first;
+    }
+    const auto group = insertItem(found->second, {i});
+    if (!group)
+      continue;
+    for (size_t j = 0; j < source.annotations.size(); ++j)
+      insertItem(group, {i, j + 1});
+    TreeView_Expand(ui->tree, found->second, TVE_EXPAND);
+    if (!initial || i == 1)
+      initial = group;
+    if (i == 1 && !source.annotations.empty())
+      TreeView_Expand(ui->tree, group, TVE_EXPAND);
+  }
+  if (initial)
+    TreeView_SelectItem(ui->tree, initial);
+}
+bool Editable() {
+  return ui->review.recoverable && !ui->candidate.saved &&
+         (ui->review.isNote ? ui->noteReady : ui->pdfReady);
+}
+bool CanSave() {
+  return Editable() && (!ui->review.incomplete || ui->candidate.partialAccepted);
+}
+bool CanApply(ReviewItem item) {
+  if (!Editable() || !item.source || item.source >= ui->review.sources.size())
+    return false;
+  const auto &source = ui->review.sources[item.source];
+  return ui->review.isNote ? !source.note.empty() : !source.annotations.empty();
+}
+void RefreshActions() {
+  const auto *entry = SelectedEntry();
+  const bool labelable = entry && entry->item.source && !ui->candidate.saved;
+  SendMessageW(ui->label, CB_SETCURSEL,
+               labelable ? static_cast<WPARAM>(LabelOf(entry->item)) : -1, 0);
+  EnableWindow(ui->label, labelable);
+  EnableWindow(GetDlgItem(ui->view, ApplySource), entry && CanApply(entry->item));
+  EnableWindow(GetDlgItem(ui->view, AddText), Editable());
+  EnableWindow(GetDlgItem(ui->view, ChoosePdf), !ui->candidate.saved);
+  const bool note = ui->review.isNote;
+  SendMessageW(ui->editor, EM_SETREADONLY, !Editable(), 0);
+  EnableWindow(GetDlgItem(ui->view, Undo),
+               Editable() && (note ? SendMessageW(ui->editor, EM_CANUNDO, 0, 0) != 0
+                                   : !ui->undo.empty()));
+  EnableWindow(GetDlgItem(ui->view, Redo),
+               Editable() && (note ? SendMessageW(ui->editor, EM_CANREDO, 0, 0) != 0
+                                   : !ui->redo.empty()));
+  const bool maySave = CanSave();
+  EnableWindow(GetDlgItem(ui->view, Save),
+               ui->candidate.saved || (maySave && ui->candidate.targetConfirmed));
+  EnableWindow(GetDlgItem(ui->view, SaveAs), maySave);
+  EnableWindow(GetDlgItem(ui->view, Partial), !ui->candidate.saved);
+  const auto nodes = ReviewNodes();
+  if (note) {
+    std::wstring summary;
+    for (const auto &node : nodes) {
+      if (!summary.empty())
+        summary += L"\r\n\r\n";
+      summary += node.title + L"\r\n" + node.detail;
+    }
+    SetWindowTextW(ui->overview, summary.c_str());
+  }
+  RECT banner{};
+  GetClientRect(ui->view, &banner);
+  banner.bottom = Px(kReviewBannerHeight);
+  InvalidateRect(ui->view, &banner, FALSE);
+}
+void ShowSelection() {
+  if (!ui->detail || !ui->label)
+    return;
+  const auto *entry = SelectedEntry();
+  std::wstring detail;
+  if (entry) {
+    const auto &source = ui->review.sources[entry->item.source];
+    if (ui->review.isNote)
+      detail = UTF8ToWide(source.note);
+    else if (entry->item.annotation)
+      detail = Description(source.annotations[entry->item.annotation - 1], true);
+    else
+      detail = localization::Format(L"recovery.app.node.final_count",
+                                     {{L"COUNT", std::to_wstring(source.annotations.size())}});
+  }
+  SetWindowTextW(ui->detail, detail.c_str());
+  RefreshActions();
+}
+void SetLabel() {
+  const auto *entry = SelectedEntry();
+  const auto selected = SendMessageW(ui->label, CB_GETCURSEL, 0, 0);
+  if (!entry || !entry->item.source || ui->candidate.saved || selected < 0 ||
+      selected > static_cast<LRESULT>(ReviewLabel::NeedsReview))
+    return;
+  const auto label = static_cast<ReviewLabel>(selected);
+  const auto previous = LabelOf(entry->item);
+  if (label == previous)
+    return;
+  if (label == ReviewLabel::Unreviewed)
+    ui->candidate.labels.erase(entry->item);
+  else
+    ui->candidate.labels[entry->item] = label;
+  if (!Protect()) {
+    if (previous == ReviewLabel::Unreviewed)
+      ui->candidate.labels.erase(entry->item);
+    else
+      ui->candidate.labels[entry->item] = previous;
+    RefreshActions();
+    return;
+  }
+  auto title = ItemTitle(entry->item);
+  TVITEMW item{};
+  item.hItem = entry->handle;
+  item.mask = TVIF_TEXT;
+  item.pszText = title.data();
+  TreeView_SetItem(ui->tree, &item);
+  Status(L"label_saved");
+}
 void SelectFinal(int index) {
-  if (index < 0 ||
+  if (!ui->pdfReady || index < 0 ||
       static_cast<size_t>(index) >= ui->candidate.annotations.size())
     return;
-  const auto &annotation =
-      ui->candidate.annotations[static_cast<size_t>(index)];
+  const auto &annotation = ui->candidate.annotations[static_cast<size_t>(index)];
   JumpToPdfPoint(g_hPdfView, annotation.pageIndex,
                  (annotation.x1 + annotation.x2) / 2,
                  (annotation.y1 + annotation.y2) / 2);
@@ -241,31 +471,7 @@ void Refresh() {
   } else {
     g_annots = ui->candidate.annotations;
     g_annotsDirty = g_annotsNeedsIntegrate = false;
-    TreeView_DeleteAllItems(ui->tree);
-    ui->items.clear();
     SendMessageW(ui->list, LB_RESETCONTENT, 0, 0);
-    auto insert = [](HTREEITEM parent, const std::wstring &title, size_t source,
-                     int annotation) {
-      ui->items.push_back({source, annotation});
-      TVINSERTSTRUCTW value{};
-      value.hParent = parent;
-      value.hInsertAfter = TVI_LAST;
-      value.item.mask = TVIF_TEXT | TVIF_PARAM;
-      value.item.pszText = const_cast<wchar_t *>(title.c_str());
-      value.item.lParam = static_cast<LPARAM>(ui->items.size());
-      return TreeView_InsertItem(ui->tree, &value);
-    };
-    for (size_t group = 0; group < ui->review.sources.size(); ++group) {
-      const auto &annotations = group ? ui->review.sources[group].annotations
-                                      : ui->candidate.annotations;
-      const auto title = (group ? ui->review.sources[group].title
-                                : Common(L"destination_group")) +
-                         L" (" + std::to_wstring(annotations.size()) + L")";
-      const auto root = insert(TVI_ROOT, title, group, -1);
-      for (size_t i = 0; i < annotations.size(); ++i)
-        insert(root, Description(annotations[i]), group, static_cast<int>(i));
-      TreeView_Expand(ui->tree, root, TVE_EXPAND);
-    }
     for (const auto &annotation : ui->candidate.annotations) {
       const auto label = Description(annotation);
       SendMessageW(ui->list, LB_ADDSTRING, 0,
@@ -273,56 +479,29 @@ void Refresh() {
     }
     InvalidateRect(g_hPdfView, nullptr, FALSE);
   }
-  const auto heading = ui->review.isNote
-                           ? Common(L"final_note")
-                           : Common(L"final_preview") + L" — " +
-                                 ui->candidate.pdf.filename().wstring();
+  const auto filename = (ui->review.isNote ? ui->review.originalTarget
+                                           : ui->candidate.pdf).filename().wstring();
+  const auto heading = Common(ui->review.isNote ? L"final_note" : L"final_preview") +
+                       (filename.empty() ? L"" : L" — " + filename);
   SetWindowTextW(ui->previewTitle, heading.c_str());
   ui->updating = false;
-  Layout();
+  RefreshActions();
 }
 void CancelDrag() {
   ui->drag.reset();
-  ui->hover = false;
-  TreeView_SelectDropTarget(ui->tree, nullptr);
   if (GetCapture() == ui->view)
     ReleaseCapture();
-  InvalidateRect(g_hPdfView, nullptr, FALSE);
 }
 bool DropTarget(POINT screen) {
-  HWND target = WindowFromPoint(screen);
-  TreeView_SelectDropTarget(ui->tree, nullptr);
-  if (target == ui->tree) {
-    TVHITTESTINFO hit{};
-    hit.pt = screen;
-    ScreenToClient(ui->tree, &hit.pt);
-    const auto handle = TreeView_HitTest(ui->tree, &hit);
-    TVITEMW item{};
-    item.mask = TVIF_PARAM;
-    item.hItem = handle;
-    if (handle && TreeView_GetItem(ui->tree, &item) && item.lParam > 0 &&
-        static_cast<size_t>(item.lParam) <= ui->items.size() &&
-        ui->items[static_cast<size_t>(item.lParam) - 1].source == 0) {
-      TreeView_SelectDropTarget(ui->tree, handle);
-      return true;
-    }
-  }
-  return target == g_hPdfView || IsChild(g_hPdfView, target) ||
-         target == ui->list;
+  const HWND target = WindowFromPoint(screen);
+  return ui->review.isNote ? target == ui->editor
+                          : target == g_hPdfView || IsChild(g_hPdfView, target) ||
+                                target == ui->list;
 }
-void Drop(Item item) {
-  if (item.source == 0 || item.source >= ui->review.sources.size() ||
-      ui->candidate.saved)
-    return;
-  auto source = ui->review.sources[item.source].annotations;
-  if (item.annotation >= 0) {
-    if (static_cast<size_t>(item.annotation) >= source.size())
-      return;
-    source = {source[static_cast<size_t>(item.annotation)]};
-  }
+void AddAnnotations(const std::vector<Annotation> &source) {
   for (const auto &annotation : source)
     if (annotation.pageIndex < 0 || annotation.pageIndex >= g_pdf.pageCount) {
-      Status(L"choose_pdf_required");
+      Status(L"annotation_page_missing");
       return;
     }
   auto next = ui->candidate;
@@ -330,12 +509,13 @@ void Drop(Item item) {
     Status(L"operation_failed");
     return;
   }
+  ui->undo.push_back(ui->candidate.annotations);
   if (!file_output::ProtectStageRecovery(ui->review, next)) {
+    ui->undo.pop_back();
     Status(L"protect_failed");
     return;
   }
   const int first = static_cast<int>(ui->candidate.annotations.size());
-  ui->undo.push_back(ui->candidate);
   ui->redo.clear();
   ui->candidate = std::move(next);
   ui->review.candidate = ui->candidate;
@@ -344,44 +524,129 @@ void Drop(Item item) {
   SelectFinal(first);
   Status(L"added");
 }
-void History(bool undo) {
-  if (ui->review.isNote) {
-    SendMessageW(ui->editor, undo ? EM_UNDO : EM_REDO, 0, 0);
+void InsertNote(const Source &source, const POINT *screen) {
+  if (::ui::IsImeComposingOnWindow(ui->editor))
+    return;
+  CHARRANGE selection{};
+  SendMessageW(ui->editor, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+  LONG caret = selection.cpMax;
+  if (screen) {
+    POINT client = *screen;
+    ScreenToClient(ui->editor, &client);
+    const POINTL position{client.x, client.y};
+    caret = static_cast<LONG>(SendMessageW(ui->editor, EM_CHARFROMPOS, 0,
+                                           reinterpret_cast<LPARAM>(&position)));
+  }
+  auto text = UTF8ToWide(source.note);
+  const auto limit = static_cast<size_t>(SendMessageW(ui->editor, EM_GETLIMITTEXT, 0, 0));
+  const auto length = static_cast<size_t>(GetWindowTextLengthW(ui->editor));
+  if (caret < 0 || text.find(L'\0') != std::wstring::npos || length > limit ||
+      text.size() > limit - length) {
+    Status(L"operation_failed");
     return;
   }
-  if (ui->candidate.saved)
+  CHARRANGE at{caret, caret};
+  SendMessageW(ui->editor, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&at));
+  SendMessageW(ui->editor, EM_STOPGROUPTYPING, 0, 0);
+  ui->updating = true;
+  SendMessageW(ui->editor, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()));
+  ui->updating = false;
+  SetFocus(ui->editor);
+  if (Protect())
+    Status(L"note_inserted");
+  RefreshActions();
+}
+void Apply(ReviewItem item, const POINT *screen = nullptr) {
+  if (!CanApply(item))
     return;
+  const auto &source = ui->review.sources[item.source];
+  if (ui->review.isNote)
+    InsertNote(source, screen);
+  else if (item.annotation)
+    AddAnnotations({source.annotations[item.annotation - 1]});
+  else
+    AddAnnotations(source.annotations);
+}
+void History(bool undo) {
+  if (!Editable())
+    return;
+  if (ui->review.isNote) {
+    SendMessageW(ui->editor, undo ? EM_UNDO : EM_REDO, 0, 0);
+    RefreshActions();
+    return;
+  }
   auto &from = undo ? ui->undo : ui->redo;
   auto &to = undo ? ui->redo : ui->undo;
   if (from.empty())
     return;
-  if (!file_output::ProtectStageRecovery(ui->review, from.back())) {
+  auto next = ui->candidate;
+  next.annotations = from.back();
+  to.push_back(ui->candidate.annotations);
+  if (!file_output::ProtectStageRecovery(ui->review, next)) {
+    to.pop_back();
     Status(L"protect_failed");
     return;
   }
-  to.push_back(ui->candidate);
-  ui->candidate = std::move(from.back());
+  ui->candidate = std::move(next);
   from.pop_back();
   ui->review.candidate = ui->candidate;
   Refresh();
 }
-void Finish(ReviewExit result) {
+void PlaceText(POINT point) {
+  if (!ui->placingText || !Editable())
+    return;
+  Annotation annotation;
+  if (!BuildRecoveryPdfTextBox(point, &annotation)) {
+    Status(L"text_position");
+    return;
+  }
+  ui->placingText = false;
+  const auto title = T(L"add_text");
+  const bool entered = [&] {
+    const HWND owner = ui->view;
+    EnableWindow(owner, FALSE);
+    struct RestoreOwner {
+      HWND window;
+      ~RestoreOwner() {
+        if (IsWindow(window)) {
+          EnableWindow(window, TRUE);
+          SetFocus(g_hPdfView);
+        }
+      }
+    } restore{owner};
+    return PromptSimpleText(owner, title, L"", annotation.text);
+  }();
+  if (!entered ||
+      annotation.text.find_first_not_of(L" \t\r\n") == std::wstring::npos) {
+    Status(L"text_canceled");
+    return;
+  }
+  if (!text_encoding::IsWellFormedUtf16(annotation.text)) {
+    Status(L"operation_failed");
+    return;
+  }
+  FinalizeTextBoxAnnotationLayout(annotation);
+  AddAnnotations({std::move(annotation)});
+}
+void Finish(ReviewExit result, size_t target = 0) {
   if (!Protect())
     return;
+  if (result == ReviewExit::SwitchTarget)
+    ui->targetIndex = target;
   ui->result = result;
   ui->done = true;
-  DestroyWindow(ui->manager);
   DestroyWindow(ui->view);
 }
 bool SaveCandidate(const std::filesystem::path &destination = {}) {
-  if (!ui->noteReady) {
-    Status(L"unreadable");
+  if (!ui->candidate.saved && !CanSave()) {
+    Status(!Editable() ? (ui->review.isNote ? L"unreadable" : L"choose_pdf_required")
+                       : L"accept_partial");
     return false;
   }
   if (!Protect())
     return false;
   if (!file_output::SaveStageRecovery(ui->review, ui->candidate, destination)) {
-    Layout();
+    RefreshActions();
     Status(L"save_failed");
     return false;
   }
@@ -402,25 +667,25 @@ void RequestClose() {
   options.cancelLabel = T(L"continue");
   options.defaultResult = SilentDialogResult::Cancel;
   options.escapeResult = SilentDialogResult::Cancel;
-  const auto result = ShowSilentDialog(ui->manager, options);
+  const auto result = ShowSilentDialog(ui->view, options);
   ui->closing = false;
   if (result == SilentDialogResult::Yes) {
-    if (ui->candidate.targetConfirmed && ui->review.recoverable)
+    if (ui->candidate.saved || ui->candidate.targetConfirmed)
       (void)SaveCandidate();
-    else if (ui->review.recoverable &&
-             (ui->review.isNote || !ui->candidate.pdf.empty()))
+    else if (CanSave())
       SaveAsNew();
     else
-      Status(ui->review.recoverable ? L"choose_pdf_required" : L"unreadable");
+      (void)SaveCandidate();
   } else if (result == SilentDialogResult::No)
     Finish(ReviewExit::Deferred);
 }
 void ChooseTarget() {
+  ui->placingText = false;
   wchar_t file[32768]{};
   const auto title = T(L"choose_pdf");
   OPENFILENAMEW dialog{};
   dialog.lStructSize = sizeof(dialog);
-  dialog.hwndOwner = ui->manager;
+  dialog.hwndOwner = ui->view;
   dialog.lpstrFile = file;
   dialog.nMaxFile = 32768;
   dialog.lpstrFilter = L"PDF (*.pdf)\0*.pdf\0\0";
@@ -429,6 +694,10 @@ void ChooseTarget() {
       OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
   if (!GetOpenFileNameW(&dialog))
     return;
+  if (!ui->review.originalTarget.empty())
+    ui->originalPdfExists =
+        GetFileAttributesW(ToExtendedWin32PathIfAbsoluteLocal(ui->review.originalTarget).c_str()) !=
+        INVALID_FILE_ATTRIBUTES;
   std::unique_ptr<DocumentOpenLockCandidate> lock;
   if (ui->review.originalTarget.empty() ||
       document_source_protection::Key(ui->review.originalTarget) !=
@@ -445,7 +714,8 @@ void ChooseTarget() {
     Status(L"operation_failed");
     return;
   }
-  if (!LoadPdfDocument(g_hPdfView, next.pdf.wstring())) {
+  ui->pdfReady = LoadPdfDocument(g_hPdfView, next.pdf.wstring());
+  if (!ui->pdfReady) {
     ui->candidate.targetConfirmed = false;
     (void)Protect();
     Refresh();
@@ -467,7 +737,7 @@ void SaveAsNew() {
   const auto title = T(L"save_as_close");
   OPENFILENAMEW dialog{};
   dialog.lStructSize = sizeof(dialog);
-  dialog.hwndOwner = ui->manager;
+  dialog.hwndOwner = ui->view;
   dialog.lpstrFile = file;
   dialog.nMaxFile = 32768;
   dialog.lpstrTitle = title.c_str();
@@ -487,6 +757,10 @@ LRESULT CALLBACK PdfGate(HWND window, UINT message, WPARAM wp, LPARAM lp,
     // checks Pan mode. Own this gesture so preview input cannot open/edit a
     // different document. Native mouse-move handles navigation only.
     SetFocus(window);
+    if (ui->placingText) {
+      PlaceText({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+      return 0;
+    }
     if (g_pdf.pageCount > 0) {
       SetCapture(window);
       g_pdf.panning = true;
@@ -505,6 +779,12 @@ LRESULT CALLBACK PdfGate(HWND window, UINT message, WPARAM wp, LPARAM lp,
   case WM_MOUSEMOVE:
     if (!g_pdf.panning)
       return 0;
+    break;
+  case WM_SETCURSOR:
+    if (ui->placingText && LOWORD(lp) == HTCLIENT) {
+      SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+      return TRUE;
+    }
     break;
   case WM_TOUCH:
     CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lp));
@@ -557,22 +837,40 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
       break;
     case WM_SIZE:
-      if (ui->editor && ui->manager)
+      if (ui->status && wp != SIZE_MINIMIZED)
         Layout();
       return 0;
+    case WM_GETMINMAXINFO: {
+      auto *info = reinterpret_cast<MINMAXINFO *>(lp);
+      MONITORINFO monitor{sizeof(monitor)};
+      if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                          &monitor)) {
+        const auto &work = monitor.rcWork;
+        const int dpi = ::ui::WindowDpi(window);
+        info->ptMinTrackSize.x =
+            std::min(work.right - work.left, static_cast<LONG>(MulDiv(880, dpi, 96)));
+        info->ptMinTrackSize.y =
+            std::min(work.bottom - work.top, static_cast<LONG>(MulDiv(620, dpi, 96)));
+      }
+      return 0;
+    }
+    case WM_DPICHANGED: {
+      const auto &rect = *reinterpret_cast<const RECT *>(lp);
+      SetReviewFont();
+      SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left,
+                   rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+      if (ui->status)
+        Layout();
+      return 0;
+    }
     case WM_CLOSE:
       RequestClose();
       return 0;
     case WM_PAINT:
-      if (ui && window == ui->view) {
-        PaintReviewBand(window);
-        return 0;
-      }
-      break;
+      PaintReviewBand(window);
+      return 0;
     case WM_ERASEBKGND:
-      if (ui && window == ui->view)
-        return 1;
-      break;
+      return 1;
     case WM_CTLCOLORSTATIC:
       // Headings and labels on white, not the gray dialog face.
       SetBkColor(reinterpret_cast<HDC>(wp), GetSysColor(COLOR_WINDOW));
@@ -588,14 +886,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
       }
       return 0;
     case WM_NOTIFY: {
-      const auto *header = reinterpret_cast<NMHDR *>(lp);
-      if (!ui->updating && header->hwndFrom == ui->tree &&
-          header->code == TVN_BEGINDRAGW && !ui->candidate.saved) {
-        const auto *notification = reinterpret_cast<NMTREEVIEWW *>(lp);
-        const auto index = notification->itemNew.lParam;
-        if (index > 0 && static_cast<size_t>(index) <= ui->items.size() &&
-            ui->items[static_cast<size_t>(index) - 1].source > 0) {
-          ui->drag = ui->items[static_cast<size_t>(index) - 1];
+      const auto *header = reinterpret_cast<const NMHDR *>(lp);
+      if (header->hwndFrom != ui->tree || ui->updating)
+        return 0;
+      if (header->code == TVN_SELCHANGEDW)
+        ShowSelection();
+      else if (header->code == TVN_BEGINDRAGW) {
+        const auto *notification = reinterpret_cast<const NMTREEVIEWW *>(lp);
+        const auto *entry = EntryAt(notification->itemNew.lParam);
+        if (entry && CanApply(entry->item)) {
+          ui->placingText = false;
+          ui->drag = entry->item;
           SetCapture(ui->view);
         }
       }
@@ -616,7 +917,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         const bool accepted = DropTarget(point);
         CancelDrag();
         if (accepted)
-          Drop(item);
+          Apply(item, &point);
       }
       return 0;
     case WM_CAPTURECHANGED:
@@ -627,19 +928,22 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
       if (LOWORD(wp) == FinalList && HIWORD(wp) == LBN_SELCHANGE)
         SelectFinal(
             static_cast<int>(SendMessageW(ui->list, LB_GETCURSEL, 0, 0)));
-      else if (LOWORD(wp) == ReferencePicker && HIWORD(wp) == CBN_SELCHANGE) {
-        const auto i = SendMessageW(ui->picker, CB_GETCURSEL, 0, 0);
-        if (i >= 0 && static_cast<size_t>(i) < ui->review.sources.size())
-          SetWindowTextW(
-              ui->reference,
-              UTF8ToWide(ui->review.sources[static_cast<size_t>(i)].note)
-                  .c_str());
-      } else if (LOWORD(wp) == NoteEditor && HIWORD(wp) == EN_CHANGE &&
+      else if (LOWORD(wp) == LabelPicker && HIWORD(wp) == CBN_SELCHANGE)
+        SetLabel();
+      else if (LOWORD(wp) == TargetPicker && HIWORD(wp) == CBN_SELENDOK) {
+        const auto index = SendMessageW(ui->target, CB_GETCURSEL, 0, 0);
+        if (index >= 0 && static_cast<size_t>(index) != ui->targetIndex) {
+          SendMessageW(ui->target, CB_SETCURSEL, ui->targetIndex, 0);
+          Finish(ReviewExit::SwitchTarget, static_cast<size_t>(index));
+        }
+      }
+      else if (LOWORD(wp) == NoteEditor && HIWORD(wp) == EN_CHANGE &&
                  !ui->updating && ui->review.isNote && !ui->candidate.saved) {
         (void)Protect();
-        RECT band{0, 0, 32767, kReviewBand};
-        InvalidateRect(ui->view, &band, FALSE);
-      } else if (LOWORD(wp) == Save)
+        RefreshActions();
+      } else if (HIWORD(wp) != BN_CLICKED)
+        return 0;
+      else if (LOWORD(wp) == Save)
         (void)SaveCandidate();
       else if (LOWORD(wp) == SaveAs)
         SaveAsNew();
@@ -649,11 +953,24 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         ChooseTarget();
       else if (LOWORD(wp) == Undo || LOWORD(wp) == Redo)
         History(LOWORD(wp) == Undo);
-      else if (LOWORD(wp) == Partial) {
+      else if (LOWORD(wp) == ApplySource) {
+        if (const auto *entry = SelectedEntry())
+          Apply(entry->item);
+      } else if (LOWORD(wp) == AddText && Editable()) {
+        ui->placingText = true;
+        SetFocus(g_hPdfView);
+        Status(L"text_position");
+      } else if (LOWORD(wp) == Partial) {
+        const bool previous = ui->candidate.partialAccepted;
         ui->candidate.partialAccepted =
             SendMessageW(GetDlgItem(window, Partial), BM_GETCHECK, 0, 0) ==
             BST_CHECKED;
-        (void)Protect();
+        if (!Protect()) {
+          ui->candidate.partialAccepted = previous;
+          SendMessageW(GetDlgItem(window, Partial), BM_SETCHECK,
+                       previous ? BST_CHECKED : BST_UNCHECKED, 0);
+        }
+        RefreshActions();
       }
       return 0;
     default:
@@ -665,10 +982,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
   }
   return DefWindowProcW(window, message, wp, lp);
 }
-} // namespace
 
-// The steps saving needs, each marked done, missing or to decide. The banner
-// names whatever is missing, so the user sees what blocks saving at a glance.
+// Keep the saving prerequisites visible in the same window as the candidate.
 std::vector<recovery_visual::Node> ReviewNodes() {
   using recovery_visual::Mark;
   std::vector<recovery_visual::Node> nodes;
@@ -688,23 +1003,20 @@ std::vector<recovery_visual::Node> ReviewNodes() {
                             : T(L"node.note_missing"),
                      exists ? Mark::Ok : Mark::Bad});
     const auto chars = UTF8ToWide(ui->candidate.note).size();
-    // sources[0] is the original; sources[1] the newest version that failed to
-    // save. A final text equal to neither side has been merged by the user.
-    const bool differsFromNewest =
-        ui->review.sources.size() > 1 && ui->candidate.note != ui->review.sources[1].note &&
-        ui->candidate.note == ui->review.sources[0].note;
+    const bool matchesOriginal =
+        ui->review.sources.size() > 1 && ui->candidate.note == ui->review.sources[0].note;
     nodes.push_back({T(L"node.final_text"),
                      chars == 0 ? T(L"node.final_empty")
-                     : differsFromNewest
+                     : matchesOriginal
                          ? F(L"final_differs", {{L"COUNT", std::to_wstring(chars)}})
                          : F(L"final_chars", {{L"COUNT", std::to_wstring(chars)}}),
-                     chars == 0 || differsFromNewest ? Mark::Warn : Mark::Ok});
+                     chars == 0 || matchesOriginal ? Mark::Warn : Mark::Ok});
     nodes.push_back({T(L"node.dest"),
                      T(ui->candidate.targetConfirmed ? L"node.dest_original_note"
                                                      : L"node.dest_save_as"),
                      ui->candidate.targetConfirmed ? Mark::Ok : Mark::Warn});
   } else {
-    const bool chosen = !ui->candidate.pdf.empty();
+    const bool chosen = ui->pdfReady;
     nodes.push_back({T(L"node.pdf"),
                      chosen ? ui->candidate.pdf.filename().wstring() : T(L"node.pdf_unset"),
                      chosen ? Mark::Ok : Mark::Bad});
@@ -743,17 +1055,14 @@ void PaintReviewBand(HWND window) {
       !missing.empty() ? localization::Format(L"recovery.app.band.missing", {{L"ITEMS", missing}})
       : !check.empty() ? localization::Format(L"recovery.app.band.check", {{L"ITEMS", check}})
                        : T(L"band.ready");
-  RECT banner{0, 0, rc.right, kReviewBannerHeight};
+  RECT banner{0, 0, rc.right, Px(kReviewBannerHeight)};
   recovery_visual::PaintBanner(dc, banner, g_hUIFont, GetSysColor(COLOR_WINDOW), T(L"band.title"),
                                T(L"band.warning"), summary);
-  RECT flow{0, kReviewBannerHeight, rc.right, kReviewBand};
-  recovery_visual::PaintFlow(dc, flow, g_hUIFont, GetSysColor(COLOR_WINDOW), nodes);
-  RECT rest{0, kReviewBand, rc.right, rc.bottom};
+  RECT rest{0, banner.bottom, rc.right, rc.bottom};
   const COLORREF back = GetSysColor(COLOR_WINDOW);
   HBRUSH brush = CreateSolidBrush(back);
   FillRect(dc, &rest, brush);
   DeleteObject(brush);
-  recovery_visual::PaintWatermark(dc, rest, g_hUIFont, back, ReviewWatermark());
   EndPaint(window, &ps);
 }
 
@@ -774,11 +1083,7 @@ empty_view_guide::Content RecoveryPreviewGuide() {
   if (!ui)
     return content;
   const auto text = [](const wchar_t *id) { return T(id); };
-  const bool originalExists =
-      !ui->review.originalTarget.empty() &&
-      GetFileAttributesW(
-          ToExtendedWin32PathIfAbsoluteLocal(ui->review.originalTarget).c_str()) !=
-          INVALID_FILE_ATTRIBUTES;
+  const bool originalExists = ui->originalPdfExists;
   content.title = text(L"preview.title");
   content.usage = text(originalExists ? L"preview.usage_unloaded"
                                       : L"preview.usage_missing");
@@ -787,13 +1092,8 @@ empty_view_guide::Content RecoveryPreviewGuide() {
       localization::Format(L"recovery.app.preview.state_original",
                            {{L"STATE", text(originalExists ? L"preview.present"
                                                            : L"preview.missing")}}));
-  if (!ui->review.originalTarget.empty()) {
-    // The column is narrow: name there, the full path across the page.
-    auto original = ui->review.originalTarget;
-    original.make_preferred();
-    content.general.push_back(original.filename().wstring());
-    content.usage += L"\n" + original.wstring();
-  }
+  if (!ui->review.originalTarget.empty())
+    content.general.push_back(ui->review.originalTarget.filename().wstring());
   content.general.push_back(localization::Format(
       L"recovery.app.preview.state_final",
       {{L"COUNT", std::to_wstring(ui->candidate.annotations.size())}}));
@@ -807,19 +1107,25 @@ empty_view_guide::Content RecoveryPreviewGuide() {
   content.scrollHint = text(L"preview.scroll");
   return content;
 }
+} // namespace
 
-ReviewExit RunStageRecoveryWindow(Review &review, HWND parent) {
-  WindowState state{review, review.candidate};
+ReviewExit RunStageRecoveryWindow(
+    Review &review, HWND parent,
+    const std::vector<std::filesystem::path> &targets, size_t &targetIndex) {
+  WindowState state{review, review.candidate, targetIndex};
   ui = &state;
   struct Reset {
+    HWND previousMain;
     ~Reset() {
       ClearPdfState();
+      g_hPdfView = nullptr;
+      g_hMainWnd = previousMain;
       g_annots.clear();
       g_pdfEmptyGuideProvider = nullptr;
       g_pdfHostBackgroundPainter = nullptr;
       ui = nullptr;
     }
-  } reset;
+  } reset{g_hMainWnd};
   g_pdfEmptyGuideProvider = RecoveryPreviewGuide;
   g_pdfHostBackgroundPainter = PaintPreviewWatermark;
   INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
@@ -832,10 +1138,18 @@ ReviewExit RunStageRecoveryWindow(Review &review, HWND parent) {
     HMODULE module;
     ~Unload() { FreeLibrary(module); }
   } unload{rich};
+  struct ReviewControls {
+    HWND &view;
+    ~ReviewControls() {
+      if (view && IsWindow(view))
+        DestroyWindow(view);
+      ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::Interface, nullptr);
+    }
+  } owned{state.view};
   g_hInst = GetModuleHandleW(nullptr);
   g_toolMode = ToolMode::Pan;
   g_showAnnots = true;
-  g_hUIFont = CreateUIFont();
+  ui_fonts::ReplaceSharedFont(ui_fonts::SharedFont::Interface, CreateUIFont());
   WNDCLASSW wc{};
   wc.hInstance = g_hInst;
   wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
@@ -843,114 +1157,131 @@ ReviewExit RunStageRecoveryWindow(Review &review, HWND parent) {
   wc.lpfnWndProc = WindowProc;
   wc.lpszClassName = viewClass;
   RegisterClassW(&wc);
-  wc.lpszClassName = managerClass;
-  RegisterClassW(&wc);
   wc.lpszClassName = kPdfViewClass;
   wc.lpfnWndProc = PdfViewProc;
   RegisterClassW(&wc);
   RECT work{};
-  if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+  MONITORINFO monitor{sizeof(monitor)};
+  if (parent && GetMonitorInfoW(MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST),
+                                &monitor))
+    work = monitor.rcWork;
+  else if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
     work = {0, 0, 1280, 800};
-  const int width =
-                std::max(950, static_cast<int>(work.right - work.left) - 380),
-            height =
-                std::max(600, static_cast<int>(work.bottom - work.top) - 60);
+  const int dpi = ::ui::WindowDpi(parent);
+  const int width = std::min(static_cast<int>(work.right - work.left),
+                             MulDiv(1280, dpi, 96));
+  const int height = std::min(static_cast<int>(work.bottom - work.top),
+                              MulDiv(810, dpi, 96));
   state.view = CreateWindowExW(
-      0, viewClass, T(L"title").c_str(),
-      (WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX) | WS_CLIPCHILDREN, work.left + 12,
-      work.top + 12, width, height, parent, nullptr, g_hInst, nullptr);
+      WS_EX_CONTROLPARENT, viewClass, T(L"title").c_str(),
+      (WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX) | WS_CLIPCHILDREN,
+      work.left + (work.right - work.left - width) / 2,
+      work.top + (work.bottom - work.top - height) / 2,
+      width, height, parent, nullptr, g_hInst, nullptr);
   if (!state.view)
     return ReviewExit::Failed;
   g_hMainWnd = state.view;
   (void)::ui::ApplyAuxiliaryWindowCorners(state.view);
-  state.sourceTitle = Control(
-      state.view, L"STATIC",
-      Common(review.isNote ? L"source_heading" : L"annotation_groups"), 0, 0);
-  state.tree = Control(state.view, WC_TREEVIEWW, L"",
-                       WS_TABSTOP | WS_BORDER | TVS_HASLINES | TVS_LINESATROOT |
-                           TVS_HASBUTTONS | TVS_SHOWSELALWAYS,
-                       Sources);
-  state.picker =
-      Control(state.view, L"COMBOBOX", L"",
-              WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, ReferencePicker);
-  state.reference = Control(state.view, MSFTEDIT_CLASS, L"",
-                            WS_TABSTOP | WS_BORDER | ES_MULTILINE |
-                                ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                            NoteReference);
-  state.previewTitle = Control(state.view, L"STATIC", L"", 0, 0);
-  g_hPdfView = Control(state.view, kPdfViewClass, L"",
-                       WS_TABSTOP | WS_VSCROLL | WS_HSCROLL, 0);
-  state.finalTitle =
-      Control(state.view, L"STATIC", Common(L"final_annotations"), 0, 0);
-  state.list =
-      Control(state.view, L"LISTBOX", L"",
-              WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY, FinalList);
-  state.editor = Control(state.view, MSFTEDIT_CLASS, L"",
-                         WS_TABSTOP | WS_BORDER | ES_MULTILINE |
-                             ES_AUTOVSCROLL | WS_VSCROLL,
-                         NoteEditor);
-  if (!g_hPdfView || !state.editor || !state.reference || !state.tree ||
-      !state.list || !state.picker ||
-      !SetWindowSubclass(g_hPdfView, PdfGate, 1, 0))
+  SetReviewFont();
+  const auto create = [&](const wchar_t *kind, const std::wstring &text,
+                          DWORD style, int id = 0) {
+    return Control(state.view, kind, text, style, id);
+  };
+  const DWORD textPane = WS_TABSTOP | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL |
+                         ES_NOHIDESEL | WS_VSCROLL;
+  const bool note = review.isNote;
+  if (!note && !review.originalTarget.empty())
+    state.originalPdfExists =
+        GetFileAttributesW(ToExtendedWin32PathIfAbsoluteLocal(review.originalTarget).c_str()) !=
+        INVALID_FILE_ATTRIBUTES;
+  state.sourceTitle = create(L"STATIC", T(L"sources"), 0);
+  state.target = create(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST |
+                        WS_VSCROLL, TargetPicker);
+  state.tree = create(WC_TREEVIEWW, L"", WS_TABSTOP | WS_BORDER | TVS_HASLINES |
+                      TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS, Sources);
+  state.detailTitle = create(L"STATIC", T(L"source_detail"), 0);
+  state.detail = create(MSFTEDIT_CLASS, L"", textPane | ES_READONLY, SourceDetail);
+  state.previewTitle = create(L"STATIC", L"", SS_ENDELLIPSIS);
+  if (!note)
+    g_hPdfView = create(kPdfViewClass, L"", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL);
+  state.editor = create(MSFTEDIT_CLASS, L"", textPane | ES_WANTRETURN, NoteEditor);
+  if (!note)
+    ShowWindow(state.editor, SW_HIDE);
+  HWND choose = note ? nullptr : create(L"BUTTON", T(L"choose_pdf"),
+                                        WS_TABSTOP | BS_PUSHBUTTON, ChoosePdf);
+  state.finalTitle = create(L"STATIC", note ? T(L"note_summary")
+                                            : Common(L"final_annotations"), 0);
+  if (note)
+    state.overview = create(MSFTEDIT_CLASS, L"", textPane | ES_READONLY);
+  else
+    state.list = create(L"LISTBOX", L"",
+                        WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY, FinalList);
+  state.actionsTitle = create(L"STATIC", T(L"actions"), 0);
+  state.label = create(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST |
+                       WS_VSCROLL, LabelPicker);
+  const std::pair<int, const wchar_t *> buttons[] = {
+      {ApplySource, note ? L"insert_source" : L"apply_source"},
+      {AddText, L"add_text"}, {Undo, L"undo"}, {Redo, L"redo"},
+      {SaveAs, L"save_as_close"}, {Save, L"save_close"}, {Defer, L"defer_close"}};
+  for (const auto &[id, key] : buttons) {
+    if (note && id == AddText)
+      continue;
+    if (!create(L"BUTTON", T(key), WS_TABSTOP | BS_PUSHBUTTON, id))
+      return ReviewExit::Failed;
+  }
+  if (review.incomplete) {
+    HWND partial = create(L"BUTTON", T(L"partial"),
+                          WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE, Partial);
+    if (!partial)
+      return ReviewExit::Failed;
+    SendMessageW(partial, BM_SETCHECK,
+                 state.candidate.partialAccepted ? BST_CHECKED : BST_UNCHECKED, 0);
+  }
+  state.status = create(L"STATIC", T(!review.recoverable ? L"unreadable"
+                                       : note ? L"note_hint" : L"pdf_hint"), 0);
+  if (!state.sourceTitle || !state.target || !state.tree || !state.detailTitle || !state.detail ||
+      !state.previewTitle || !state.editor || !state.finalTitle || !state.label ||
+      !state.actionsTitle || !state.status ||
+      (note ? !state.overview : (!state.list || !choose || !g_hPdfView ||
+                                !SetWindowSubclass(g_hPdfView, PdfGate, 1, 0))))
     return ReviewExit::Failed;
-  if (SendMessageW(state.editor, EM_SETTEXTMODE,
-                   TM_PLAINTEXT | TM_MULTILEVELUNDO, 0) != 0 ||
-      SendMessageW(state.reference, EM_SETTEXTMODE,
-                   TM_PLAINTEXT | TM_MULTILEVELUNDO, 0) != 0)
-    return ReviewExit::Failed;
+  for (HWND richEdit : {state.editor, state.detail, state.overview}) {
+    if (richEdit && SendMessageW(richEdit, EM_SETTEXTMODE,
+                                TM_PLAINTEXT | TM_MULTILEVELUNDO, 0) != 0)
+      return ReviewExit::Failed;
+  }
   SendMessageW(state.editor, EM_SETEVENTMASK, 0, ENM_CHANGE);
   SendMessageW(state.editor, EM_EXLIMITTEXT, 0, 128 * 1024 * 1024);
-  SendMessageW(state.reference, EM_EXLIMITTEXT, 0, 128 * 1024 * 1024);
-  state.manager = CreateWindowExW(
-      WS_EX_TOPMOST | WS_EX_CONTROLPARENT, managerClass, T(L"title").c_str(),
-      WS_CAPTION | WS_SYSMENU | WS_POPUP, work.right - 360, work.top + 24, 350,
-      440, state.view, nullptr, g_hInst, nullptr);
-  if (!state.manager)
-    return ReviewExit::Failed;
-  (void)::ui::ApplyAuxiliaryWindowCorners(state.manager);
-  const auto filename = review.originalTarget.filename().wstring();
-  HWND name = Control(state.manager, L"STATIC", filename, 0, 0);
-  MoveWindow(name, 12, 12, 310, 32, TRUE);
-  state.status = Control(state.manager, L"STATIC",
-                         T(review.recoverable
-                               ? (review.isNote ? L"note_hint" : L"pdf_hint")
-                               : L"unreadable"),
-                         0, 0);
-  MoveWindow(state.status, 12, 48, 310, 100, TRUE);
-  const std::vector<std::pair<int, const wchar_t *>> buttons = {
-      {Save, L"save_close"},   {SaveAs, L"save_as_close"},
-      {Defer, L"defer_close"}, {ChoosePdf, L"choose_pdf"},
-      {Undo, L"undo"},         {Redo, L"redo"}};
-  for (size_t i = 0; i < buttons.size(); ++i) {
-    HWND button = Control(state.manager, L"BUTTON", T(buttons[i].second),
-                          WS_TABSTOP | BS_PUSHBUTTON, buttons[i].first);
-    MoveWindow(button, 12, 156 + static_cast<int>(i) * 34, 310, 30, TRUE);
+  SendMessageW(state.detail, EM_EXLIMITTEXT, 0, 128 * 1024 * 1024);
+  for (auto label : {ReviewLabel::Unreviewed, ReviewLabel::Resolved,
+                     ReviewLabel::NeedsReview}) {
+    const auto text = T(LabelText(label));
+    SendMessageW(state.label, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(text.c_str()));
   }
-  HWND partial = Control(state.manager, L"BUTTON", T(L"partial"),
-                         WS_TABSTOP | BS_AUTOCHECKBOX, Partial);
-  MoveWindow(partial, 12, 364, 310, 32, TRUE);
-  SendMessageW(partial, BM_SETCHECK,
-               state.candidate.partialAccepted ? BST_CHECKED : BST_UNCHECKED,
-               0);
-  for (const auto &source : review.sources)
-    SendMessageW(state.picker, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(source.title.c_str()));
-  SendMessageW(state.picker, CB_SETCURSEL, review.sources.size() > 1 ? 1 : 0,
-               0);
-  if (!review.sources.empty())
-    SetWindowTextW(
-        state.reference,
-        UTF8ToWide(review.sources[review.sources.size() > 1 ? 1 : 0].note)
-            .c_str());
-  Refresh();
+  for (const auto &target : targets) {
+    const auto relative = target.lexically_relative(g_workspaceRoot);
+    const auto name = target.empty() ? T(L"target_unknown")
+                      : !relative.empty() && *relative.begin() != L".." ? relative.wstring()
+                      : (target.parent_path().filename() / target.filename()).wstring();
+    if (SendMessageW(state.target, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(name.c_str())) < 0)
+      return ReviewExit::Failed;
+  }
+  SendMessageW(state.target, CB_SETDROPPEDWIDTH, Px(400), 0);
+  SendMessageW(state.target, CB_SETCURSEL, targetIndex, 0);
+  Layout();
+  FillTree();
   ShowWindow(state.view, SW_SHOW);
-  ShowWindow(state.manager, SW_SHOW);
-  SetForegroundWindow(state.manager);
-  if (!review.isNote && !state.candidate.pdf.empty() &&
-      !LoadPdfDocument(g_hPdfView, state.candidate.pdf.wstring())) {
-    state.candidate.targetConfirmed = false;
-    (void)Protect();
-    Status(L"choose_pdf_required");
+  SetForegroundWindow(state.view);
+  SetFocus(state.tree);
+  if (!note && !state.candidate.pdf.empty()) {
+    state.pdfReady = LoadPdfDocument(g_hPdfView, state.candidate.pdf.wstring());
+    if (!state.pdfReady && !state.candidate.saved) {
+      state.candidate.targetConfirmed = false;
+      if (Protect())
+        Status(L"choose_pdf_required");
+    }
   }
   Refresh();
   MSG message{};
@@ -961,45 +1292,54 @@ ReviewExit RunStageRecoveryWindow(Review &review, HWND parent) {
         PostQuitMessage(static_cast<int>(message.wParam));
       break;
     }
-    if (state.drag && message.message == WM_KEYDOWN &&
-        message.wParam == VK_ESCAPE) {
-      CancelDrag();
-      continue;
+    if (message.message == WM_KEYDOWN &&
+        GetAncestor(message.hwnd, GA_ROOT) == state.view) {
+      if (message.wParam == VK_ESCAPE && (state.drag || state.placingText)) {
+        CancelDrag();
+        if (state.placingText)
+          Status(L"text_canceled");
+        state.placingText = false;
+        continue;
+      }
+      if (message.wParam == VK_F6) {
+        CancelDrag();
+        const HWND preview = note ? state.editor : g_hPdfView;
+        const HWND focused = GetFocus();
+        SetFocus(focused == state.target || focused == state.tree ||
+                         focused == state.detail ? preview
+                 : focused == preview ? GetDlgItem(state.view, Defer) : state.tree);
+        continue;
+      }
+      if (message.wParam == VK_RETURN && message.hwnd == state.tree) {
+        if (const auto *entry = SelectedEntry())
+          Apply(entry->item);
+        continue;
+      }
+      if (message.wParam == VK_RETURN && message.hwnd == g_hPdfView &&
+          state.placingText) {
+        RECT viewport{};
+        GetClientRect(g_hPdfView, &viewport);
+        PlaceText({viewport.right / 2, viewport.bottom / 2});
+        continue;
+      }
+      if (message.wParam == VK_TAB &&
+          (message.hwnd != state.editor || (GetKeyState(VK_CONTROL) & 0x8000))) {
+        CancelDrag();
+        const HWND next = GetNextDlgTabItem(
+            state.view, GetFocus(), (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        if (next)
+          SetFocus(next);
+        continue;
+      }
     }
     if (::ui::ConsumeNoOpEdgeNavKeyForMultilineEdit(message))
       continue;
-    if (message.message == WM_KEYDOWN && message.wParam == VK_F6) {
-      if (state.drag)
-        CancelDrag();
-      const bool manager = GetAncestor(GetFocus(), GA_ROOT) == state.manager;
-      SetForegroundWindow(manager ? state.view : state.manager);
-      SetFocus(manager ? (review.isNote ? state.editor : state.tree)
-                       : GetDlgItem(state.manager, Defer));
+    // Preserve multiline editing on Enter, Esc and Tab. Native dialog routing
+    // is used only for the other controls.
+    if (message.hwnd != state.editor && IsDialogMessageW(state.view, &message))
       continue;
-    }
-    if (message.message == WM_KEYDOWN && message.wParam == VK_TAB &&
-        GetAncestor(GetFocus(), GA_ROOT) == state.view &&
-        (GetFocus() != state.editor || (GetKeyState(VK_CONTROL) & 0x8000))) {
-      if (state.drag)
-        CancelDrag();
-      const HWND next = GetNextDlgTabItem(
-          state.view, GetFocus(), (GetKeyState(VK_SHIFT) & 0x8000) != 0);
-      if (next)
-        SetFocus(next);
-      continue;
-    }
-    if (!IsDialogMessageW(state.manager, &message)) {
-      TranslateMessage(&message);
-      DispatchMessageW(&message);
-    }
-  }
-  if (IsWindow(state.manager))
-    DestroyWindow(state.manager);
-  if (IsWindow(state.view))
-    DestroyWindow(state.view);
-  if (g_hUIFont) {
-    DeleteObject(g_hUIFont);
-    g_hUIFont = nullptr;
+    TranslateMessage(&message);
+    DispatchMessageW(&message);
   }
   return state.result;
 }

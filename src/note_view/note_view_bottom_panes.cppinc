@@ -503,8 +503,7 @@ LRESULT CALLBACK BottomNoteProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             DWORD now = GetTickCount();
             std::wstring flash;
-            if (!g_noteCmdlineFlash.empty() && g_noteCmdlineFlashUntilTick != 0 &&
-                static_cast<int>(g_noteCmdlineFlashUntilTick - now) > 0) {
+            if (note_cmdline::FlashVisible(g_noteCmdlineFlash, g_noteCmdlineFlashUntilTick, now)) {
                 flash = g_noteCmdlineFlash;
             }
 
@@ -518,8 +517,8 @@ LRESULT CALLBACK BottomNoteProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             std::wstring right;
             if (!flash.empty()) {
                 right = flash;
-            } else if (!g_noteLastSearchPattern.empty()) {
-                right = (g_noteLastSearchForward ? L"/" : L"?") + g_noteLastSearchPattern;
+            } else if (!g_noteFind.LastPattern().empty()) {
+                right = (g_noteFind.LastDirectionIsForward() ? L"/" : L"?") + g_noteFind.LastPattern();
             }
 
             const int padX = ScaleY(hWnd, 8);

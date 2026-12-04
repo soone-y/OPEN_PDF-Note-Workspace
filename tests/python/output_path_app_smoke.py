@@ -397,6 +397,15 @@ def main():
             def click(control_id):
                 send(u.GetDlgItem(export, control_id), 0xF5)  # BM_CLICK
 
+            def menu_command(command_id):
+                send(export, 0x111, command_id)  # WM_COMMAND with no control handle, as sent by the menu.
+
+            def open_and_cancel_menu(control_id):
+                post(u.GetDlgItem(export, control_id), 0xF5)  # BM_CLICK runs a native menu loop.
+                popup = wait(lambda: (menu := find("#32768")) and u.IsWindowVisible(menu) and menu)
+                post(export, 0x001F)  # WM_CANCELMODE closes the menu without choosing a command.
+                wait(lambda: not u.IsWindowVisible(popup))
+
             def assert_action_layout(window, rows):
                 u.GetWindowRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
                 u.GetClientRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
@@ -486,8 +495,11 @@ def main():
                 finally:
                     gdi.DeleteObject(ui_font)
 
-            assert_action_layout(export, ((1, 4201), (4202, 4203, 4211), (4205, 4206, 4208, 4207, 4204),
-                                          (4209, 4213, 4212, 2)))
+            action_rows = ((1, 4201, 4214), (4215,), (4208, 4212, 4213, 2))
+            assert_action_layout(export, action_rows)
+            if any(u.GetDlgItem(export, command) for command in (4202, 4203, 4204, 4205, 4206, 4207, 4209, 4211)):
+                raise RuntimeError("Secondary export actions still have separate buttons")
+            open_and_cancel_menu(4214)
             current_caption = text(u.GetDlgItem(export, 1))
 
             def preserve_rotation(enabled):
@@ -513,11 +525,11 @@ def main():
                 set_text(u.GetDlgItem(export, 4111), str(folder))
                 set_text(u.GetDlgItem(export, 4113), name)
 
-            def expect_selected_target(folder, name):
+            def expect_target(folder, name):
                 actual = (text(u.GetDlgItem(export, 4111)), text(u.GetDlgItem(export, 4113)))
                 expected = (str(folder), name)
                 if actual != expected:
-                    raise RuntimeError(f"Selected reservation has a stale destination: {ascii(actual)} != {ascii(expected)}")
+                    raise RuntimeError(f"Unexpected output destination: {ascii(actual)} != {ascii(expected)}")
 
             u.IsWindowEnabled.argtypes = [w.HWND]
             u.IsWindowEnabled.restype = w.BOOL
@@ -538,7 +550,7 @@ def main():
             set_text(color_background, "#508CC8")
             click(4001)
             click(4011)
-            click(4202)
+            menu_command(4202)
             preset = json.loads((workspace / "workspace.json").read_text(encoding="utf-8-sig"))
             if preset.get("quickPdfTextColorMode") != 3 or preset.get("quickPdfTextColorBackground") != 0xC88C50:
                 raise RuntimeError("Quick PDF preset did not save color-overlay settings")
@@ -562,15 +574,17 @@ def main():
             click(4201)
             if u.IsWindowEnabled(u.GetDlgItem(export, 4212)):
                 raise RuntimeError("PDF merge is enabled with only one reservation")
-            click(4001)
-            click(4011)
+            if (send(u.GetDlgItem(export, 4001), 0xF0) != 1 or not u.IsWindowVisible(page_spec) or
+                    text(page_spec) != "3a,1n,3a" or ctypes.c_ssize_t(send(reservations, 0x188)).value != -1):
+                raise RuntimeError("Adding a PDF reservation changed its source, format, page range, or selection")
+            expect_target(destination, "reordered.pdf")
+            open_and_cancel_menu(4215)
+            if count() != 1:
+                raise RuntimeError("Closing the queue actions menu changed the reservations")
             target(destination_alias, "REORDERED.PDF")
             click(4201)
             if count() != 1:
                 raise RuntimeError("A junction/case alias reserved the same output destination twice")
-            # Adding switches the category; select PDF output again explicitly.
-            click(4001)
-            click(4011)
             set_text(u.GetDlgItem(export, 4031), "2[0:0:200:200]n")
             target(destination, "crop.pdf")
             click(4201)
@@ -607,6 +621,7 @@ def main():
                 raise RuntimeError("Shared quick-PDF settings did not use the existing persistent defaults")
             click(4002)
             click(4021)
+            assert_action_layout(export, action_rows)
             if send(u.GetDlgItem(export, 4054), 0xF0) != 0:
                 raise RuntimeError("TXT markup removal default is not OFF")
             long_destination = destination / ("長い保存先_" * 10) / ("long folder " * 6).rstrip()
@@ -665,6 +680,10 @@ def main():
             click(4201)
             if count() != 3:
                 raise RuntimeError("Reservation additions did not retain all three jobs")
+            if (send(u.GetDlgItem(export, 4002), 0xF0) != 1 or not u.IsWindowVisible(u.GetDlgItem(export, 4054)) or
+                    send(u.GetDlgItem(export, 4054), 0xF0) != 0 or ctypes.c_ssize_t(send(reservations, 0x188)).value != -1):
+                raise RuntimeError("Adding a TXT reservation changed its source, format, markup setting, or selection")
+            expect_target(long_destination, "raw.txt")
             if u.IsWindowEnabled(u.GetDlgItem(export, 4212)):
                 raise RuntimeError("PDF merge is enabled for a mixed TXT queue")
             send(export, 0x111, 4212)
@@ -673,10 +692,10 @@ def main():
             # Reorder jobs, update a selected destination, then batch execute.
             send(reservations, 0x186, 2)
             send(export, 0x111, 4210 | (1 << 16), reservations)
-            click(4205)
+            menu_command(4205)
             if send(reservations, 0x188) != 1:
                 raise RuntimeError("Moving a reservation up did not keep it selected")
-            click(4206)
+            menu_command(4206)
             if send(reservations, 0x188) != 2:
                 raise RuntimeError("Moving a reservation down did not keep it selected")
             send(export, 0x111, 4210 | (1 << 16), reservations)
@@ -765,15 +784,15 @@ def main():
                 raise RuntimeError("PDF merge is enabled for a mixed PNG queue")
             send(reservations, 0x186, 3)
             send(export, 0x111, 4210 | (1 << 16), reservations)
-            click(4207)
+            menu_command(4207)
             if count() != 3 or not u.IsWindowEnabled(u.GetDlgItem(export, 4212)):
                 raise RuntimeError("Removing the non-PDF reservation did not restore merge")
-            expect_selected_target(destination, "merge-segment-all.pdf")
+            expect_target(destination, "merge-segment-all.pdf")
             send(reservations, 0x186, 2)
             send(export, 0x111, 4210 | (1 << 16), reservations)
-            click(4205)
-            click(4205)
-            click(4206)  # Final order: A, all pages, B.
+            menu_command(4205)
+            menu_command(4205)
+            menu_command(4206)  # Final order: A, all pages, B.
             if send(reservations, 0x188) != 1:
                 raise RuntimeError("Merge reservation move did not keep the new selection")
             target(destination, "ignored-current-name.txt")
@@ -936,7 +955,7 @@ def main():
             wait(lambda: u.IsWindowVisible(results) and u.GetDlgItem(results, 4901))
             if not u.IsWindow(export) or count() != 1 or send(u.GetDlgItem(results, 4901), 0x18B) != 1:
                 raise RuntimeError("Individual output closed the queue or removed remaining jobs")
-            expect_selected_target(destination, "single-stripped.txt")
+            expect_target(destination, "single-stripped.txt")
             post(results, 0x10)
             wait(lambda: not find("ExportResultsDialog"))
             if "**bold**" not in (destination / "single-raw.txt").read_text(encoding="utf-8-sig"):
@@ -995,7 +1014,7 @@ def main():
             reservations = u.GetDlgItem(export, 4210)
             if count() != 1 or (destination / "retained-on-close.txt").exists():
                 raise RuntimeError("Closing the dialog did not retain the unexecuted reservation")
-            click(4204)
+            menu_command(4204)
             click(4001)
             click(4011)
             click(4082)
@@ -1100,13 +1119,13 @@ def main():
             for enabled in (False, True):
                 post(main_window, 0x111, 1005)
                 export = wait(lambda: find("UnifiedExportDialog"))
-                wait(lambda: u.IsWindowVisible(export) and u.GetDlgItem(export, 4202))
+                wait(lambda: u.IsWindowVisible(export) and u.GetDlgItem(export, 4214))
                 if send(u.GetDlgItem(export, 4099), 0xF0) != 1:
                     raise RuntimeError("New export dialogs must default to keeping page rotation")
                 click(4001)
                 click(4011)
                 preserve_rotation(enabled)
-                click(4202)
+                menu_command(4202)
                 saved = json.loads((workspace / "workspace.json").read_text(encoding="utf-8-sig"))
                 if saved.get("quickPdfKeepPageRotation") is not enabled:
                     raise RuntimeError("Quick rotation preference was not persisted")
@@ -1126,7 +1145,7 @@ def main():
             send(color_mode, 0x14E, 3)
             send(export, 0x111, 4120 | (1 << 16), color_mode)
             set_text(u.GetDlgItem(export, 4121), "#508CC8")
-            click(4202)
+            menu_command(4202)
             post(export, 0x10)
             wait(lambda: not find("UnifiedExportDialog"))
             post(main_window, 0x10)
@@ -1151,9 +1170,13 @@ def main():
                 wait(lambda: send(control, 0x18B) > 0)
                 send(control, 0x186, 0)
                 send(main_window, 0x111, 1 << 16, control)
+            # Hidden restart does not guarantee that the PDF was opened with the note.
+            wait(lambda: send(lists[2], 0x18B) > 0)
+            send(lists[2], 0x186, 0)
+            send(main_window, 0x111, 1 << 16, lists[2])
             post(main_window, 0x111, 1014)
             export = wait(lambda: find("UnifiedExportDialog"))
-            wait(lambda: u.IsWindowVisible(export) and u.GetDlgItem(export, 4211))
+            wait(lambda: u.IsWindowVisible(export) and u.GetDlgItem(export, 4214))
             reservations = u.GetDlgItem(export, 4210)
             if count() or (destination / "discard-on-exit.pdf").exists():
                 raise RuntimeError("A reservation survived an application restart")
@@ -1165,9 +1188,12 @@ def main():
             post(summary, 0x10)
             wait(lambda: not find("UnifiedSettingsShellClass"))
             click(4001)  # PDF settings route follows the active output kind.
+            if send(u.GetDlgItem(export, 4001), 0xF0) != 1:
+                raise RuntimeError("Restarted fixture cannot select PDF output")
             post(export, 0x111, 4211)
             summary = wait(lambda: find("UnifiedSettingsShellClass"))
-            wait(lambda: u.IsWindowVisible(summary) and u.GetDlgItem(summary, 7100))
+            wait(lambda: u.IsWindowVisible(summary) and u.GetDlgItem(summary, 7103))
+            wait(lambda: "簡易PDF" in text(u.GetDlgItem(summary, 7103)))
             backgrounds = []
 
             @callback_type

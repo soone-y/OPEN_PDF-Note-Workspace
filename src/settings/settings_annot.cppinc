@@ -101,7 +101,7 @@ struct AnnotSettingsCtx {
     HWND btnToolReset = nullptr;
     COLORREF palettePreviewColor = RGB(128, 128, 128);
     std::vector<ToolMode> expandedToolOrder;
-    std::vector<AnnotToolUiState> expandedToolStates;
+    AnnotToolUiStates expandedToolStates{};
     int sectionTops[kAnnotSectionCount]{};
     int sectionCount = 0;
     int initialSection = kAnnotSectionText;
@@ -234,12 +234,7 @@ static AnnotToolUiState ToolModeUiStateOf(const AnnotSettingsCtx* ctx, ToolMode 
     if (!ctx) return AnnotToolUiState::Enabled;
     int idx = static_cast<int>(mode);
     if (idx < 0 || idx >= kToolModeCount) return AnnotToolUiState::Enabled;
-    if (ctx->expandedToolStates.size() != static_cast<size_t>(kToolModeCount)) return AnnotToolUiState::Enabled;
     return ctx->expandedToolStates[static_cast<size_t>(idx)];
-}
-
-static std::vector<AnnotToolUiState>& ActiveToolStates(AnnotSettingsCtx* ctx) {
-    return ctx->expandedToolStates;
 }
 
 static int ActiveToolCount(const AnnotSettingsCtx* ctx) {
@@ -392,11 +387,7 @@ static void SyncAnnotToolStateCombo(AnnotSettingsCtx* ctx) {
     if (!toolOpt) return;
     int t = static_cast<int>(*toolOpt);
     if (t < 0 || t >= ActiveToolCount(ctx)) return;
-    AnnotToolUiState s = AnnotToolUiState::Enabled;
-    const auto& states = ActiveToolStates(ctx);
-    if (states.size() == static_cast<size_t>(ActiveToolCount(ctx))) {
-        s = states[static_cast<size_t>(t)];
-    }
+    const auto s = ctx->expandedToolStates[static_cast<size_t>(t)];
     int want = 0;
     switch (s) {
     case AnnotToolUiState::Enabled:  want = 0; break;
@@ -652,9 +643,6 @@ static bool ApplyAnnotationSettings(AnnotSettingsCtx* ctx) {
     const double previousFontPt = g_textFontPt;
     const bool previousFontScale = g_textFontUseA4Scale;
     const std::wstring previousTheme = g_themeName;
-    const auto previousOrder = AnnotToolModeUiOrder();
-    std::vector<AnnotToolUiState> previousStates;
-    for (ToolMode mode : previousOrder) previousStates.push_back(AnnotToolModeUiStateFor(mode));
     if (ctx->cbTextFont) {
         int sel = static_cast<int>(SendMessageW(ctx->cbTextFont, CB_GETCURSEL, 0, 0));
         if (sel >= 0) {
@@ -672,17 +660,20 @@ static bool ApplyAnnotationSettings(AnnotSettingsCtx* ctx) {
         g_textFontPtSlotA = g_textFontPt;
         g_textFontUseA4ScaleSlotA = g_textFontUseA4Scale;
     }
-    g_lineToolsShareStyle = IsLineToolsShareChecked(ctx);
-    g_lineWidthPt = GetSelectedPt(ctx->cbLineWidth, g_lineWidthPt);
-    if (!g_lineToolsShareStyle) {
-        g_arrowWidthPt = GetSelectedPt(ctx->cbArrowWidth, g_arrowWidthPt);
-        g_waveWidthPt = GetSelectedPt(ctx->cbWaveWidth, g_waveWidthPt);
+    auto lineStyles = line_tool_styles::Current();
+    lineStyles.share = IsLineToolsShareChecked(ctx);
+    lineStyles.line.widthPt = GetSelectedPt(ctx->cbLineWidth, lineStyles.line.widthPt);
+    if (!lineStyles.share) {
+        lineStyles.arrow.widthPt = GetSelectedPt(ctx->cbArrowWidth, lineStyles.arrow.widthPt);
+        lineStyles.wave.widthPt = GetSelectedPt(ctx->cbWaveWidth, lineStyles.wave.widthPt);
     }
+    line_tool_styles::Publish(lineStyles);
     if (ctx->cbArrowHead) {
         g_arrowHead = static_cast<ArrowHead>(SelectedComboItemData(ctx->cbArrowHead,
                                                                      static_cast<DWORD_PTR>(g_arrowHead)));
     }
-    g_freehandWidthPt = GetSelectedPt(ctx->cbFreehandWidth, g_freehandWidthPt);
+    auto styles = annot_tool_styles::Current();
+    styles.freehandWidthPt = GetSelectedPt(ctx->cbFreehandWidth, styles.freehandWidthPt);
     if (ctx->cbFreehandCorrection) {
         DWORD_PTR data = SelectedComboItemData(ctx->cbFreehandCorrection, 0);
         if (data < std::size(kFreehandCorrectionModes))
@@ -708,8 +699,8 @@ static bool ApplyAnnotationSettings(AnnotSettingsCtx* ctx) {
             g_config.freehandCorrectionFill = L"off";
         }
     }
-    g_markerFreeWidthPt = GetSelectedPt(ctx->cbMarkerWidth, g_markerFreeWidthPt);
-    g_markerTextWidthPt = GetSelectedPt(ctx->cbMarkerTextWidth, g_markerTextWidthPt);
+    styles.markerFreeWidthPt = GetSelectedPt(ctx->cbMarkerWidth, styles.markerFreeWidthPt);
+    styles.markerTextWidthPt = GetSelectedPt(ctx->cbMarkerTextWidth, styles.markerTextWidthPt);
     if (ctx->cbNewMarkerDisplay)
         g_config.newMarkerDisplayMode = static_cast<MarkerDisplayMode>(SelectedComboItemData(
             ctx->cbNewMarkerDisplay, static_cast<DWORD_PTR>(g_config.newMarkerDisplayMode)));
@@ -718,19 +709,21 @@ static bool ApplyAnnotationSettings(AnnotSettingsCtx* ctx) {
         g_markerTextUnderline = (static_cast<int>(data) != 0);
     }
 
-    g_textColor = GetSelectedColor(ctx->cbTextColor, g_textColor);
+    styles.textColor = GetSelectedColor(ctx->cbTextColor, styles.textColor);
     if (ctx->chkTextReadableBackground) {
         g_textBoxReadableBackground =
             SendMessageW(ctx->chkTextReadableBackground, BM_GETCHECK, 0, 0) == BST_CHECKED;
     }
-    g_lineColor = GetSelectedColor(ctx->cbLineColor, g_lineColor);
-    if (!g_lineToolsShareStyle) {
-        g_arrowColor = GetSelectedColor(ctx->cbArrowColor, g_arrowColor);
-        g_waveColor = GetSelectedColor(ctx->cbWaveColor, g_waveColor);
+    lineStyles = line_tool_styles::Current();
+    lineStyles.line.color = GetSelectedColor(ctx->cbLineColor, lineStyles.line.color);
+    if (!lineStyles.share) {
+        lineStyles.arrow.color = GetSelectedColor(ctx->cbArrowColor, lineStyles.arrow.color);
+        lineStyles.wave.color = GetSelectedColor(ctx->cbWaveColor, lineStyles.wave.color);
     }
-    g_freehandColor = GetSelectedColor(ctx->cbFreehandColor, g_freehandColor);
-    g_markerFreeColor = GetSelectedColor(ctx->cbMarkerColor, g_markerFreeColor);
-    g_markerTextColor = GetSelectedColor(ctx->cbMarkerTextColor, g_markerTextColor);
+    line_tool_styles::Publish(lineStyles);
+    styles.freehandColor = GetSelectedColor(ctx->cbFreehandColor, styles.freehandColor);
+    styles.markerFreeColor = GetSelectedColor(ctx->cbMarkerColor, styles.markerFreeColor);
+    styles.markerTextColor = GetSelectedColor(ctx->cbMarkerTextColor, styles.markerTextColor);
     if (ctx->cbShapeKind) {
         DWORD_PTR data = SelectedComboItemData(ctx->cbShapeKind, static_cast<DWORD_PTR>(g_shapeKind));
         g_shapeKind = static_cast<ShapeKind>(static_cast<int>(data));
@@ -741,7 +734,8 @@ static bool ApplyAnnotationSettings(AnnotSettingsCtx* ctx) {
         g_shapeDrawMode = ShapeDrawModeForKind(g_shapeKind,static_cast<ShapeDrawMode>(static_cast<int>(data)));
     }
     SyncLegacyShapeStateFromDetail();
-    g_shapeColor = GetSelectedColor(ctx->cbShapeColor, g_shapeColor);
+    styles.shapeColor = GetSelectedColor(ctx->cbShapeColor, styles.shapeColor);
+    annot_tool_styles::Publish(styles);
     if (ctx->cbMagnifierShape) {
         DWORD_PTR data = SelectedComboItemData(ctx->cbMagnifierShape, static_cast<DWORD_PTR>(g_magnifierShape));
         g_magnifierShape = static_cast<MagnifierShape>(static_cast<int>(data));
@@ -756,19 +750,12 @@ static bool ApplyAnnotationSettings(AnnotSettingsCtx* ctx) {
     SyncToolbarFontSizeCombo();
     SyncWidthComboToMode(g_toolMode);
 
-    ApplyAnnotToolModeUiConfig(ctx->expandedToolOrder, ctx->expandedToolStates, false);
-    if (!PersistAnnotToolUiConfigToSetupJson()) {
-        ApplyAnnotToolModeUiConfig(previousOrder, previousStates, false);
+    auto toolUi = PrepareAnnotToolUiConfig({ctx->expandedToolOrder, ctx->expandedToolStates});
+    if (!PersistAnnotToolUiConfigToSetupJson(toolUi) || !TryPersistConfig()) {
         RestoreSettingsRuntimeAfterFailedSave(ctx->owner, previousConfig, previousTheme);
         return false;
     }
-
-    const bool saved = TryPersistConfig();
-    if (!saved) {
-        ApplyAnnotToolModeUiConfig(previousOrder, previousStates, false);
-        RestoreSettingsRuntimeAfterFailedSave(ctx->owner, previousConfig, previousTheme);
-        return false;
-    }
+    PublishAnnotToolUiConfig(std::move(toolUi));
     const bool familyChanged = previousFontName != g_textFontName;
     const bool sizeChanged = previousFontPt != g_textFontPt || previousFontScale != g_textFontUseA4Scale;
     if (g_hPdfView && (familyChanged || sizeChanged)) {
@@ -779,7 +766,7 @@ static bool ApplyAnnotationSettings(AnnotSettingsCtx* ctx) {
     ApplyActiveColorForMode(ctx->owner, g_toolMode);
     UpdateToolbarUI(ctx->owner);
     if (previousConfig.showMathList != g_config.showMathList) UpdateMathListVisibility();
-    return saved;
+    return true;
 }
 
 static LRESULT CALLBACK AnnotSettingsProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -921,9 +908,6 @@ static LRESULT CALLBACK AnnotSettingsProc(HWND hWnd, UINT msg, WPARAM wParam, LP
 
         ctx->expandedToolOrder = AnnotToolModeUiOrder();
         ctx->expandedToolStates = GetAnnotToolModeUiStates();
-        if (ctx->expandedToolStates.size() != static_cast<size_t>(kToolModeCount)) {
-            ctx->expandedToolStates.assign(static_cast<size_t>(kToolModeCount), AnnotToolUiState::Enabled);
-        }
 
         HWND contentParent = ctx->scrollPanel ? ctx->scrollPanel : hWnd;
         auto addLabel = [&](const std::wstring& text) -> HWND {
@@ -1064,7 +1048,7 @@ static LRESULT CALLBACK AnnotSettingsProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                                                      g_hInst, nullptr);
             SetUIFont(ctx->chkLineToolsShare);
             SendMessageW(ctx->chkLineToolsShare, BM_SETCHECK,
-                         g_lineToolsShareStyle ? BST_CHECKED : BST_UNCHECKED, 0);
+                         line_tool_styles::Current().share ? BST_CHECKED : BST_UNCHECKED, 0);
             y += rowH + gapY;
         }
 
@@ -1359,21 +1343,21 @@ static LRESULT CALLBACK AnnotSettingsProc(HWND hWnd, UINT msg, WPARAM wParam, LP
         FillColorCombo(ctx->cbMarkerTextColor);
         FillColorCombo(ctx->cbShapeColor);
 
-        SelectComboByItemData(ctx->cbTextColor, static_cast<DWORD_PTR>(g_textColor));
-        SelectComboByItemData(ctx->cbLineColor, static_cast<DWORD_PTR>(g_lineColor));
-        SelectComboByItemData(ctx->cbArrowColor, static_cast<DWORD_PTR>(g_arrowColor));
-        SelectComboByItemData(ctx->cbWaveColor, static_cast<DWORD_PTR>(g_waveColor));
-        SelectComboByItemData(ctx->cbFreehandColor, static_cast<DWORD_PTR>(g_freehandColor));
-        SelectComboByItemData(ctx->cbMarkerColor, static_cast<DWORD_PTR>(g_markerFreeColor));
-        SelectComboByItemData(ctx->cbMarkerTextColor, static_cast<DWORD_PTR>(g_markerTextColor));
-        SelectComboByItemData(ctx->cbShapeColor, static_cast<DWORD_PTR>(g_shapeColor));
+        SelectComboByItemData(ctx->cbTextColor, static_cast<DWORD_PTR>(annot_tool_styles::Current().textColor));
+        SelectComboByItemData(ctx->cbLineColor, static_cast<DWORD_PTR>(line_tool_styles::Current().line.color));
+        SelectComboByItemData(ctx->cbArrowColor, static_cast<DWORD_PTR>(line_tool_styles::Current().arrow.color));
+        SelectComboByItemData(ctx->cbWaveColor, static_cast<DWORD_PTR>(line_tool_styles::Current().wave.color));
+        SelectComboByItemData(ctx->cbFreehandColor, static_cast<DWORD_PTR>(annot_tool_styles::Current().freehandColor));
+        SelectComboByItemData(ctx->cbMarkerColor, static_cast<DWORD_PTR>(annot_tool_styles::Current().markerFreeColor));
+        SelectComboByItemData(ctx->cbMarkerTextColor, static_cast<DWORD_PTR>(annot_tool_styles::Current().markerTextColor));
+        SelectComboByItemData(ctx->cbShapeColor, static_cast<DWORD_PTR>(annot_tool_styles::Current().shapeColor));
 
-        SelectComboClosestPt10(ctx->cbLineWidth, static_cast<int>(std::llround(g_lineWidthPt * 10.0)));
-        SelectComboClosestPt10(ctx->cbArrowWidth, static_cast<int>(std::llround(g_arrowWidthPt * 10.0)));
-        SelectComboClosestPt10(ctx->cbWaveWidth, static_cast<int>(std::llround(g_waveWidthPt * 10.0)));
-        SelectComboClosestPt10(ctx->cbFreehandWidth, static_cast<int>(std::llround(g_freehandWidthPt * 10.0)));
-        SelectComboClosestPt10(ctx->cbMarkerWidth, static_cast<int>(std::llround(g_markerFreeWidthPt * 10.0)));
-        SelectComboClosestPt10(ctx->cbMarkerTextWidth, static_cast<int>(std::llround(g_markerTextWidthPt * 10.0)));
+        SelectComboClosestPt10(ctx->cbLineWidth, static_cast<int>(std::llround(line_tool_styles::Current().line.widthPt * 10.0)));
+        SelectComboClosestPt10(ctx->cbArrowWidth, static_cast<int>(std::llround(line_tool_styles::Current().arrow.widthPt * 10.0)));
+        SelectComboClosestPt10(ctx->cbWaveWidth, static_cast<int>(std::llround(line_tool_styles::Current().wave.widthPt * 10.0)));
+        SelectComboClosestPt10(ctx->cbFreehandWidth, static_cast<int>(std::llround(annot_tool_styles::Current().freehandWidthPt * 10.0)));
+        SelectComboClosestPt10(ctx->cbMarkerWidth, static_cast<int>(std::llround(annot_tool_styles::Current().markerFreeWidthPt * 10.0)));
+        SelectComboClosestPt10(ctx->cbMarkerTextWidth, static_cast<int>(std::llround(annot_tool_styles::Current().markerTextWidthPt * 10.0)));
 
         if (ctx->cbArrowHead) {
             SendMessageW(ctx->cbArrowHead, CB_RESETCONTENT, 0, 0);
@@ -1684,15 +1668,11 @@ static LRESULT CALLBACK AnnotSettingsProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             int toolIdx = static_cast<int>(*toolOpt);
             int toolCount = ActiveToolCount(ctx);
             if (toolIdx < 0 || toolIdx >= toolCount) return 0;
-            auto& states = ActiveToolStates(ctx);
-            if (states.size() != static_cast<size_t>(toolCount)) {
-                states.assign(static_cast<size_t>(toolCount), AnnotToolUiState::Enabled);
-            }
             int sel = static_cast<int>(SendMessageW(ctx->cbToolState, CB_GETCURSEL, 0, 0));
             AnnotToolUiState s = AnnotToolUiState::Enabled;
             if (sel == 1) s = AnnotToolUiState::Disabled;
             else if (sel == 2) s = AnnotToolUiState::Hidden;
-            states[static_cast<size_t>(toolIdx)] = s;
+            ctx->expandedToolStates[static_cast<size_t>(toolIdx)] = s;
             if (ctx->lbTools) InvalidateRect(ctx->lbTools, nullptr, TRUE);
             return 0;
         }
@@ -1720,7 +1700,7 @@ static LRESULT CALLBACK AnnotSettingsProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                     ToolMode::MarkerWave,
                     ToolMode::Eraser
                 };
-                ctx->expandedToolStates.assign(static_cast<size_t>(kToolModeCount), AnnotToolUiState::Enabled);
+                ctx->expandedToolStates = DefaultAnnotToolModeUiStates();
                 RefreshAnnotToolList(ctx);
                 SendMessageW(ctx->lbTools, LB_SETCURSEL, 0, 0);
                 SyncAnnotToolStateCombo(ctx);

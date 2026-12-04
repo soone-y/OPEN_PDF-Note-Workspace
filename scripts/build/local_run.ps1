@@ -68,7 +68,19 @@ function Initialize-LocalSampleWorkspace {
             [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
             [IO.File]::Copy($file.Source, $target)
         }
-        [IO.Directory]::Move($stage, $sample)
+        # Only the completed staging tree is retried. Keep it for diagnosis if
+        # the rename stays blocked, and leave any existing destination intact.
+        for ($attempt = 0; ; ++$attempt) {
+            try {
+                [IO.Directory]::Move($stage, $sample)
+                break
+            }
+            catch {
+                $win32Error = $_.Exception.GetBaseException().HResult -band 0xffff
+                if ($attempt -ge 4 -or $win32Error -notin @(5, 32, 33)) { throw }
+                Start-Sleep -Milliseconds (120 * ($attempt + 1))
+            }
+        }
         Write-Host "Sample workspace initialized: $sample"
     }
 

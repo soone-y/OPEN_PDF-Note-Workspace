@@ -1,4 +1,5 @@
 #include "note/note_auto_bullet.h"
+#include "note/note_markdown_indent.h"
 
 #include <iostream>
 #include <limits>
@@ -26,6 +27,40 @@ void Prefix(const std::wstring& text, const std::wstring& prefix,
         Check(result.orderedPaddingCount == padding, "ordered alignment padding");
         Check(result.markerPos <= result.prefixEnd, "marker lies within prefix");
     }
+}
+
+void CheckMarkdownIndent() {
+    using note::MarkdownIndentDirection;
+    const std::wstring lines = L"- list\nplain\nnext";
+    const auto forward = note::BuildMarkdownBlockIndentEdit(lines, 1, 13, MarkdownIndentDirection::Indent);
+    Check(forward && forward->start == 0 && forward->end == 12 &&
+          forward->replacement == L"  - list\n    plain", "indent covers selected lines only");
+    const auto reversed = note::BuildMarkdownBlockIndentEdit(lines, 13, 1, MarkdownIndentDirection::Indent);
+    Check(reversed && reversed->start == 0 && reversed->end == 12 &&
+          reversed->replacement == L"  - list\n    plain", "reverse selection preserves the same line range");
+    const auto crlf = note::BuildMarkdownBlockIndentEdit(L"- a\r\nb", 0, 6, MarkdownIndentDirection::Indent);
+    Check(crlf && crlf->replacement == L"  - a\r    \n    b", "CR and LF preserve indexed line semantics");
+
+    const std::wstring indented = L"    - list\n     plain\n\t* tab\nnext";
+    const auto outdent = note::BuildMarkdownBlockIndentEdit(indented, 0, indented.size(),
+                                                           MarkdownIndentDirection::Outdent);
+    Check(outdent && outdent->start == 0 && outdent->end == indented.size() &&
+          outdent->replacement == L"  - list\n plain\n* tab\nnext", "outdent removes one level per line");
+    Check(note::CountMarkdownOutdentChars(L"  ", 0, 0) == 0, "empty line does not outdent");
+    Check(note::CountMarkdownOutdentChars(L"    x", 0, 5) == 4, "plain line uses four spaces");
+
+    for (const std::wstring marker : {L"-", L"+", L"*", L"12.", L"3)"}) {
+        const auto edit = note::BuildMarkdownListTabEdit(marker, marker.size());
+        Check(edit && edit->completesMarker && edit->text.start == marker.size() &&
+              edit->text.end == marker.size() && edit->text.replacement == L" " &&
+              edit->caretInReplacement == 1, "bare marker Tab completes the separator");
+    }
+    const auto nested = note::BuildMarkdownListTabEdit(L"plain\n- item\nnext", 9);
+    Check(nested && !nested->completesMarker && nested->text.start == 6 && nested->text.end == 12 &&
+          nested->text.replacement == L"  - item" && nested->caretInReplacement == 5,
+          "list Tab nests the item and preserves the caret column relative to its text");
+    Check(!note::BuildMarkdownListTabEdit(L"ordinary", 3), "ordinary Tab belongs to the editor");
+    Check(!note::BuildMarkdownListTabEdit(L"12x", 3), "partial ordered marker falls through");
 }
 
 void RunChecks() {
@@ -101,6 +136,7 @@ void RunChecks() {
 int main() {
     try {
         RunChecks();
+        CheckMarkdownIndent();
         std::cout << "PASS note auto bullet: " << checks << " checks\n";
         return 0;
     } catch (const std::exception& error) {

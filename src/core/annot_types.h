@@ -1,6 +1,7 @@
 #pragma once
 
 #include "workspace/session_order.h"
+#include "workspace/file_entry.h"
 #include "core/annot_tool_definition.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -526,9 +527,4 @@ struct PdfViewState {
     POINT eraserCursor{};
     int eraserHoverIndex = -1;
     int eraserHoverPageIndex = -1;
-};
-
-struct FileEntry {
-    std::wstring path;
-    bool isPdf;
 };

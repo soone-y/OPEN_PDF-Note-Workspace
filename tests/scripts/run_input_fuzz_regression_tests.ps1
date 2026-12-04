@@ -37,10 +37,10 @@ try {
         $process = New-Object System.Diagnostics.Process
         $process.StartInfo = $startInfo
         if (-not $process.Start()) { throw "input fuzz regression process did not start" }
-        if (-not $process.WaitForExit(60000)) {
+        if (-not $process.WaitForExit(120000)) {
             $process.Kill()
             $process.WaitForExit()
-            throw "input fuzz regression test timed out after 60 seconds"
+            throw "input fuzz regression test timed out after 120 seconds"
         }
         $exitCode = $process.ExitCode
         if ($exitCode -ne 0) { throw "input fuzz regression test failed (exit=$exitCode)" }

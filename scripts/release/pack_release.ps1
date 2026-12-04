@@ -138,6 +138,13 @@ function Assert-BuildInfoEdition([string]$BuildInfoPath, [string]$ExpectedEditio
     }
 }
 
+function Assert-BuildInfoNotUiAutomation([string]$BuildInfoPath) {
+    $profiles = @(Get-Content -LiteralPath $BuildInfoPath | Where-Object { $_ -cmatch "^ui_automation(?:`t|$)" })
+    if ($profiles.Count -ne 1 -or $profiles[0] -cne "ui_automation`t0") {
+        throw "Release requires a workspace build with UI automation explicitly disabled. Rebuild without -UiAutomation: $BuildInfoPath"
+    }
+}
+
 function Assert-BuildInfoLocale([string]$BuildInfoPath, [string]$ExpectedLocale) {
     $content = Get-Content -LiteralPath $BuildInfoPath -Raw
     $expectedLine = "locale`t" + $ExpectedLocale
@@ -502,6 +509,7 @@ try {
     }
     Assert-BuildInfoEdition -BuildInfoPath $exeBuildInfoPath -ExpectedEdition $(if ($Lite) { "Lite" } else { "Full" })
     Assert-BuildInfoLocale -BuildInfoPath $exeBuildInfoPath -ExpectedLocale $Locale
+    Assert-BuildInfoNotUiAutomation -BuildInfoPath $exeBuildInfoPath
     Assert-BuildInfoLocale -BuildInfoPath $readOnlyViewerBuildInfoPath -ExpectedLocale $Locale
     if (-not $SkipFreshnessCheck) {
         $buildSourcesPath = Join-Path $repoRoot "scripts\build\build_sources.json"

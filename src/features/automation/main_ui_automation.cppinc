@@ -9,11 +9,9 @@
 #include "note/note_workspace_service.h"
 #include "pdf_view/keyboard_scroll.h"
 #include "settings/palette_presets.h"
+#include "features/automation/ui_automation_support.h"
+#include "ui/transient_display.h"
 #include <cstdint>
-
-static bool BeginOwnedDialogPresenceAutomation(HWND owner, const wchar_t* expectedClass, std::wstring* outError);
-static bool EndOwnedDialogPresenceAutomation(HWND owner, const wchar_t* scenario, std::wstring* outError,
-                                              bool requireDialog = true);
 
 // Disposable UI fixture only: borrow the existing native transport boundary
 // to deliver reentrant IME notifications/queries and selection paints while
@@ -412,12 +410,12 @@ struct NoteAutomationVisibleCaret {
     return matches;
 }
 
-static bool SetFaultInjectionPointForAutomation(const wchar_t* point) {
+bool SetFaultInjectionPointForAutomation(const wchar_t* point) {
     if (!SetEnvironmentVariableW(L"PDF_NOTE_SMALL_ENABLE_FAULT_INJECTION", L"1")) return false;
     return SetEnvironmentVariableW(L"PDF_NOTE_SMALL_THROW_POINT", point ? point : L"");
 }
 
-static void ClearFaultInjectionPointForAutomation() {
+void ClearFaultInjectionPointForAutomation() {
     SetEnvironmentVariableW(L"PDF_NOTE_SMALL_ENABLE_FAULT_INJECTION", nullptr);
     SetEnvironmentVariableW(L"PDF_NOTE_SMALL_THROW_POINT", nullptr);
 }
@@ -445,7 +443,7 @@ static int FindAlternativeFileIndex(HWND list, int currentIndex) {
     return -1;
 }
 
-static std::wstring GetNoteAutomationIndexingText() {
+std::wstring GetNoteAutomationIndexingText() {
     if (!g_hNoteEdit) return L"";
     const int len = GetWindowTextLengthW(g_hNoteEdit);
     if (len <= 0) return L"";
@@ -730,7 +728,6 @@ static bool EnsureUiAutomationTargetSession(HWND owner, std::wstring* outError,
             std::wstring preferredNote = note1Path.wstring();
             LoadFiles(target, preferredPdf, preferredNote);
             AppendUiAutomationTrace(L"ensure_target:fixture_files_loaded");
-            EndIntegratedPdfPreviewMode(owner, true);
             if (!OpenPdfWithAnnotations(owner, preferredPdf)) {
                 if (outError) *outError = L"Failed to open fixture PDF for UI automation.";
                 return false;
@@ -791,7 +788,6 @@ static bool EnsureUiAutomationTargetSession(HWND owner, std::wstring* outError,
             const std::wstring autoOpenPdfPath = FirstOpenablePdfListPath();
             if (!autoOpenPdfPath.empty()) {
                 AppendUiAutomationTrace(L"ensure_target:open_pdf_begin");
-                EndIntegratedPdfPreviewMode(owner, true);
                 OpenPdfWithAnnotations(owner, autoOpenPdfPath);
                 AppendUiAutomationTrace(L"ensure_target:open_pdf_end");
             }
@@ -867,7 +863,7 @@ static size_t CountUiAutomationStagesForTarget(file_output::StagedDiffKind kind,
     return count;
 }
 
-static bool ReadUiAutomationFileBytes(const std::filesystem::path& path, std::string* out) {
+bool ReadUiAutomationFileBytes(const std::filesystem::path& path, std::string* out) {
     if (!out) return false;
     out->clear();
     std::ifstream stream(path, std::ios::binary);
@@ -3261,7 +3257,13 @@ static bool RunUiAutomationAnnotListLatestVisibleScenario(HWND owner, std::wstri
     return true;
 }
 
-#include "features/automation/annotation_shortcut_tests.cppinc"
+bool SelectAnnotToolModeForAutomation(HWND owner, ToolMode mode, bool cycleOption, bool reverse, bool direct) {
+    return SelectAnnotToolMode(owner, mode, cycleOption, reverse, direct);
+}
+
+bool SelectLastShapeToolInGroupForAutomation(HWND owner, ToolMode group) {
+    return SelectLastShapeToolInGroup(owner, group);
+}
 
 static bool RunUiAutomationFreehandAndAnnotationHistoryScenario(HWND owner, std::wstring* outError) {
     if (!owner || !g_hPdfView || !g_hAnnotList || g_pdf.kind != DocKind::Pdf || g_pdf.pages.empty()) {
@@ -3853,10 +3855,10 @@ bool RunUiAutomationStartupLastOpenScenario(HWND owner, std::wstring* outError) 
     // bytes and must not advance the last-successful snapshot cache.
     HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (locked == INVALID_HANDLE_VALUE) return fail(L"Cannot lock restart state for failure check.");
-    g_lastStartupTargetSaved.clear();
+    ClearStartupLastOpenCache();
     const bool unexpectedlySaved = SaveStartupLastOpenTarget();
     CloseHandle(locked);
-    if (unexpectedlySaved || !g_lastStartupTargetSaved.empty() ||
+    if (unexpectedlySaved || HasStartupLastOpenSavedRecord() ||
         !ReadUiAutomationFileBytes(path, &disabledBytes) || disabledBytes != savedBytes ||
         !SaveStartupLastOpenTarget())
         return fail(L"Restart state write failure lost the old record or could not retry.");
@@ -3893,26 +3895,6 @@ bool PrepareUiAutomationStagedExitScenario(HWND owner, std::wstring* outError) {
     }
     return true;
 }
-
-static BOOL CALLBACK FindUiAutomationSoftNoticeProc(HWND window, LPARAM result) {
-    wchar_t className[64]{};
-    if (GetClassNameW(window, className, static_cast<int>(std::size(className))) &&
-        wcscmp(className, L"PdfWorkspaceSoftNotice") == 0) {
-        *reinterpret_cast<HWND*>(result) = window;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static HWND FindUiAutomationSoftNoticeWindow() {
-    HWND result = nullptr;
-    // Never inspect the normal application instance's notice during testing.
-    EnumThreadWindows(GetCurrentThreadId(), FindUiAutomationSoftNoticeProc,
-                      reinterpret_cast<LPARAM>(&result));
-    return result;
-}
-
-#include "features/automation/main_input_assist_checks.cppinc"
 
 // Exercises the same commands and keyboard-routing function as the left
 // input palette. Edits stay in the runner's disposable note and are undone.
@@ -4077,8 +4059,7 @@ static HWND FindUiAutomationSoftNoticeWindow() {
         !SendUiAutomationNoteMenuUndoRedoChangedText(owner, true) || GetNoteAutomationIndexingText() != original)
         return fail(L"Empty quote assist did not leave the caret after the marker or preserve undo.");
 
-    if (!RunInputAssistNoticeFailureChecks(owner, outError) ||
-        !RunInputAssistLayoutChecks(owner, outError)) {
+    if (!RunUiAutomationInputAssistChecks(owner, outError, GetShortcutBodyInput, DismissNoteInputAssistNotice)) {
         restorePalette();
         return false;
     }
@@ -6856,7 +6837,8 @@ static bool TestSelectionAndColorIsolationInvariants(HWND owner, std::wstring* o
     return true;
 }
 
-static void WriteUiAutomationResult(bool ok, const std::wstring& detail) {
+void WriteUiAutomationResult(bool ok, const std::wstring& detail) {
+    if (!IsUiAutomationEnabled()) return;
     std::wstring pathValue;
     if (!ReadMainEnvVar(L"PDF_NOTE_SMALL_UI_AUTOMATION_RESULT_FILE", &pathValue) || pathValue.empty()) return;
     std::error_code ec;
@@ -6873,6 +6855,7 @@ static void WriteUiAutomationResult(bool ok, const std::wstring& detail) {
 }
 
 void AppendUiAutomationTrace(const std::wstring& line) {
+    if (!IsUiAutomationEnabled()) return;
     std::wstring pathValue;
     if (!ReadMainEnvVar(L"PDF_NOTE_SMALL_UI_AUTOMATION_RESULT_FILE", &pathValue) || pathValue.empty()) return;
     std::filesystem::path tracePath(pathValue);
@@ -7139,7 +7122,7 @@ static void CALLBACK CloseOwnedDialogForPresenceAutomation(HWND, UINT, UINT_PTR 
     }
 }
 
-static bool BeginOwnedDialogPresenceAutomation(HWND owner, const wchar_t* expectedClass, std::wstring* outError) {
+bool BeginOwnedDialogPresenceAutomation(HWND owner, const wchar_t* expectedClass, std::wstring* outError) {
     if (!StartMainWindowPresenceMonitor(owner, outError)) return false;
     g_ownedDialogCloseAutomation = {};
     g_ownedDialogCloseAutomation.owner = owner;
@@ -7155,8 +7138,8 @@ static bool BeginOwnedDialogPresenceAutomation(HWND owner, const wchar_t* expect
     return false;
 }
 
-static bool EndOwnedDialogPresenceAutomation(HWND owner, const wchar_t* scenario, std::wstring* outError,
-                                              bool requireDialog) {
+bool EndOwnedDialogPresenceAutomation(HWND owner, const wchar_t* scenario, std::wstring* outError,
+                                       bool requireDialog) {
     if (g_ownedDialogCloseAutomation.closeTimerId != 0) {
         KillTimer(nullptr, g_ownedDialogCloseAutomation.closeTimerId);
     }
@@ -7651,7 +7634,7 @@ static bool RunUiAutomationWriteRetryScenario(HWND owner, std::wstring* outError
     std::filesystem::create_directories(folder, ec);
     if (ec) return fail(L"Could not prepare the temporary path retry folder.");
     const auto beforePaths = LoadSetupTempExternalLectureDirs();
-    const size_t beforeCount = g_tempExternalLectures.size();
+    const size_t beforeCount = temp_external_lectures::Current().size();
     std::wstring setupError;
     if (!PersistSetupTempExternalLectureDirs(beforePaths, &setupError))
         return fail(L"Could not create the isolated setup retry fixture.");
@@ -7660,11 +7643,11 @@ static bool RunUiAutomationWriteRetryScenario(HWND owner, std::wstring* outError
     if (setupLock == INVALID_HANDLE_VALUE) return fail(L"Could not lock the setup retry fixture.");
     AddTempExternalLectures(owner, {folder.wstring()});
     if (!HasActiveTempPathAddition() || !waitTempPath()) return fail(L"Temporary path worker did not complete.");
-    const bool pathHeld = g_tempExternalLectures.size() == beforeCount &&
+    const bool pathHeld = temp_external_lectures::Current().size() == beforeCount &&
         LoadSetupTempExternalLectureDirs() == beforePaths && pending_write_retry::HasPending();
     CloseHandle(setupLock);
     if (!pathHeld) return fail(L"Failed temporary path save was reported as registered.");
-    if (!retryWindow() || g_tempExternalLectures.size() != beforeCount + 1 ||
+    if (!retryWindow() || temp_external_lectures::Current().size() != beforeCount + 1 ||
         LoadSetupTempExternalLectureDirs().size() != beforePaths.size() + 1)
         return fail(L"Temporary path retry did not persist the retained registration.");
     if (!RemoveTempExternalLecturePath(folder.wstring()))
@@ -7733,7 +7716,7 @@ static bool RunUiAutomationWriteRetryScenario(HWND owner, std::wstring* outError
         std::wstring listError;
         if (probeError != ERROR_ACCESS_DENIED || !TryOpenDirForList(denied, &listError)) return false;
         const auto pathsBefore = LoadSetupTempExternalLectureDirs();
-        const auto countBefore = g_tempExternalLectures.size();
+        const auto countBefore = temp_external_lectures::Current().size();
         const auto prioritiesBefore = LoadSetupTempExternalLecturePriorities();
         const auto bytesBefore = readBytes(setup);
         std::vector<std::wstring> additions;
@@ -7747,11 +7730,11 @@ static bool RunUiAutomationWriteRetryScenario(HWND owner, std::wstring* outError
         if (!panel || !pending_write_retry::HasPending() || state == static_cast<UINT>(-1) ||
             !pending_write_retry::HasPendingTemporaryPaths() || tempState == static_cast<UINT>(-1) ||
             (tempState & (MF_GRAYED | MF_DISABLED)) != 0 ||
-            (state & (MF_GRAYED | MF_DISABLED)) != 0 || g_tempExternalLectures.size() != countBefore ||
+            (state & (MF_GRAYED | MF_DISABLED)) != 0 || temp_external_lectures::Current().size() != countBefore ||
             LoadSetupTempExternalLectureDirs() != pathsBefore || readBytes(setup) != bytesBefore) return false;
         // An unchanged denial must remain retryable without registering anything.
         if (retryWindow() || !IsWindowEnabled(GetDlgItem(panel, 3)) ||
-            readBytes(setup) != bytesBefore || g_tempExternalLectures.size() != countBefore) return false;
+            readBytes(setup) != bytesBefore || temp_external_lectures::Current().size() != countBefore) return false;
         if (!denial.Restore()) return false;
         ShowWindow(panel, SW_HIDE);
         SendMessageW(owner, WM_COMMAND, ID_FILE_PENDING_WRITES, 0);
@@ -7760,7 +7743,7 @@ static bool RunUiAutomationWriteRetryScenario(HWND owner, std::wstring* outError
         SendMessageW(owner, WM_COMMAND, ID_FILE_RETRY_TEMP_EXTERNAL, 0);
         if (!waitTempPath()) return false;
         if (pending_write_retry::HasPendingTemporaryPaths() ||
-            g_tempExternalLectures.size() != countBefore + additions.size() ||
+            temp_external_lectures::Current().size() != countBefore + additions.size() ||
             LoadSetupTempExternalLectureDirs().size() != pathsBefore.size() + additions.size()) return false;
         const auto prioritiesAfter = LoadSetupTempExternalLecturePriorities();
         std::set<int> used;
@@ -7825,9 +7808,13 @@ static bool RunUiAutomationWriteRetryScenario(HWND owner, std::wstring* outError
     // An active request is canceled rather than applied to a changed registry.
     AddTempExternalLectures(owner, {folder.wstring()});
     if (!HasActiveTempPathAddition()) return fail(L"Stale request did not start.");
-    g_tempExternalLectures.push_back({L"stale-request-sentinel"});
+    auto stalePaths = temp_external_lectures::Current();
+    stalePaths.push_back({L"stale-request-sentinel"});
+    temp_external_lectures::Publish(std::move(stalePaths));
     if (!waitTempPath()) return fail(L"Stale temporary path worker did not complete.");
-    g_tempExternalLectures.pop_back();
+    auto restoredPaths = temp_external_lectures::Current();
+    restoredPaths.pop_back();
+    temp_external_lectures::Publish(std::move(restoredPaths));
     if (LoadSetupTempExternalLectureDirs().size() != manyBefore.size() + manyPaths.size())
         return fail(L"Stale temporary path worker saved its old registration.");
     for (const auto& path : manyPaths) if (!RemoveTempExternalLecturePath(path))
@@ -8566,9 +8553,8 @@ static bool RunUiAutomationToolbarChildFontScenario(std::wstring* outError) {
 }
 
 #include "main_ui_open_work_tests.cppinc"
-#include "main_ui_pdf_open_work_tests.cppinc"
 
-static bool RunUiAutomationScenarios(HWND owner, std::wstring* outError) {
+bool RunUiAutomationScenarios(HWND owner, std::wstring* outError) {
     ClearFaultInjectionPointForAutomation();
     AppendUiAutomationTrace(L"automation:start");
     // Scenarios type note text with WM_CHAR, written for standard input.
